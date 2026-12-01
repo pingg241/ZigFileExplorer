@@ -1,0 +1,62 @@
+//! zfe —— 用 Zig 写的高性能 Windows 文件资源管理器。
+//!
+//! 用法：zfe.exe [起始目录]
+//!   不带参数时打开 %USERPROFILE%；参数无效时显示“此电脑”（驱动器列表）。
+
+const std = @import("std");
+const builtin = @import("builtin");
+const core = @import("core");
+const win32 = @import("platform/win/win32.zig");
+const App = @import("ui/App.zig");
+
+comptime {
+    if (builtin.target.os.tag != .windows) @compileError("zfe 只支持 Windows 目标");
+}
+
+pub fn main(init: std.process.Init) !void {
+    // 每显示器 DPI 感知 v2：文字在高分屏和混合 DPI 多屏下都清晰（Windows 10 1703+）。
+    _ = win32.SetProcessDpiAwarenessContext(win32.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // ShellExecuteW 打开文件时，某些文件关联处理程序需要 COM（MS 文档建议 STA）。
+    _ = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
+
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+
+    const start = try startPath(arena, init);
+    const app = App.create(gpa, start) catch |e| {
+        fatal(e);
+        return e;
+    };
+    _ = app; // 进程结束时由系统回收
+
+    var msg: win32.MSG = undefined;
+    while (win32.GetMessageW(&msg, null, 0, 0).toBool()) {
+        _ = win32.TranslateMessage(&msg);
+        _ = win32.DispatchMessageW(&msg);
+    }
+}
+
+/// 起始目录：命令行参数 > %USERPROFILE% > 空（此电脑）。
+fn startPath(arena: std.mem.Allocator, init: std.process.Init) ![]u16 {
+    const args = try init.minimal.args.toSlice(arena);
+    const raw: ?[]const u8 = if (args.len > 1) args[1] else init.environ_map.get("USERPROFILE");
+    const utf8 = raw orelse return &.{};
+    const wide = std.unicode.wtf8ToWtf16LeAlloc(arena, utf8) catch return &.{};
+    return core.path.normalize(wide) catch &.{};
+}
+
+fn fatal(e: anyerror) void {
+    var buf: [128]u16 = undefined;
+    const name = @errorName(e);
+    const prefix = std.unicode.utf8ToUtf16LeStringLiteral("启动失败：");
+    @memcpy(buf[0..prefix.len], prefix);
+    const n = @min(name.len, buf.len - prefix.len - 1);
+    for (name[0..n], 0..) |c, i| buf[prefix.len + i] = c;
+    buf[prefix.len + n] = 0;
+    _ = win32.MessageBoxW(null, buf[0 .. prefix.len + n :0], std.unicode.utf8ToUtf16LeStringLiteral("zfe"), win32.MB_OK | win32.MB_ICONERROR);
+}
+
+test {
+    _ = @import("platform/win/dirscan.zig");
+    _ = @import("ui/App.zig");
+}

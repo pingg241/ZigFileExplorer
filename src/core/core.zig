@@ -1,0 +1,15 @@
+//! 与平台无关的核心。这里的代码不调用任何系统 API，可以在任何主机上测试。
+
+pub const natural = @import("natural.zig");
+pub const path = @import("path.zig");
+pub const entries = @import("entries.zig");
+pub const dirinfo = @import("dirinfo.zig");
+pub const format = @import("format.zig");
+
+test {
+    _ = natural;
+    _ = path;
+    _ = entries;
+    _ = dirinfo;
+    _ = format;
+}

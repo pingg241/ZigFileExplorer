@@ -1,0 +1,98 @@
+//! 后台扫描：UI 线程永远不做磁盘 I/O。
+//!
+//! 每次导航启动一个扫描线程（generation 加一）。线程扫完后把结果用 PostMessageW 投递回窗口；
+//! UI 收到后如果 generation 已经过期（用户又切走了）就直接丢弃。正在扫描的大目录会在每批
+//! 64 KiB 之间检查 generation，过期即中止，不会浪费磁盘带宽。
+
+const std = @import("std");
+const core = @import("core");
+const win32 = @import("../platform/win/win32.zig");
+const dirscan = @import("../platform/win/dirscan.zig");
+const ntdll = std.os.windows.ntdll;
+
+pub const WM_SCAN_DONE = win32.WM_APP + 1;
+
+pub const Result = struct {
+    gen: u32,
+    /// 被扫描的 Win32 路径（拥有内存）。
+    path: []u16,
+    list: core.entries.List = .{},
+    err: ?dirscan.Error = null,
+    elapsed_ns: u64 = 0,
+    sort_key: core.entries.SortKey,
+    sort_dir: core.entries.Direction,
+
+    pub fn destroy(r: *Result, gpa: std.mem.Allocator) void {
+        r.list.deinit(gpa);
+        gpa.free(r.path);
+        gpa.destroy(r);
+    }
+};
+
+pub const Loader = struct {
+    gpa: std.mem.Allocator,
+    hwnd: win32.HWND,
+    generation: std.atomic.Value(u32) = .init(0),
+
+    /// 开始扫描 `path`（规范化的 Win32 路径）。旧的扫描会自动作废。
+    pub fn start(self: *Loader, path: []const u16, key: core.entries.SortKey, dir: core.entries.Direction) !u32 {
+        const gen = self.generation.fetchAdd(1, .monotonic) + 1;
+        const r = try self.gpa.create(Result);
+        errdefer self.gpa.destroy(r);
+        r.* = .{ .gen = gen, .path = try self.gpa.dupe(u16, path), .sort_key = key, .sort_dir = dir };
+        errdefer self.gpa.free(r.path);
+        const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, run, .{ self, r });
+        thread.detach();
+        return gen;
+    }
+
+    /// 让当前所有扫描失效（例如切到“此电脑”视图）。
+    pub fn invalidate(self: *Loader) void {
+        _ = self.generation.fetchAdd(1, .monotonic);
+    }
+
+    pub fn isCurrent(self: *const Loader, gen: u32) bool {
+        return self.generation.load(.monotonic) == gen;
+    }
+
+    fn run(self: *Loader, r: *Result) void {
+        const t0 = qpc();
+        scanInto(self, r) catch |e| {
+            r.err = e;
+        };
+        r.elapsed_ns = qpcElapsedNs(t0);
+        // 即使已经过期也投递：由 UI 线程统一释放，避免两边都要处理所有权。
+        if (!win32.PostMessageW(self.hwnd, WM_SCAN_DONE, r.gen, @bitCast(@intFromPtr(r))).toBool()) {
+            r.destroy(self.gpa); // 窗口已经没了
+        }
+    }
+
+    fn scanInto(self: *Loader, r: *Result) dirscan.Error!void {
+        const buf = try self.gpa.alignedAlloc(u8, .@"8", dirscan.buffer_size);
+        defer self.gpa.free(buf);
+        var nt_buf: [core.path.max_len + 8]u16 = undefined;
+        const nt = core.path.toNt(&nt_buf, r.path) catch |e| return switch (e) {
+            error.NotAbsolute => error.BadPathName,
+            error.NameTooLong => error.NameTooLong,
+        };
+        try dirscan.scan(self.gpa, nt, &r.list, buf[0..dirscan.buffer_size], .{
+            .current = &self.generation,
+            .mine = r.gen,
+        });
+        // 排序也在后台线程做完，UI 拿到就能直接画。
+        try r.list.sort(self.gpa, r.sort_key, r.sort_dir);
+    }
+};
+
+fn qpc() i64 {
+    var v: i64 = 0;
+    _ = ntdll.RtlQueryPerformanceCounter(&v);
+    return v;
+}
+
+fn qpcElapsedNs(start: i64) u64 {
+    var freq: i64 = 1;
+    _ = ntdll.RtlQueryPerformanceFrequency(&freq);
+    const ticks: u64 = @intCast(@max(0, qpc() - start));
+    return @intCast(@as(u128, ticks) * std.time.ns_per_s / @as(u64, @intCast(freq)));
+}

@@ -1,0 +1,21 @@
+.{
+    .name = .zigfileexplorer,
+    .version = "0.1.0",
+    .fingerprint = 0x548f3af5eb88b5c0, // Changing this has security and trust implications.
+
+    // 锁定编译器版本：build.zig 里还有一个 comptime 检查，要求*精确*等于这个版本，
+    // 因为 Zig 1.0 之前每个次版本都会改语言和标准库。
+    .minimum_zig_version = "0.17.1",
+
+    // 没有任何第三方依赖：只用 Zig 标准库 + Windows 系统 DLL。
+    // 以后如果加依赖，必须带 .hash 字段（zig fetch --save 会自动写入），保证内容锁定。
+    .dependencies = .{},
+
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+        "docs",
+    },
+}

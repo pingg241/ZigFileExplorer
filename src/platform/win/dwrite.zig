@@ -1,0 +1,95 @@
+//! DirectWrite 绑定（只包含用到的部分）。
+//! 槽位号来自 Zig 自带的 lib/libc/include/any-windows-any/dwrite.h 中 `IDWriteFactoryVtbl` /
+//! `IDWriteTextFormatVtbl` 的成员顺序。
+
+const std = @import("std");
+const com = @import("com.zig");
+const HRESULT = com.HRESULT;
+
+pub const FACTORY_TYPE_SHARED = 0;
+pub const FONT_WEIGHT_NORMAL = 400;
+pub const FONT_WEIGHT_SEMI_BOLD = 600;
+pub const FONT_STYLE_NORMAL = 0;
+pub const FONT_STRETCH_NORMAL = 5;
+pub const TEXT_ALIGNMENT_LEADING = 0;
+pub const TEXT_ALIGNMENT_TRAILING = 1;
+pub const PARAGRAPH_ALIGNMENT_CENTER = 2;
+pub const WORD_WRAPPING_NO_WRAP = 1;
+pub const TRIMMING_GRANULARITY_CHARACTER = 1;
+
+pub const Trimming = extern struct {
+    granularity: u32,
+    delimiter: u32 = 0,
+    delimiterCount: u32 = 0,
+};
+
+/// dwrite.h: DEFINE_GUID(IID_IDWriteFactory, 0xb859ee5a, 0xd838, 0x4b5b, 0xa2,0xe8, 0x1a,0xdc,0x7d,0x93,0xdb,0x48)
+pub const IID_IDWriteFactory: com.GUID = .{
+    .Data1 = 0xb859ee5a,
+    .Data2 = 0xd838,
+    .Data3 = 0x4b5b,
+    .Data4 = .{ 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 },
+};
+
+extern "dwrite" fn DWriteCreateFactory(factoryType: u32, iid: *const com.GUID, factory: *?*anyopaque) callconv(.winapi) HRESULT;
+
+pub const InlineObject = opaque {
+    pub fn release(self: *InlineObject) void {
+        com.release(self);
+    }
+};
+
+pub const Factory = opaque {
+    pub fn create() com.Error!*Factory {
+        var out: ?*anyopaque = null;
+        try com.check(DWriteCreateFactory(FACTORY_TYPE_SHARED, &IID_IDWriteFactory, &out));
+        return @ptrCast(out.?);
+    }
+
+    pub fn release(self: *Factory) void {
+        com.release(self);
+    }
+
+    /// 槽位 15：CreateTextFormat
+    pub fn createTextFormat(self: *Factory, family: [*:0]const u16, weight: u32, size: f32, locale: [*:0]const u16) com.Error!*TextFormat {
+        var out: ?*TextFormat = null;
+        try com.check(com.call(
+            fn (*Factory, [*:0]const u16, ?*anyopaque, u32, u32, u32, f32, [*:0]const u16, *?*TextFormat) callconv(.winapi) HRESULT,
+            self,
+            15,
+            .{ family, null, weight, FONT_STYLE_NORMAL, FONT_STRETCH_NORMAL, size, locale, &out },
+        ));
+        return out.?;
+    }
+
+    /// 槽位 20：CreateEllipsisTrimmingSign
+    pub fn createEllipsisTrimmingSign(self: *Factory, format: *TextFormat) com.Error!*InlineObject {
+        var out: ?*InlineObject = null;
+        try com.check(com.call(fn (*Factory, *TextFormat, *?*InlineObject) callconv(.winapi) HRESULT, self, 20, .{ format, &out }));
+        return out.?;
+    }
+};
+
+pub const TextFormat = opaque {
+    const Self = @This();
+
+    pub fn release(self: *Self) void {
+        com.release(self);
+    }
+    /// 槽位 3
+    pub fn setTextAlignment(self: *Self, a: u32) com.Error!void {
+        try com.check(com.call(fn (*Self, u32) callconv(.winapi) HRESULT, self, 3, .{a}));
+    }
+    /// 槽位 4
+    pub fn setParagraphAlignment(self: *Self, a: u32) com.Error!void {
+        try com.check(com.call(fn (*Self, u32) callconv(.winapi) HRESULT, self, 4, .{a}));
+    }
+    /// 槽位 5
+    pub fn setWordWrapping(self: *Self, w: u32) com.Error!void {
+        try com.check(com.call(fn (*Self, u32) callconv(.winapi) HRESULT, self, 5, .{w}));
+    }
+    /// 槽位 9
+    pub fn setTrimming(self: *Self, t: Trimming, sign: ?*InlineObject) com.Error!void {
+        try com.check(com.call(fn (*Self, *const Trimming, ?*InlineObject) callconv(.winapi) HRESULT, self, 9, .{ &t, sign }));
+    }
+};
