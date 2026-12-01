@@ -42,12 +42,12 @@ pub const Stats = struct {
 
     fn fail(s: *Stats, rc: NTSTATUS) void {
         _ = s.failed.fetchAdd(1, .monotonic);
-        _ = s.first_error.cmpxchgStrong(0, @intFromEnum(rc), .monotonic, .monotonic);
+        _ = s.first_error.cmpxchgStrong(0, @backingInt(rc), .monotonic, .monotonic);
     }
 
     pub fn firstError(s: *const Stats) ?NTSTATUS {
         const v = s.first_error.load(.monotonic);
-        return if (v == 0) null else @enumFromInt(v);
+        return if (v == 0) null else @fromBackingInt(@intCast(v));
     }
 };
 

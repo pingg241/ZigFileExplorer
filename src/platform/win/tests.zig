@@ -10,6 +10,7 @@ const dwrite = @import("dwrite.zig");
 const nt = @import("nt.zig");
 const fastdelete = @import("fastdelete.zig");
 const shell = @import("shell.zig");
+const fastcopy = @import("fastcopy.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const t = std.testing;
@@ -289,6 +290,121 @@ test "快速删除：不存在的条目只记失败，不影响其他条目" {
     var pbuf: [700]u16 = undefined;
     try fastdelete.deleteItems(t.allocator, try core.path.toNt(&pbuf, parent), &.{base[parent.len + 1 ..]}, .{}, &s2);
     try t.expectEqual(@as(u64, 0), s2.failed.load(.monotonic));
+}
+
+// ---------------------------------------------------------------- 复制 / 重命名
+
+fn removeTestDir(base: []const u16) void {
+    var s: fastdelete.Stats = .{};
+    const parent = core.path.parent(base).?;
+    var pbuf: [700]u16 = undefined;
+    fastdelete.deleteItems(t.allocator, core.path.toNt(&pbuf, parent) catch unreachable, &.{base[parent.len + 1 ..]}, .{}, &s) catch {};
+}
+
+fn isReparse(dir: nt.HANDLE, name: []const u16) bool {
+    const h = switch (nt.open(dir, name, .{ .SPECIFIC = .{ .FILE = .{ .READ_ATTRIBUTES = true } } }, .OPEN, .{ .no_follow = true }, .{})) {
+        .ok => |h| h,
+        .err => return false,
+    };
+    defer nt.close(h);
+    const info = nt.attributeTag(h) orelse return false;
+    const a: std.os.windows.FILE.ATTRIBUTE = @bitCast(info.FileAttributes);
+    return a.REPARSE_POINT;
+}
+
+fn copyTreeCase(threads: u32, tag: []const u8) !void {
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, tag);
+    var nbuf: [700]u16 = undefined;
+    const base_nt = try core.path.toNt(&nbuf, base);
+    const root = try mkdirAt(null, base_nt);
+    defer nt.close(root);
+    defer removeTestDir(base);
+
+    const keep = try mkdirAt(root, L("keep"));
+    defer nt.close(keep);
+    try touchAt(keep, L("important.txt"), false);
+    const out = try mkdirAt(root, L("out"));
+    defer nt.close(out);
+    {
+        const s = try mkdirAt(root, L("src"));
+        defer nt.close(s);
+        const a = try mkdirAt(s, L("a"));
+        defer nt.close(a);
+        const b = try mkdirAt(a, L("b"));
+        defer nt.close(b);
+        try touchAt(b, L("readonly.txt"), true);
+        // 一个目录里放 100 个文件：超过一个批次（32），验证批次拆分
+        var i: u32 = 0;
+        while (i < 100) : (i += 1) {
+            var nb: [16]u16 = undefined;
+            var tmp: [16]u8 = undefined;
+            const n8 = std.fmt.bufPrint(&tmp, "f{d}.txt", .{i}) catch unreachable;
+            for (n8, 0..) |c, k| nb[k] = c;
+            try touchAt(a, nb[0..n8.len], false);
+        }
+        nt.close(try mkdirAt(s, L("empty")));
+        var tb: [800]u16 = undefined;
+        const kn = L("\\keep");
+        @memcpy(tb[0..base_nt.len], base_nt);
+        @memcpy(tb[base_nt.len..][0..kn.len], kn);
+        const target = tb[0 .. base_nt.len + kn.len];
+        try t.expectEqual(std.os.windows.NTSTATUS.SUCCESS, nt.createJunction(s, L("link"), target, target[4..]));
+    }
+    try touchAt(root, L("single.txt"), false);
+
+    var dst_buf: [700]u16 = undefined;
+    const outw = L("\\out");
+    @memcpy(dst_buf[0..base.len], base);
+    @memcpy(dst_buf[base.len..][0..outw.len], outw);
+    const dst = dst_buf[0 .. base.len + outw.len];
+
+    var stats: fastcopy.Stats = .{};
+    try fastcopy.copyItems(t.allocator, base, dst, &.{ L("src"), L("single.txt") }, .{ .threads = threads }, &stats);
+    if (stats.failed.load(.monotonic) != 0) std.debug.print("复制失败 {d} 个，第一个 Win32 错误：{?d}\n", .{ stats.failed.load(.monotonic), stats.firstError() });
+    try t.expectEqual(@as(u64, 0), stats.failed.load(.monotonic));
+    // 文件：readonly + 100 + single = 102；目录：src、a、b、empty = 4；链接：link = 1
+    try t.expectEqual(@as(u64, 102), stats.files.load(.monotonic));
+    try t.expectEqual(@as(u64, 4), stats.dirs.load(.monotonic));
+    try t.expectEqual(@as(u64, 1), stats.links.load(.monotonic));
+    try t.expect(existsAt(out, L("single.txt")));
+    try t.expect(existsAt(out, L("src\\a\\f99.txt")));
+    try t.expect(existsAt(out, L("src\\a\\b\\readonly.txt")));
+    try t.expect(existsAt(out, L("src\\empty")));
+    // 联接复制成联接本身，而不是把 keep 的内容复制一份
+    try t.expect(isReparse(out, L("src\\link")));
+
+    // 再复制一次：目标都已存在，不覆盖，每个文件记一次失败
+    var again: fastcopy.Stats = .{};
+    try fastcopy.copyItems(t.allocator, base, dst, &.{L("single.txt")}, .{ .threads = threads }, &again);
+    try t.expectEqual(@as(u64, 1), again.failed.load(.monotonic));
+}
+
+test "并行复制：批次拆分、只读文件、联接按链接复制、不覆盖已有文件" {
+    try copyTreeCase(4, "copy-par");
+}
+
+test "复制：单线程" {
+    try copyTreeCase(1, "copy-one");
+}
+
+test "NT 同目录重命名：成功、目标已存在时不覆盖" {
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, "rename");
+    var nbuf: [700]u16 = undefined;
+    const base_nt = try core.path.toNt(&nbuf, base);
+    const root = try mkdirAt(null, base_nt);
+    defer nt.close(root);
+    defer removeTestDir(base);
+    try touchAt(root, L("a.txt"), true);
+    try touchAt(root, L("b.txt"), false);
+    try t.expectEqual(std.os.windows.NTSTATUS.SUCCESS, nt.renameAt(root, L("a.txt"), L("c.txt")));
+    try t.expect(!existsAt(root, L("a.txt")));
+    try t.expect(existsAt(root, L("c.txt")));
+    try t.expectEqual(std.os.windows.NTSTATUS.OBJECT_NAME_COLLISION, nt.renameAt(root, L("c.txt"), L("b.txt")));
+    try t.expect(existsAt(root, L("c.txt")));
+    // 只改大小写
+    try t.expectEqual(std.os.windows.NTSTATUS.SUCCESS, nt.renameAt(root, L("c.txt"), L("C.txt")));
 }
 
 test "IFileOperation / IShellFolder 能创建（核对 CLSID、IID 和 vtable 槽位）" {

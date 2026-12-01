@@ -17,41 +17,33 @@ pub const Kind = enum {
 
 /// 编译期构建的完美查表（StaticStringMap 会按长度分桶，查找几乎不比较字符串）。
 const map = std.StaticStringMap(Kind).initComptime(.{
-    .{ "png", .image },     .{ "jpg", .image },     .{ "jpeg", .image },  .{ "gif", .image },
-    .{ "bmp", .image },     .{ "webp", .image },    .{ "svg", .image },   .{ "ico", .image },
-    .{ "tif", .image },     .{ "tiff", .image },    .{ "heic", .image },  .{ "avif", .image },
-    .{ "psd", .image },     .{ "raw", .image },
+    .{ "png", .image },      .{ "jpg", .image },      .{ "jpeg", .image },      .{ "gif", .image },
+    .{ "bmp", .image },      .{ "webp", .image },     .{ "svg", .image },       .{ "ico", .image },
+    .{ "tif", .image },      .{ "tiff", .image },     .{ "heic", .image },      .{ "avif", .image },
+    .{ "psd", .image },      .{ "raw", .image },      .{ "mp4", .video },       .{ "mkv", .video },
+    .{ "mov", .video },      .{ "avi", .video },      .{ "wmv", .video },       .{ "webm", .video },
+    .{ "flv", .video },      .{ "m4v", .video },      .{ "ts", .video },        .{ "mp3", .audio },
+    .{ "wav", .audio },      .{ "flac", .audio },     .{ "aac", .audio },       .{ "ogg", .audio },
+    .{ "m4a", .audio },      .{ "wma", .audio },      .{ "opus", .audio },      .{ "zip", .archive },
+    .{ "7z", .archive },     .{ "rar", .archive },    .{ "tar", .archive },     .{ "gz", .archive },
+    .{ "xz", .archive },     .{ "zst", .archive },    .{ "bz2", .archive },     .{ "iso", .archive },
+    .{ "cab", .archive },    .{ "zig", .code },       .{ "zon", .code },        .{ "c", .code },
+    .{ "h", .code },         .{ "cpp", .code },       .{ "hpp", .code },        .{ "cc", .code },
+    .{ "rs", .code },        .{ "go", .code },        .{ "py", .code },         .{ "js", .code },
+    .{ "mjs", .code },       .{ "tsx", .code },       .{ "jsx", .code },        .{ "java", .code },
+    .{ "kt", .code },        .{ "cs", .code },        .{ "swift", .code },      .{ "lua", .code },
+    .{ "rb", .code },        .{ "php", .code },       .{ "sh", .code },         .{ "ps1", .code },
+    .{ "html", .code },      .{ "css", .code },       .{ "json", .code },       .{ "toml", .code },
+    .{ "yaml", .code },      .{ "yml", .code },       .{ "xml", .code },        .{ "sql", .code },
 
-    .{ "mp4", .video },     .{ "mkv", .video },     .{ "mov", .video },   .{ "avi", .video },
-    .{ "wmv", .video },     .{ "webm", .video },    .{ "flv", .video },   .{ "m4v", .video },
-    .{ "ts", .video },
+    .{ "pdf", .document },   .{ "doc", .document },   .{ "docx", .document },   .{ "xls", .document },
+    .{ "xlsx", .document },  .{ "ppt", .document },   .{ "pptx", .document },   .{ "odt", .document },
+    .{ "rtf", .document },   .{ "epub", .document },  .{ "csv", .document },    .{ "exe", .executable },
+    .{ "msi", .executable }, .{ "bat", .executable }, .{ "cmd", .executable },  .{ "com", .executable },
+    .{ "dll", .executable }, .{ "sys", .executable }, .{ "appx", .executable }, .{ "msix", .executable },
 
-    .{ "mp3", .audio },     .{ "wav", .audio },     .{ "flac", .audio },  .{ "aac", .audio },
-    .{ "ogg", .audio },     .{ "m4a", .audio },     .{ "wma", .audio },   .{ "opus", .audio },
-
-    .{ "zip", .archive },   .{ "7z", .archive },    .{ "rar", .archive }, .{ "tar", .archive },
-    .{ "gz", .archive },    .{ "xz", .archive },    .{ "zst", .archive }, .{ "bz2", .archive },
-    .{ "iso", .archive },   .{ "cab", .archive },
-
-    .{ "zig", .code },      .{ "zon", .code },      .{ "c", .code },      .{ "h", .code },
-    .{ "cpp", .code },      .{ "hpp", .code },      .{ "cc", .code },     .{ "rs", .code },
-    .{ "go", .code },       .{ "py", .code },       .{ "js", .code },     .{ "mjs", .code },
-    .{ "tsx", .code },      .{ "jsx", .code },      .{ "java", .code },   .{ "kt", .code },
-    .{ "cs", .code },       .{ "swift", .code },    .{ "lua", .code },    .{ "rb", .code },
-    .{ "php", .code },      .{ "sh", .code },       .{ "ps1", .code },    .{ "html", .code },
-    .{ "css", .code },      .{ "json", .code },     .{ "toml", .code },   .{ "yaml", .code },
-    .{ "yml", .code },      .{ "xml", .code },      .{ "sql", .code },
-
-    .{ "pdf", .document },  .{ "doc", .document }, .{ "docx", .document }, .{ "xls", .document },
-    .{ "xlsx", .document }, .{ "ppt", .document },  .{ "pptx", .document }, .{ "odt", .document },
-    .{ "rtf", .document },  .{ "epub", .document }, .{ "csv", .document },
-
-    .{ "exe", .executable }, .{ "msi", .executable }, .{ "bat", .executable }, .{ "cmd", .executable },
-    .{ "com", .executable }, .{ "dll", .executable }, .{ "sys", .executable }, .{ "appx", .executable },
-    .{ "msix", .executable },
-
-    .{ "txt", .text },      .{ "md", .text },       .{ "log", .text },    .{ "ini", .text },
-    .{ "cfg", .text },      .{ "conf", .text },
+    .{ "txt", .text },       .{ "md", .text },        .{ "log", .text },        .{ "ini", .text },
+    .{ "cfg", .text },       .{ "conf", .text },
 });
 
 const max_ext = 8;

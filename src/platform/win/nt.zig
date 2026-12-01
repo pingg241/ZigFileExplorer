@@ -72,12 +72,14 @@ pub const DeleteMode = enum {
 pub fn markDelete(h: HANDLE, mode: DeleteMode) NTSTATUS {
     var iosb: windows.IO_STATUS_BLOCK = undefined;
     if (mode == .posix) {
-        var info: windows.FILE.DISPOSITION.INFORMATION.EX = .{ .Flags = .{
-            .DELETE = true,
-            .POSIX_SEMANTICS = true,
-            // 只读文件直接删（Windows 10 1809+），不用先改属性
-            .IGNORE_READONLY_ATTRIBUTE = true,
-        } };
+        var info: windows.FILE.DISPOSITION.INFORMATION.EX = .{
+            .Flags = .{
+                .DELETE = true,
+                .POSIX_SEMANTICS = true,
+                // 只读文件直接删（Windows 10 1809+），不用先改属性
+                .IGNORE_READONLY_ATTRIBUTE = true,
+            },
+        };
         switch (ntdll.NtSetInformationFile(h, &iosb, &info, @sizeOf(@TypeOf(info)), .DispositionEx)) {
             .INVALID_PARAMETER, .INVALID_INFO_CLASS, .NOT_SUPPORTED => {},
             else => |rc| return rc,
@@ -101,6 +103,43 @@ pub fn clearReadOnly(h: HANDLE) NTSTATUS {
     basic.ChangeTime = 0;
     if (@as(u32, @bitCast(basic.FileAttributes)) == 0) basic.FileAttributes.NORMAL = true;
     return ntdll.NtSetInformationFile(h, &iosb, &basic, @sizeOf(@TypeOf(basic)), .Basic);
+}
+
+/// 把以 DELETE 权限打开的 `h` 改名为 `new_name`（相对于目录句柄 `root`，即同目录改名时只给新名字）。
+/// 先试 FileRenameInformationEx（POSIX 语义，1709+），不支持就退回传统 FileRenameInformation。
+/// `replace` = false 时目标已存在返回 OBJECT_NAME_COLLISION，不会覆盖。
+pub fn rename(h: HANDLE, root: ?HANDLE, new_name: []const u16, replace: bool) NTSTATUS {
+    const Info = windows.FILE.RENAME_INFORMATION;
+    // 结构体按最长路径声明（64 KiB），这里只需要头部 + 名字：用小缓冲区避免爆栈。
+    const head = @offsetOf(Info, "FileName");
+    var buf: [head + 520]u8 align(@alignOf(Info)) = undefined;
+    if (new_name.len * 2 > buf.len - head) return .NAME_TOO_LONG;
+    const info: *Info = @ptrCast(&buf);
+    info.RootDirectory = root;
+    info.FileNameLength = @intCast(new_name.len * 2);
+    const dst: [*]u16 = @ptrCast(@alignCast(&buf[head]));
+    @memcpy(dst[0..new_name.len], new_name);
+    const size: u32 = @intCast(@max(24, head + new_name.len * 2));
+    var iosb: windows.IO_STATUS_BLOCK = undefined;
+    info.Flags = .{ .REPLACE_IF_EXISTS = replace, .POSIX_SEMANTICS = true, .IGNORE_READONLY_ATTRIBUTE = true };
+    switch (ntdll.NtSetInformationFile(h, &iosb, &buf, size, .RenameEx)) {
+        .INVALID_PARAMETER, .INVALID_INFO_CLASS, .NOT_SUPPORTED => {},
+        else => |rc| return rc,
+    }
+    info.Flags = .{ .REPLACE_IF_EXISTS = replace };
+    return ntdll.NtSetInformationFile(h, &iosb, &buf, size, .Rename);
+}
+
+/// 同一目录里改名：用目录句柄做根，只解析一个名字分量。
+pub fn renameAt(dir: HANDLE, old: []const u16, new: []const u16) NTSTATUS {
+    const h = switch (open(dir, old, .{
+        .STANDARD = .{ .RIGHTS = .{ .DELETE = true } },
+    }, .OPEN, .{ .no_follow = true, .backup = true }, .{})) {
+        .ok => |h| h,
+        .err => |e| return e,
+    };
+    defer close(h);
+    return rename(h, dir, new, false);
 }
 
 /// 读属性和重解析 tag（FileAttributeTagInformation）。

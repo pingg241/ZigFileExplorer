@@ -20,6 +20,7 @@ const nt = @import("platform/win/nt.zig");
 const dirscan = @import("platform/win/dirscan.zig");
 const fastdelete = @import("platform/win/fastdelete.zig");
 const shell = @import("platform/win/shell.zig");
+const fastcopy = @import("platform/win/fastcopy.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -67,6 +68,9 @@ pub fn main(init: std.process.Init) !void {
 
     try benchEnumerate(gpa, base_z, scale);
     try benchDelete(gpa, base_z, scale);
+    try benchRename(gpa, base_z, scale);
+    try benchCopyTree(gpa, base_z, scale);
+    try benchCopyBig(gpa, base_z, scale);
 }
 
 fn windowsBuild() u32 {
@@ -477,4 +481,410 @@ fn benchDelete(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
         try out.flush();
     }
     try out.print("\n“相对 zfe” = 该做法耗时 ÷ zfe 并行耗时（大于 1 表示比 zfe 慢）。\n", .{});
+}
+
+// ============================================================================ 3. 重命名
+
+const RenameFn = *const fn ([:0]const u16, nt.HANDLE, []const []const u16, []const []const u16) anyerror!void;
+
+/// zfe：目录句柄做根，NtSetInformationFile(FileRenameInformationEx)，只解析一个名字分量。
+fn renNt(dir_path: [:0]const u16, dir: nt.HANDLE, from: []const []const u16, to: []const []const u16) !void {
+    _ = dir_path;
+    for (from, to) |a, b| {
+        const rc = nt.renameAt(dir, a, b);
+        if (rc != .SUCCESS) {
+            std.debug.print("NT 重命名失败：{t}\n", .{rc});
+            return error.RenameFailed;
+        }
+    }
+}
+
+fn renMoveFileEx(dir_path: [:0]const u16, dir: nt.HANDLE, from: []const []const u16, to: []const []const u16) !void {
+    _ = dir;
+    var a: PathBuf = .{};
+    var b: PathBuf = .{};
+    for (from, to) |x, y| {
+        _ = a.set(dir_path);
+        a.push(x);
+        _ = b.set(dir_path);
+        b.push(y);
+        if (!win32.MoveFileExW(a.z(), b.z(), 0).toBool()) return error.RenameFailed;
+    }
+}
+
+/// 资源管理器里按 F2 改名走的路径：每次一个 IFileOperation::RenameItem + PerformOperations。
+fn renIFileOperation(dir_path: [:0]const u16, dir: nt.HANDLE, from: []const []const u16, to: []const []const u16) !void {
+    _ = dir;
+    var a: PathBuf = .{};
+    var nb: [64]u16 = undefined;
+    for (from, to) |x, y| {
+        _ = a.set(dir_path);
+        a.push(x);
+        @memcpy(nb[0..y.len], y);
+        nb[y.len] = 0;
+        const op = try shell.IFileOperation.create();
+        defer op.release();
+        try op.setOperationFlags(shell.FOF_NO_UI);
+        const item = try shell.IShellItem.fromPath(a.z());
+        defer item.release();
+        try op.renameItem(item, nb[0..y.len :0]);
+        try op.performOperations();
+        if (op.anyOperationsAborted()) return error.Aborted;
+    }
+}
+
+fn renSHFileOperation(dir_path: [:0]const u16, dir: nt.HANDLE, from: []const []const u16, to: []const []const u16) !void {
+    _ = dir;
+    var a: PathBuf = .{};
+    var b: PathBuf = .{};
+    for (from, to) |x, y| {
+        _ = a.set(dir_path);
+        a.push(x);
+        a.buf[a.len + 1] = 0; // 双 0 结尾
+        _ = b.set(dir_path);
+        b.push(y);
+        b.buf[b.len + 1] = 0;
+        var op: shell.SHFILEOPSTRUCTW = .{ .wFunc = shell.FO_RENAME, .pFrom = &a.buf, .pTo = &b.buf, .fFlags = shell.FOF_NO_UI };
+        if (shell.SHFileOperationW(&op) != 0) return error.ShellFailed;
+    }
+}
+
+fn benchRename(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
+    const n: usize = 1000 * scale;
+    var names_a = try gpa.alloc([]u16, n);
+    defer gpa.free(names_a);
+    var names_b = try gpa.alloc([]u16, n);
+    defer gpa.free(names_b);
+    const storage = try gpa.alloc(u16, n * 2 * 16);
+    defer gpa.free(storage);
+    for (0..n) |i| {
+        var nb: [32]u16 = undefined;
+        const a = asciiName(&nb, "a{d}.txt", .{i});
+        names_a[i] = storage[i * 32 ..][0..a.len];
+        @memcpy(names_a[i], a);
+        const b = asciiName(&nb, "b{d}.txt", .{i});
+        names_b[i] = storage[i * 32 + 16 ..][0..b.len];
+        @memcpy(names_b[i], b);
+    }
+    const methods = [_]struct { label: []const u8, f: RenameFn }{
+        .{ .label = "**NtSetInformationFile 相对句柄（zfe）**", .f = renNt },
+        .{ .label = "MoveFileExW", .f = renMoveFileEx },
+        .{ .label = "SHFileOperationW（FO_RENAME，无界面）", .f = renSHFileOperation },
+        .{ .label = "IFileOperation::RenameItem（资源管理器 F2）", .f = renIFileOperation },
+    };
+
+    try out.print("\n### 3. 重命名（同一文件夹里 {d} 个文件逐个改名，每个做法改两遍取好的一遍）\n\n", .{n});
+    try out.print("| 做法 | 总耗时 | 每次 | 相对 zfe |\n|---|---:|---:|---:|\n", .{});
+    try out.flush();
+
+    var dir_path: PathBuf = .{};
+    _ = dir_path.set(base);
+    dir_path.pushAscii("rename", .{});
+    var ntb: [4200]u16 = undefined;
+    const dir = try ntCreateDir(null, toNt(&ntb, dir_path.slice()));
+    defer nt.close(dir);
+    for (names_a) |a| try ntCreateFile(dir, a, false);
+
+    var zfe_ms: f64 = 0;
+    for (methods, 0..) |m, mi| {
+        var best: f64 = std.math.inf(f64);
+        var failed: ?anyerror = null;
+        // a→b 再 b→a，文件回到原名，下一个做法接着用
+        for (0..2) |_| {
+            var t0 = qpc();
+            m.f(dir_path.z(), dir, names_a, names_b) catch |e| {
+                failed = e;
+            };
+            if (failed != null) break;
+            best = @min(best, msSince(t0));
+            t0 = qpc();
+            m.f(dir_path.z(), dir, names_b, names_a) catch |e| {
+                failed = e;
+            };
+            if (failed != null) break;
+            best = @min(best, msSince(t0));
+        }
+        if (failed) |e| {
+            try out.print("| {s} | 失败：{t} | | |\n", .{ m.label, e });
+            // 把文件恢复成 a*：两种名字都试一遍
+            for (names_a, names_b) |a, b| _ = nt.renameAt(dir, b, a);
+        } else {
+            if (mi == 0) zfe_ms = best;
+            try out.print("| {s} | {d:.1} ms | {d:.1} µs | {d:.2}× |\n", .{ m.label, best, best * 1000 / @as(f64, @floatFromInt(n)), best / zfe_ms });
+        }
+        try out.flush();
+    }
+    try out.print("\n界面里一次只改一个名字，每次都远低于一帧（16 ms），这一项主要是核对“自己写的不比系统慢”。\n", .{});
+}
+
+// ============================================================================ 4. 复制一棵目录树
+
+const CopyFn = *const fn (std.mem.Allocator, [:0]const u16, [:0]const u16, []const u16) anyerror!void;
+
+fn copyZfe(comptime threads: u32) CopyFn {
+    return struct {
+        fn f(gpa: std.mem.Allocator, src_dir: [:0]const u16, dst_dir: [:0]const u16, name: []const u16) !void {
+            var stats: fastcopy.Stats = .{};
+            try fastcopy.copyItems(gpa, src_dir, dst_dir, &.{name}, .{ .threads = threads }, &stats);
+            if (stats.failed.load(.monotonic) != 0) {
+                std.debug.print("zfe 复制有 {d} 个失败，第一个：{?d}\n", .{ stats.failed.load(.monotonic), stats.firstError() });
+                return error.CopyFailed;
+            }
+        }
+    }.f;
+}
+
+/// 常见写法：FindFirstFileExW 递归 + CopyFileExW，单线程。
+fn copyWin32(gpa: std.mem.Allocator, src_dir: [:0]const u16, dst_dir: [:0]const u16, name: []const u16) !void {
+    _ = gpa;
+    var a: PathBuf = .{};
+    _ = a.set(src_dir);
+    a.push(name);
+    var b: PathBuf = .{};
+    _ = b.set(dst_dir);
+    b.push(name);
+    try copyWin32Rec(&a, &b);
+}
+
+fn copyWin32Rec(a: *PathBuf, b: *PathBuf) !void {
+    if (!win32.CreateDirectoryW(b.z(), null).toBool()) return error.MkdirFailed;
+    const sa = a.len;
+    const sb = b.len;
+    a.push(L("*"));
+    var fd: win32.WIN32_FIND_DATAW = undefined;
+    const h = win32.FindFirstFileExW(a.z(), win32.FindExInfoBasic, &fd, win32.FindExSearchNameMatch, null, win32.FIND_FIRST_EX_LARGE_FETCH);
+    a.len = sa;
+    a.buf[sa] = 0;
+    if (h == win32.INVALID_HANDLE_VALUE) return error.FindFailed;
+    defer _ = win32.FindClose(h);
+    while (true) {
+        const name = std.mem.sliceTo(&fd.cFileName, 0);
+        if (!(name.len == 1 and name[0] == '.') and !(name.len == 2 and name[0] == '.' and name[1] == '.')) {
+            a.push(name);
+            b.push(name);
+            if (fd.dwFileAttributes & 0x10 != 0) {
+                try copyWin32Rec(a, b);
+            } else if (!win32.CopyFileExW(a.z(), b.z(), null, null, null, win32.COPY_FILE_FAIL_IF_EXISTS).toBool()) {
+                return error.CopyFailed;
+            }
+            a.len = sa;
+            a.buf[sa] = 0;
+            b.len = sb;
+            b.buf[sb] = 0;
+        }
+        if (!win32.FindNextFileW(h, &fd).toBool()) break;
+    }
+}
+
+fn copySHFileOperation(gpa: std.mem.Allocator, src_dir: [:0]const u16, dst_dir: [:0]const u16, name: []const u16) !void {
+    _ = gpa;
+    var a: PathBuf = .{};
+    _ = a.set(src_dir);
+    a.push(name);
+    a.buf[a.len + 1] = 0;
+    var b: PathBuf = .{};
+    _ = b.set(dst_dir);
+    b.buf[b.len + 1] = 0;
+    var op: shell.SHFILEOPSTRUCTW = .{ .wFunc = shell.FO_COPY, .pFrom = &a.buf, .pTo = &b.buf, .fFlags = shell.FOF_NO_UI };
+    const rc = shell.SHFileOperationW(&op);
+    if (rc != 0) {
+        std.debug.print("SHFileOperationW 复制返回 0x{x}\n", .{rc});
+        return error.ShellFailed;
+    }
+}
+
+/// 资源管理器粘贴走的路径。
+fn copyIFileOperation(gpa: std.mem.Allocator, src_dir: [:0]const u16, dst_dir: [:0]const u16, name: []const u16) !void {
+    _ = gpa;
+    var a: PathBuf = .{};
+    _ = a.set(src_dir);
+    a.push(name);
+    const op = try shell.IFileOperation.create();
+    defer op.release();
+    try op.setOperationFlags(shell.FOF_NO_UI);
+    const item = try shell.IShellItem.fromPath(a.z());
+    defer item.release();
+    const dest = try shell.IShellItem.fromPath(dst_dir);
+    defer dest.release();
+    try op.copyItem(item, dest);
+    try op.performOperations();
+    if (op.anyOperationsAborted()) return error.Aborted;
+}
+
+fn benchCopyTree(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
+    const shape: Shape = .{ .dirs = 20 * scale, .subs = 5, .files = 50 };
+    const methods = [_]struct { label: []const u8, f: CopyFn }{
+        .{ .label = "**zfe 并行（每个文件 CopyFile2）**", .f = copyZfe(0) },
+        .{ .label = "zfe 单线程（每个文件 CopyFile2）", .f = copyZfe(1) },
+        .{ .label = "FindFirstFileExW + CopyFileExW 递归", .f = copyWin32 },
+        .{ .label = "SHFileOperationW（FO_COPY，无界面）", .f = copySHFileOperation },
+        .{ .label = "IFileOperation::CopyItem（资源管理器粘贴）", .f = copyIFileOperation },
+    };
+    var src: PathBuf = .{};
+    _ = src.set(base);
+    src.pushAscii("copysrc", .{});
+    var ntb: [4200]u16 = undefined;
+    nt.close(try ntCreateDir(null, toNt(&ntb, src.slice())));
+    var tree: PathBuf = .{};
+    _ = tree.set(src.slice());
+    tree.pushAscii("tree", .{});
+    try makeTree(tree.slice(), shape);
+
+    try out.print("\n### 4. 复制一棵目录树（{d} 个 1 KiB 文件，{d} 个文件夹，同一个盘内）\n\n", .{ shape.total(), shape.dirs * (shape.subs + 1) + 1 });
+    try out.print("| 做法 | 最好一轮 | 每秒文件数 | 相对 zfe |\n|---|---:|---:|---:|\n", .{});
+    try out.flush();
+
+    var zfe_ms: f64 = 0;
+    for (methods, 0..) |m, mi| {
+        var best: f64 = std.math.inf(f64);
+        var failed: ?anyerror = null;
+        for (0..2) |r| {
+            var dst: PathBuf = .{};
+            _ = dst.set(base);
+            dst.pushAscii("copydst-{d}-{d}", .{ mi, r });
+            nt.close(try ntCreateDir(null, toNt(&ntb, dst.slice())));
+            const t0 = qpc();
+            m.f(gpa, src.z(), dst.z(), L("tree")) catch |e| {
+                failed = e;
+            };
+            const ms = msSince(t0);
+            var check: PathBuf = .{};
+            _ = check.set(dst.slice());
+            check.pushAscii("tree\\d{d}\\s4\\f49.txt", .{shape.dirs - 1});
+            if (failed == null and !exists(check.z())) failed = error.Incomplete;
+            cleanup(gpa, dst.z());
+            if (failed != null) break;
+            best = @min(best, ms);
+        }
+        if (failed) |e| {
+            try out.print("| {s} | 失败：{t} | | |\n", .{ m.label, e });
+        } else {
+            if (mi == 0) zfe_ms = best;
+            const per_s = @as(f64, @floatFromInt(shape.total())) / (best / 1000.0);
+            try out.print("| {s} | {d:.0} ms | {d:.0} | {d:.2}× |\n", .{ m.label, best, per_s, best / zfe_ms });
+        }
+        try out.flush();
+    }
+    cleanup(gpa, src.z());
+    try out.print("\n“相对 zfe” = 该做法耗时 ÷ zfe 并行耗时（大于 1 表示比 zfe 慢）。\n", .{});
+}
+
+// ============================================================================ 5. 复制一个大文件
+
+const BigFn = *const fn ([:0]const u16, [:0]const u16) anyerror!void;
+
+fn bigCopyFile2(comptime flags: u32) BigFn {
+    return struct {
+        fn f(a: [:0]const u16, b: [:0]const u16) !void {
+            const p: win32.COPYFILE2_EXTENDED_PARAMETERS = .{ .dwCopyFlags = flags };
+            const hr = win32.CopyFile2(a, b, &p);
+            if (hr < 0) {
+                std.debug.print("CopyFile2 返回 0x{x}\n", .{@as(u32, @bitCast(hr))});
+                return error.CopyFailed;
+            }
+        }
+    }.f;
+}
+
+fn bigCopyFileEx(a: [:0]const u16, b: [:0]const u16) !void {
+    if (!win32.CopyFileExW(a, b, null, null, null, 0).toBool()) return error.CopyFailed;
+}
+
+/// 自己读写：4 MiB 一块，ReadFile → WriteFile，顺序扫描提示。
+fn bigReadWrite(a: [:0]const u16, b: [:0]const u16) !void {
+    const hin = win32.CreateFileW(a, win32.GENERIC_READ, 1, null, win32.OPEN_EXISTING, win32.FILE_FLAG_SEQUENTIAL_SCAN, null);
+    if (hin == win32.INVALID_HANDLE_VALUE) return error.OpenFailed;
+    defer _ = windows.CloseHandle(hin);
+    const hout = win32.CreateFileW(b, win32.GENERIC_WRITE, 0, null, win32.CREATE_ALWAYS, win32.FILE_FLAG_SEQUENTIAL_SCAN, null);
+    if (hout == win32.INVALID_HANDLE_VALUE) return error.OpenFailed;
+    defer _ = windows.CloseHandle(hout);
+    const buf = try std.heap.page_allocator.alloc(u8, 4 << 20);
+    defer std.heap.page_allocator.free(buf);
+    while (true) {
+        var got: u32 = 0;
+        if (!win32.ReadFile(hin, buf.ptr, @intCast(buf.len), &got, null).toBool()) return error.ReadFailed;
+        if (got == 0) break;
+        var put: u32 = 0;
+        if (!win32.WriteFile(hout, buf.ptr, got, &put, null).toBool() or put != got) return error.WriteFailed;
+    }
+}
+
+fn bigIFileOperation(a: [:0]const u16, b: [:0]const u16) !void {
+    const dir = core.path.parent(b).?;
+    var d: PathBuf = .{};
+    _ = d.set(dir);
+    const name = b[dir.len + 1 ..];
+    var nb: [64]u16 = undefined;
+    @memcpy(nb[0..name.len], name);
+    nb[name.len] = 0;
+    const op = try shell.IFileOperation.create();
+    defer op.release();
+    try op.setOperationFlags(shell.FOF_NO_UI);
+    const item = try shell.IShellItem.fromPath(a);
+    defer item.release();
+    const dest = try shell.IShellItem.fromPath(d.z());
+    defer dest.release();
+    try op.copyItemAs(item, dest, nb[0..name.len :0]);
+    try op.performOperations();
+    if (op.anyOperationsAborted()) return error.Aborted;
+}
+
+fn benchCopyBig(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
+    _ = gpa;
+    const mib: u32 = 256 * scale;
+    var src: PathBuf = .{};
+    _ = src.set(base);
+    src.pushAscii("big.bin", .{});
+    {
+        const h = win32.CreateFileW(src.z(), win32.GENERIC_WRITE, 0, null, win32.CREATE_ALWAYS, 0, null);
+        if (h == win32.INVALID_HANDLE_VALUE) return error.CreateFailed;
+        defer _ = windows.CloseHandle(h);
+        const chunk = try std.heap.page_allocator.alloc(u8, 1 << 20);
+        defer std.heap.page_allocator.free(chunk);
+        // 不可压缩的内容，免得透明压缩之类的东西干扰
+        var rng = std.Random.DefaultPrng.init(42);
+        for (0..mib) |_| {
+            rng.random().bytes(chunk);
+            var put: u32 = 0;
+            _ = win32.WriteFile(h, chunk.ptr, @intCast(chunk.len), &put, null);
+        }
+    }
+    defer _ = win32.DeleteFileW(src.z());
+
+    const methods = [_]struct { label: []const u8, f: BigFn }{
+        .{ .label = "**CopyFile2（zfe 采用）**", .f = bigCopyFile2(0) },
+        .{ .label = "CopyFile2 + COPY_FILE_NO_BUFFERING", .f = bigCopyFile2(win32.COPY_FILE_NO_BUFFERING) },
+        .{ .label = "CopyFileExW", .f = bigCopyFileEx },
+        .{ .label = "自己读写（4 MiB 块，ReadFile/WriteFile）", .f = bigReadWrite },
+        .{ .label = "IFileOperation（资源管理器粘贴）", .f = bigIFileOperation },
+    };
+    try out.print("\n### 5. 复制一个 {d} MiB 的文件（同一个盘内）\n\n", .{mib});
+    try out.print("| 做法 | 最好一轮 | 吞吐 | 相对 CopyFile2 |\n|---|---:|---:|---:|\n", .{});
+    try out.flush();
+    var ref_ms: f64 = 0;
+    for (methods, 0..) |m, mi| {
+        var best: f64 = std.math.inf(f64);
+        var failed: ?anyerror = null;
+        for (0..3) |r| {
+            var dst: PathBuf = .{};
+            _ = dst.set(base);
+            dst.pushAscii("big-{d}-{d}.bin", .{ mi, r });
+            const t0 = qpc();
+            m.f(src.z(), dst.z()) catch |e| {
+                failed = e;
+            };
+            const ms = msSince(t0);
+            _ = win32.DeleteFileW(dst.z());
+            if (failed != null) break;
+            best = @min(best, ms);
+        }
+        if (failed) |e| {
+            try out.print("| {s} | 失败：{t} | | |\n", .{ m.label, e });
+        } else {
+            if (mi == 0) ref_ms = best;
+            try out.print("| {s} | {d:.0} ms | {d:.0} MiB/s | {d:.2}× |\n", .{ m.label, best, @as(f64, @floatFromInt(mib)) / (best / 1000), best / ref_ms });
+        }
+        try out.flush();
+    }
+    try out.print("\n大文件瓶颈在磁盘本身，各做法差距小；zfe 单文件用 CopyFile2，是因为它还会走服务器端复制、ODX 卸载和 ReFS 块克隆。\n", .{});
 }

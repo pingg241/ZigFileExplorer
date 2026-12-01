@@ -35,6 +35,7 @@ pub const FOFX_RECYCLEONDELETE = 0x00080000;
 pub const FO_MOVE = 0x1;
 pub const FO_COPY = 0x2;
 pub const FO_DELETE = 0x3;
+pub const FO_RENAME = 0x4;
 
 /// shellapi.h 只在 32 位下 pshpack1，64 位是自然对齐，extern struct 正好一致。
 pub const SHFILEOPSTRUCTW = extern struct {
@@ -90,6 +91,9 @@ pub const IFileOperation = opaque {
     }
     pub fn copyItem(self: *IFileOperation, item: *IShellItem, dest: *IShellItem) com.Error!void {
         try com.check(com.call(fn (*IFileOperation, *IShellItem, *IShellItem, ?[*:0]const u16, ?*anyopaque) callconv(.winapi) HRESULT, self, 16, .{ item, dest, null, null }));
+    }
+    pub fn copyItemAs(self: *IFileOperation, item: *IShellItem, dest: *IShellItem, new_name: [*:0]const u16) com.Error!void {
+        try com.check(com.call(fn (*IFileOperation, *IShellItem, *IShellItem, ?[*:0]const u16, ?*anyopaque) callconv(.winapi) HRESULT, self, 16, .{ item, dest, new_name, null }));
     }
     pub fn deleteItem(self: *IFileOperation, item: *IShellItem) com.Error!void {
         try com.check(com.call(fn (*IFileOperation, *IShellItem, ?*anyopaque) callconv(.winapi) HRESULT, self, 18, .{ item, null }));
@@ -159,5 +163,193 @@ comptime {
         std.debug.assert(@sizeOf(STRRET) == 272);
         std.debug.assert(@offsetOf(SHFILEOPSTRUCTW, "fFlags") == 32);
         std.debug.assert(@sizeOf(SHFILEOPSTRUCTW) == 56);
+    }
+}
+
+// ============================================================================ 系统右键菜单
+//
+// 为什么复用系统的：右键菜单里有第三方扩展（7-Zip、Git、杀毒软件……）、“打开方式”、“发送到”、
+// 共享、属性等，这些只能通过 IContextMenu 拿到，自己画菜单就等于把它们全丢掉。
+// 我们只把“重命名”拦下来自己做（原地编辑框），其余命令都交给 Shell 执行。
+// 剪贴板复制 / 剪切 / 粘贴、删除到回收站、属性对话框也走同一套动词，和资源管理器完全互通。
+
+pub const IID_IContextMenu = guid("000214e4-0000-0000-c000-000000000046");
+pub const IID_IContextMenu2 = guid("000214f4-0000-0000-c000-000000000046");
+pub const IID_IContextMenu3 = guid("bcfce0a0-ec17-11d0-8d10-00a0c90f2719");
+
+pub const CMF_NORMAL = 0x0;
+pub const CMF_EXPLORE = 0x4;
+pub const CMF_CANRENAME = 0x10;
+pub const CMF_EXTENDEDVERBS = 0x100; // 按住 Shift 右键时的扩展命令
+pub const GCS_VERBW = 0x4;
+pub const CMIC_MASK_UNICODE = 0x4000; // = SEE_MASK_UNICODE（shellapi.h）
+pub const CMIC_MASK_SHIFT_DOWN = 0x10000000;
+pub const CMIC_MASK_CONTROL_DOWN = 0x40000000;
+pub const CMIC_MASK_PTINVOKE = 0x20000000;
+
+/// shobjidl.h：pshpack8 下的 CMINVOKECOMMANDINFOEX，64 位自然对齐。
+pub const CMINVOKECOMMANDINFOEX = extern struct {
+    cbSize: u32 = @sizeOf(CMINVOKECOMMANDINFOEX),
+    fMask: u32 = 0,
+    hwnd: ?HWND = null,
+    lpVerb: ?[*:0]const u8 = null,
+    lpParameters: ?[*:0]const u8 = null,
+    lpDirectory: ?[*:0]const u8 = null,
+    nShow: i32 = win32.SW_SHOWNORMAL,
+    dwHotKey: u32 = 0,
+    hIcon: ?*anyopaque = null,
+    lpTitle: ?[*:0]const u8 = null,
+    lpVerbW: ?[*:0]const u16 = null,
+    lpParametersW: ?[*:0]const u16 = null,
+    lpDirectoryW: ?[*:0]const u16 = null,
+    lpTitleW: ?[*:0]const u16 = null,
+    ptInvoke: win32.POINT = .{ .x = 0, .y = 0 },
+};
+
+pub const IContextMenu = opaque {
+    pub fn release(self: *IContextMenu) void {
+        com.release(self);
+    }
+    fn queryInterface(self: *IContextMenu, iid: *const GUID) ?*anyopaque {
+        var out: ?*anyopaque = null;
+        const hr = com.call(fn (*IContextMenu, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT, self, 0, .{ iid, &out });
+        return if (hr < 0) null else out;
+    }
+    /// 返回菜单项数量。命令号从 `first` 开始。
+    pub fn queryContextMenu(self: *IContextMenu, menu: win32.HMENU, first: u32, last: u32, flags: u32) com.Error!void {
+        try com.check(com.call(fn (*IContextMenu, win32.HMENU, u32, u32, u32, u32) callconv(.winapi) HRESULT, self, 3, .{ menu, 0, first, last, flags }));
+    }
+    pub fn invoke(self: *IContextMenu, info: *CMINVOKECOMMANDINFOEX) com.Error!void {
+        try com.check(com.call(fn (*IContextMenu, *CMINVOKECOMMANDINFOEX) callconv(.winapi) HRESULT, self, 4, .{info}));
+    }
+    /// 取命令的“动词”（如 "rename"、"delete"），写进 `buf` 并返回切片。
+    pub fn verb(self: *IContextMenu, offset: u32, buf: []u16) ?[]const u16 {
+        buf[0] = 0;
+        const hr = com.call(fn (*IContextMenu, usize, u32, ?*u32, [*]u16, u32) callconv(.winapi) HRESULT, self, 5, .{ offset, GCS_VERBW, null, buf.ptr, @as(u32, @intCast(buf.len)) });
+        if (hr < 0) return null;
+        return std.mem.sliceTo(buf, 0);
+    }
+
+    /// 菜单弹出期间，“发送到”“打开方式”等子菜单是由扩展自己画的，需要把这几条消息转给它。
+    /// 优先 IContextMenu3（能处理 WM_MENUCHAR），其次 IContextMenu2。
+    pub const Handler = struct {
+        cm3: ?*anyopaque = null,
+        cm2: ?*anyopaque = null,
+
+        pub fn init(cm: *IContextMenu) Handler {
+            if (cm.queryInterface(&IID_IContextMenu3)) |p| return .{ .cm3 = p };
+            if (cm.queryInterface(&IID_IContextMenu2)) |p| return .{ .cm2 = p };
+            return .{};
+        }
+        pub fn deinit(h: *Handler) void {
+            if (h.cm3) |p| com.release(p);
+            if (h.cm2) |p| com.release(p);
+            h.* = .{};
+        }
+        /// 返回 null 表示不处理，交给默认窗口过程。
+        pub fn handle(h: *const Handler, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) ?win32.LRESULT {
+            if (h.cm3) |p| {
+                var res: win32.LRESULT = 0;
+                const hr = com.call(fn (*anyopaque, u32, win32.WPARAM, win32.LPARAM, *win32.LRESULT) callconv(.winapi) HRESULT, p, 7, .{ msg, wp, lp, &res });
+                return if (hr >= 0) res else null;
+            }
+            if (h.cm2) |p| {
+                const hr = com.call(fn (*anyopaque, u32, win32.WPARAM, win32.LPARAM) callconv(.winapi) HRESULT, p, 6, .{ msg, wp, lp });
+                // WM_MENUCHAR 之外的这几条消息，处理后都返回 0
+                return if (hr >= 0) 0 else null;
+            }
+            return null;
+        }
+    };
+};
+
+pub extern "shell32" fn SHBindToParent(*const ITEMIDLIST, *const GUID, *?*anyopaque, ?*?*const ITEMIDLIST) callconv(.winapi) HRESULT;
+
+/// 一组同一文件夹下条目的绝对 PIDL（菜单用完之前必须一直活着）。
+pub const ItemSet = struct {
+    pidls: std.ArrayList(*ITEMIDLIST) = .empty,
+
+    pub fn deinit(s: *ItemSet, gpa: std.mem.Allocator) void {
+        for (s.pidls.items) |p| win32.CoTaskMemFree(p);
+        s.pidls.deinit(gpa);
+    }
+
+    pub fn add(s: *ItemSet, gpa: std.mem.Allocator, full_path: [*:0]const u16) !void {
+        var pidl: ?*ITEMIDLIST = null;
+        try com.check(SHParseDisplayName(full_path, null, &pidl, 0, null));
+        s.pidls.append(gpa, pidl.?) catch |e| {
+            win32.CoTaskMemFree(pidl);
+            return e;
+        };
+    }
+
+    /// 为这些条目取右键菜单对象（IShellFolder::GetUIObjectOf，资源管理器自己也是这么拿的）。
+    pub fn contextMenu(s: *const ItemSet, gpa: std.mem.Allocator, hwnd: HWND) !*IContextMenu {
+        if (s.pidls.items.len == 0) return error.ComCallFailed;
+        var folder_ptr: ?*anyopaque = null;
+        var last: ?*const ITEMIDLIST = null;
+        try com.check(SHBindToParent(s.pidls.items[0], &IID_IShellFolder, &folder_ptr, &last));
+        const folder: *IShellFolder = @ptrCast(folder_ptr.?);
+        defer folder.release();
+        const children = try gpa.alloc(*const ITEMIDLIST, s.pidls.items.len);
+        defer gpa.free(children);
+        children[0] = last.?;
+        for (s.pidls.items[1..], children[1..]) |p, *c| c.* = ILFindLastID(p);
+        var out: ?*anyopaque = null;
+        try com.check(com.call(
+            fn (*IShellFolder, ?HWND, u32, [*]const *const ITEMIDLIST, *const GUID, ?*u32, *?*anyopaque) callconv(.winapi) HRESULT,
+            folder,
+            10,
+            .{ hwnd, @as(u32, @intCast(children.len)), children.ptr, &IID_IContextMenu, null, &out },
+        ));
+        return @ptrCast(out.?);
+    }
+};
+
+/// 文件夹空白处的菜单（新建、粘贴、排序方式、属性……）。
+pub fn backgroundMenu(path: [*:0]const u16, hwnd: HWND) !*IContextMenu {
+    const folder = try IShellFolder.fromPath(path);
+    defer folder.release();
+    var out: ?*anyopaque = null;
+    try com.check(com.call(fn (*IShellFolder, ?HWND, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT, folder, 8, .{ hwnd, &IID_IContextMenu, &out }));
+    return @ptrCast(out.?);
+}
+
+pub extern "shell32" fn ILFindLastID(*const ITEMIDLIST) callconv(.winapi) *const ITEMIDLIST;
+
+/// 不弹菜单，直接执行一个动词（"copy"、"cut"、"paste"、"delete"、"properties"……）。
+/// 有些扩展只在 QueryContextMenu 之后才认得动词，所以先在一个不显示的菜单里查询一次。
+pub fn invokeVerb(cm: *IContextMenu, hwnd: HWND, comptime verb_name: [:0]const u8, flags: u32) !void {
+    const menu = win32.CreatePopupMenu() orelse return error.ComCallFailed;
+    defer _ = win32.DestroyMenu(menu);
+    try cm.queryContextMenu(menu, 1, 0x7FFF, CMF_NORMAL | CMF_CANRENAME);
+    var info: CMINVOKECOMMANDINFOEX = .{
+        .fMask = CMIC_MASK_UNICODE | flags,
+        .hwnd = hwnd,
+        .lpVerb = verb_name,
+        .lpVerbW = std.unicode.utf8ToUtf16LeStringLiteral(verb_name),
+    };
+    try cm.invoke(&info);
+}
+
+/// 按命令号执行（用户在弹出菜单里点了第 `id` 项，`first` 是 QueryContextMenu 时的起始号）。
+pub fn invokeId(cm: *IContextMenu, hwnd: HWND, id: u32, first: u32, pt: win32.POINT, flags: u32) !void {
+    const offset = id - first;
+    var info: CMINVOKECOMMANDINFOEX = .{
+        .fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | flags,
+        .hwnd = hwnd,
+        .lpVerb = @ptrFromInt(offset), // MAKEINTRESOURCEA
+        .lpVerbW = @ptrFromInt(offset),
+        .ptInvoke = pt,
+    };
+    try cm.invoke(&info);
+}
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        // shobjidl.h 的布局（按成员逐个数）：lpVerbW 在 64，ptInvoke 在 96，总大小 104
+        std.debug.assert(@offsetOf(CMINVOKECOMMANDINFOEX, "lpVerbW") == 64);
+        std.debug.assert(@offsetOf(CMINVOKECOMMANDINFOEX, "ptInvoke") == 96);
+        std.debug.assert(@sizeOf(CMINVOKECOMMANDINFOEX) == 104);
     }
 }

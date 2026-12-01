@@ -326,6 +326,32 @@ pub extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u3
 pub extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?windows.HANDLE) callconv(.winapi) windows.HANDLE;
 pub extern "kernel32" fn WriteFile(windows.HANDLE, [*]const u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetTempPathW(u32, [*]u16) callconv(.winapi) u32;
+pub extern "kernel32" fn ReadFile(windows.HANDLE, [*]u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
+pub extern "ntdll" fn RtlNtStatusToDosError(windows.NTSTATUS) callconv(.winapi) u32;
+pub extern "kernel32" fn CreateDirectoryExW([*:0]const u16, [*:0]const u16, ?*anyopaque) callconv(.winapi) BOOL;
+pub const GENERIC_READ: u32 = 0x80000000;
+pub const CREATE_ALWAYS = 2;
+pub const FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
+
+// winbase.h：CopyFile2 / CopyFileExW。
+// https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-copyfile2_extended_parameters
+pub const COPYFILE2_EXTENDED_PARAMETERS = extern struct {
+    dwSize: u32 = @sizeOf(COPYFILE2_EXTENDED_PARAMETERS),
+    dwCopyFlags: u32 = 0,
+    pfCancel: ?*BOOL = null,
+    pProgressRoutine: ?*const anyopaque = null,
+    pvCallbackContext: ?*anyopaque = null,
+};
+comptime {
+    std.debug.assert(@sizeOf(COPYFILE2_EXTENDED_PARAMETERS) == 32);
+}
+pub const COPY_FILE_FAIL_IF_EXISTS = 0x00000001;
+pub const COPY_FILE_DIRECTORY = 0x00000080;
+pub const COPY_FILE_COPY_SYMLINK = 0x00000800;
+pub const COPY_FILE_NO_BUFFERING = 0x00001000;
+pub const COPY_FILE_OPEN_AND_COPY_REPARSE_POINT = 0x00200000;
+pub extern "kernel32" fn CopyFile2([*:0]const u16, [*:0]const u16, ?*const COPYFILE2_EXTENDED_PARAMETERS) callconv(.winapi) i32;
+pub extern "kernel32" fn CopyFileExW([*:0]const u16, [*:0]const u16, ?*const anyopaque, ?*anyopaque, ?*BOOL, u32) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
 
@@ -334,3 +360,89 @@ pub const CLSCTX_INPROC_SERVER = 0x1;
 pub extern "ole32" fn CoCreateInstance(*const windows.GUID, ?*anyopaque, u32, *const windows.GUID, *?*anyopaque) callconv(.winapi) HRESULT;
 pub extern "ole32" fn CoTaskMemFree(?*anyopaque) callconv(.winapi) void;
 pub extern "ole32" fn CoUninitialize() callconv(.winapi) void;
+
+// ---- 菜单（winuser.h）
+pub const TPM_RIGHTBUTTON = 0x0002;
+pub const TPM_RETURNCMD = 0x0100;
+pub extern "user32" fn CreatePopupMenu() callconv(.winapi) ?HMENU;
+pub extern "user32" fn DestroyMenu(HMENU) callconv(.winapi) BOOL;
+pub extern "user32" fn TrackPopupMenuEx(HMENU, u32, i32, i32, HWND, ?*anyopaque) callconv(.winapi) i32;
+pub extern "user32" fn GetCursorPos(*POINT) callconv(.winapi) BOOL;
+pub extern "user32" fn ClientToScreen(HWND, *POINT) callconv(.winapi) BOOL;
+pub const WM_DRAWITEM = 0x002B;
+pub const WM_MEASUREITEM = 0x002C;
+pub const WM_CONTEXTMENU = 0x007B;
+pub const WM_INITMENUPOPUP = 0x0117;
+pub const WM_MENUCHAR = 0x0120;
+pub const WM_RBUTTONDOWN = 0x0204;
+pub const WM_RBUTTONUP = 0x0205;
+pub const WM_TIMER = 0x0113;
+pub const WM_SETFONT = 0x0030;
+pub const WM_GETDLGCODE = 0x0087;
+pub const WM_CTLCOLOREDIT = 0x0133;
+pub const EM_SETSEL = 0x00B1;
+pub const EM_LIMITTEXT = 0x00C5;
+pub const DLGC_WANTALLKEYS = 0x0004;
+pub const VK_SHIFT = 0x10;
+pub const VK_DELETE = 0x2E;
+pub const VK_APPS = 0x5D;
+pub const VK_F2 = 0x71;
+pub const VK_F10 = 0x79;
+pub const WS_CHILD: u32 = 0x40000000;
+pub const WS_VISIBLE: u32 = 0x10000000;
+pub const WS_BORDER: u32 = 0x00800000;
+pub const WS_CLIPCHILDREN: u32 = 0x02000000;
+pub const ES_AUTOHSCROLL: u32 = 0x0080;
+pub const GWLP_WNDPROC = -4;
+pub const MB_YESNO = 0x00000004;
+pub const MB_ICONWARNING = 0x00000030;
+pub const MB_DEFBUTTON2 = 0x00000100;
+pub const IDYES = 6;
+pub extern "user32" fn SetTimer(?HWND, usize, u32, ?*anyopaque) callconv(.winapi) usize;
+pub extern "user32" fn KillTimer(?HWND, usize) callconv(.winapi) BOOL;
+pub extern "user32" fn SendMessageW(HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+pub extern "user32" fn CallWindowProcW(WNDPROC, HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+pub extern "user32" fn SetFocus(?HWND) callconv(.winapi) ?HWND;
+pub extern "user32" fn GetFocus() callconv(.winapi) ?HWND;
+pub extern "user32" fn GetWindowTextW(HWND, [*]u16, i32) callconv(.winapi) i32;
+pub extern "user32" fn MoveWindow(HWND, i32, i32, i32, i32, BOOL) callconv(.winapi) BOOL;
+pub extern "user32" fn GetParent(HWND) callconv(.winapi) ?HWND;
+
+// ---- GDI：只给原生编辑框（重命名）配字体和颜色
+pub const HFONT = *opaque {};
+pub const HGDIOBJ = *anyopaque;
+pub extern "gdi32" fn CreateFontW(i32, i32, i32, i32, i32, u32, u32, u32, u32, u32, u32, u32, u32, [*:0]const u16) callconv(.winapi) ?HFONT;
+pub extern "gdi32" fn DeleteObject(HGDIOBJ) callconv(.winapi) BOOL;
+pub extern "gdi32" fn CreateSolidBrush(u32) callconv(.winapi) ?HBRUSH;
+pub extern "gdi32" fn SetTextColor(HDC, u32) callconv(.winapi) u32;
+pub extern "gdi32" fn SetBkColor(HDC, u32) callconv(.winapi) u32;
+pub const FW_NORMAL = 400;
+pub const DEFAULT_CHARSET = 1;
+pub const CLEARTYPE_QUALITY = 5;
+
+// ---- 目录变化通知（ReadDirectoryChangesW，重叠 I/O）
+pub const OVERLAPPED = extern struct {
+    Internal: usize = 0,
+    InternalHigh: usize = 0,
+    Offset: u32 = 0,
+    OffsetHigh: u32 = 0,
+    hEvent: ?windows.HANDLE = null,
+};
+pub const FILE_LIST_DIRECTORY = 0x0001;
+pub const FILE_SHARE_ALL = 0x7;
+pub const OPEN_EXISTING = 3;
+pub const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+pub const FILE_FLAG_OVERLAPPED = 0x40000000;
+pub const FILE_NOTIFY_CHANGE_FILE_NAME = 0x1;
+pub const FILE_NOTIFY_CHANGE_DIR_NAME = 0x2;
+pub const FILE_NOTIFY_CHANGE_ATTRIBUTES = 0x4;
+pub const FILE_NOTIFY_CHANGE_SIZE = 0x8;
+pub const FILE_NOTIFY_CHANGE_LAST_WRITE = 0x10;
+pub const WAIT_OBJECT_0 = 0;
+pub extern "kernel32" fn ReadDirectoryChangesW(windows.HANDLE, *anyopaque, u32, BOOL, u32, ?*u32, ?*OVERLAPPED, ?*anyopaque) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CreateEventW(?*anyopaque, BOOL, BOOL, ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
+pub extern "kernel32" fn SetEvent(windows.HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn WaitForMultipleObjects(u32, [*]const windows.HANDLE, BOOL, u32) callconv(.winapi) u32;
+pub extern "kernel32" fn GetOverlappedResult(windows.HANDLE, *OVERLAPPED, *u32, BOOL) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CancelIoEx(windows.HANDLE, ?*OVERLAPPED) callconv(.winapi) BOOL;
+pub extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) BOOL;

@@ -3,8 +3,11 @@
 //! 设计要点：
 //!   * 虚拟列表：只为屏幕上可见的几十行生成文本和绘制命令，100 万个条目和 100 个条目一样流畅。
 //!   * UI 线程不做磁盘 I/O；扫描和首次排序都在后台线程（见 loader.zig）。
-//!   * 不用 Shell 命名空间（IShellFolder / IShellItem / 属性系统 / 图标覆盖层 / 缩略图处理程序），
-//!     这些才是系统资源管理器慢的主要原因。
+//!   * 浏览不经过 Shell 命名空间（IShellFolder / 属性系统 / 图标覆盖层 / 缩略图处理程序），
+//!     这些才是系统资源管理器慢的主要原因（实测对比见 src/bench.zig）。
+//!   * 只有自己实现不了的才交给 Shell：右键菜单（含第三方扩展）、剪贴板复制/剪切/粘贴、
+//!     删除到回收站、属性对话框。它们都走 IContextMenu 动词，和系统资源管理器完全互通。
+//!   * 永久删除（Shift+Delete）用自己的多线程 NT 实现（platform/win/fastdelete.zig）。
 //!   * 外观按 Windows 11 的样子画：跟随系统深浅色、标题栏与工具栏同色、圆角悬停/选中态、
 //!     细滚动条、平滑滚动。全部是 Direct2D 矢量绘制，每帧只有几百个绘制命令。
 
@@ -16,6 +19,9 @@ const dwrite = @import("../platform/win/dwrite.zig");
 const dirscan = @import("../platform/win/dirscan.zig");
 const loader_mod = @import("loader.zig");
 const theme = @import("theme.zig");
+const shell = @import("../platform/win/shell.zig");
+const fastdelete = @import("../platform/win/fastdelete.zig");
+const watcher_mod = @import("../platform/win/watcher.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -62,7 +68,7 @@ const Button = enum(u2) {
     }
 
     fn rect(b: Button) d2d.RectF {
-        const x = btn_x0 + @as(f32, @floatFromInt(@intFromEnum(b))) * (btn_size + btn_gap);
+        const x = btn_x0 + @as(f32, @floatFromInt(@backingInt(b))) * (btn_size + btn_gap);
         return .{ .left = x, .top = btn_y, .right = x + btn_size, .bottom = btn_y + btn_size };
     }
 };
@@ -103,10 +109,37 @@ forward: std.ArrayList([]u16) = .empty,
 list: entries.List = .{},
 sort_key: entries.SortKey = .name,
 sort_dir: entries.Direction = .asc,
-/// 选中的“显示行”。
-sel: ?u32 = null,
-/// 加载完成后要选中的名字（返回上一级时选中刚离开的文件夹，和资源管理器一致）。
+/// 键盘焦点所在的“显示行”。
+focus: ?u32 = null,
+/// Shift 范围选择的起点（显示行）。
+anchor: ?u32 = null,
+/// 选中的条目，按“条目下标”记录，所以重新排序不影响选择。
+selected: std.DynamicBitSetUnmanaged = .{},
+/// 加载完成后要聚焦并选中的名字（返回上一级时选中刚离开的文件夹，和资源管理器一致）。
 select_after_load: std.ArrayList(u16) = .empty,
+/// 静默刷新（目录变化、删除、重命名之后）要恢复的选中项和滚动位置。
+keep_selected: std.ArrayList([]u16) = .empty,
+keep_scroll: ?f32 = null,
+/// 加载完成后对焦点项进入重命名（新建文件夹之后）。
+rename_after_load: bool = false,
+
+watcher: ?*watcher_mod.Watcher = null,
+/// 每次换目录加一；旧目录监视线程发来的过期消息据此丢弃。
+watch_tag: usize = 0,
+/// 右键菜单弹出期间，把子菜单绘制消息转给 Shell 扩展。
+menu_handler: shell.IContextMenu.Handler = .{},
+/// 原地重命名用的原生编辑框（输入法、剪贴板、撤销都由系统提供）。
+edit: ?win32.HWND = null,
+edit_old_proc: isize = 0,
+edit_font: ?win32.HFONT = null,
+edit_brush: ?win32.HBRUSH = null,
+edit_brush_color: u32 = 0,
+edit_name: std.ArrayList(u16) = .empty,
+/// 正在后台进行的永久删除。
+del_job: ?*DeleteJob = null,
+/// 操作结果提示（显示在状态栏，换目录时清除）。
+notice: std.ArrayList(u16) = .empty,
+notice_is_error: bool = false,
 /// 当前显示的滚动位置和目标位置（滚轮平滑滚动时两者不同）。
 scroll: f32 = 0,
 scroll_target: f32 = 0,
@@ -154,7 +187,7 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
         0,
         class_name,
         L("zfe"),
-        win32.WS_OVERLAPPEDWINDOW,
+        win32.WS_OVERLAPPEDWINDOW | win32.WS_CLIPCHILDREN, // 重命名编辑框不被 Direct2D 盖住
         win32.CW_USEDEFAULT,
         win32.CW_USEDEFAULT,
         1100,
@@ -193,26 +226,100 @@ fn fitToWorkArea(self: *App) void {
 
 // ======================================================================== 导航
 
-const HistoryMode = enum { push, no_history };
+/// push：普通前进（记历史）；no_history：后退/前进/刷新；
+/// silent：同一目录静默重扫（目录变化、删除、重命名之后），不清空列表、保留选中和滚动位置。
+const HistoryMode = enum { push, no_history, silent };
 
 fn navigate(self: *App, target: []const u16, mode: HistoryMode) !void {
+    if (mode != .silent) {
+        self.endRename(false);
+        self.notice.clearRetainingCapacity();
+        self.clearKeep();
+    }
     if (mode == .push) {
         try self.back.append(self.gpa, try self.gpa.dupe(u16, self.path.items));
         for (self.forward.items) |p| self.gpa.free(p);
         self.forward.clearRetainingCapacity();
     }
-    self.path.clearRetainingCapacity();
-    try self.path.appendSlice(self.gpa, target);
-    self.updateTitle();
+    if (mode != .silent) {
+        self.path.clearRetainingCapacity();
+        try self.path.appendSlice(self.gpa, target);
+        self.updateTitle();
+    }
 
     if (target.len == 0) {
         self.loader.invalidate();
+        self.stopWatcher();
         try self.loadDrives();
         return;
     }
-    self.status = .loading;
+    if (mode != .silent) {
+        self.status = .loading;
+        self.restartWatcher();
+    }
     _ = try self.loader.start(target, self.sort_key, self.sort_dir);
     self.invalidate();
+}
+
+fn stopWatcher(self: *App) void {
+    if (self.watcher) |w| w.destroy();
+    self.watcher = null;
+    self.watch_tag +%= 1;
+}
+
+fn restartWatcher(self: *App) void {
+    self.stopWatcher();
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    const p = self.path.items;
+    if (p.len >= buf.len) return;
+    @memcpy(buf[0..p.len], p);
+    buf[p.len] = 0;
+    self.watcher = watcher_mod.Watcher.start(buf[0..p.len :0], self.hwnd, WM_DIR_CHANGED, self.watch_tag);
+}
+
+fn clearKeep(self: *App) void {
+    for (self.keep_selected.items) |n| self.gpa.free(n);
+    self.keep_selected.clearRetainingCapacity();
+    self.keep_scroll = null;
+    self.rename_after_load = false;
+}
+
+/// 静默重扫当前目录：记下选中项（按名字）、焦点和滚动位置，扫完后恢复。
+fn refreshSilent(self: *App) void {
+    if (self.path.items.len == 0) return;
+    self.clearKeep();
+    var it = self.selected.iterator(.{});
+    while (it.next()) |idx| {
+        const n = self.gpa.dupe(u16, self.list.name(@intCast(idx))) catch break;
+        self.keep_selected.append(self.gpa, n) catch {
+            self.gpa.free(n);
+            break;
+        };
+    }
+    self.select_after_load.clearRetainingCapacity();
+    if (self.focus) |row| self.select_after_load.appendSlice(self.gpa, self.list.name(self.rowIdx(row))) catch {};
+    self.keep_scroll = self.scroll;
+    self.reloadSilent();
+}
+
+/// 用已经设好的 keep_* / select_after_load 重扫。
+fn reloadSilent(self: *App) void {
+    var buf: [core.path.max_len]u16 = undefined;
+    const p = buf[0..self.path.items.len];
+    @memcpy(p, self.path.items);
+    self.navigate(p, .silent) catch |e| self.report(e);
+}
+
+/// 扫描完成后只选中并聚焦 `name`（新建、重命名之后）。
+fn keepOnly(self: *App, name: []const u16, rename: bool) void {
+    self.clearKeep();
+    self.select_after_load.clearRetainingCapacity();
+    self.select_after_load.appendSlice(self.gpa, name) catch {};
+    if (self.gpa.dupe(u16, name)) |n| {
+        self.keep_selected.append(self.gpa, n) catch self.gpa.free(n);
+    } else |_| {}
+    self.keep_scroll = self.scroll;
+    self.rename_after_load = rename;
 }
 
 fn goUp(self: *App) !void {
@@ -244,14 +351,21 @@ fn goForward(self: *App) !void {
 }
 
 fn refresh(self: *App) !void {
-    if (self.sel) |row| {
-        self.select_after_load.clearRetainingCapacity();
-        try self.select_after_load.appendSlice(self.gpa, self.list.name(self.list.order.items[row]));
+    var name_buf: [256]u16 = undefined;
+    var name: []const u16 = &.{};
+    if (self.focus) |row| {
+        const n = self.list.name(self.rowIdx(row));
+        if (n.len <= name_buf.len) {
+            @memcpy(name_buf[0..n.len], n);
+            name = name_buf[0..n.len];
+        }
     }
     var buf: [core.path.max_len]u16 = undefined;
     const p = buf[0..self.path.items.len];
     @memcpy(p, self.path.items);
     try self.navigate(p, .no_history);
+    self.select_after_load.clearRetainingCapacity();
+    try self.select_after_load.appendSlice(self.gpa, name);
 }
 
 fn buttonEnabled(self: *const App, b: Button) bool {
@@ -272,9 +386,9 @@ fn pressButton(self: *App, b: Button) !void {
     }
 }
 
-/// 打开选中项：文件夹进入，文件交给系统文件关联（ShellExecuteW）。
+/// 打开焦点项：文件夹进入，文件交给系统文件关联（ShellExecuteW）。
 fn openSelected(self: *App) !void {
-    const row = self.sel orelse return;
+    const row = self.focus orelse return;
     const idx = self.list.order.items[row];
     const name = self.list.name(idx);
     const attrs = self.list.items.items(.attrs)[idx];
@@ -313,9 +427,8 @@ fn loadDrives(self: *App) !void {
     }
     try self.list.sort(self.gpa, .name, .asc);
     self.status = .idle;
-    self.sel = if (self.list.len() > 0) 0 else null;
-    self.applySelectAfterLoad();
-    self.jumpTo(0);
+    try self.resetSelection();
+    self.applyAfterLoad();
     self.invalidate();
 }
 
@@ -330,36 +443,81 @@ fn onScanDone(self: *App, r: *loader_mod.Result) void {
         self.status = .{ .failed = e };
         self.list.deinit(self.gpa);
         self.list = .{};
-        self.sel = null;
     } else {
         // 把扫描结果“偷”过来，避免拷贝；r.list 置空后再 destroy。
         self.list.deinit(self.gpa);
         self.list = r.list;
         r.list = .{};
         self.status = .{ .ok = .{ .elapsed_ns = r.elapsed_ns } };
-        self.sel = if (self.list.len() > 0) 0 else null;
         // 扫描期间用户可能改了排序方式
         if (r.sort_key != self.sort_key or r.sort_dir != self.sort_dir)
             self.list.sort(self.gpa, self.sort_key, self.sort_dir) catch {};
-        self.applySelectAfterLoad();
     }
-    self.jumpTo(0);
-    self.ensureVisible();
+    self.resetSelection() catch {};
+    self.applyAfterLoad();
     self.invalidate();
 }
 
-fn applySelectAfterLoad(self: *App) void {
-    defer self.select_after_load.clearRetainingCapacity();
-    const want = self.select_after_load.items;
-    if (want.len == 0) return;
+fn resetSelection(self: *App) !void {
+    self.selected.resize(self.gpa, self.list.len(), false) catch |e| {
+        self.selected.deinit(self.gpa);
+        self.selected = .{};
+        return e;
+    };
+    self.selected.unsetAll();
+    self.focus = if (self.list.len() > 0) 0 else null;
+    self.anchor = self.focus;
+}
+
+fn findRow(self: *const App, want: []const u16) ?u32 {
+    if (want.len == 0) return null;
     for (self.list.order.items, 0..) |idx, row| {
         const name = self.list.name(idx);
-        if (name.len == want.len and startsWithIgnoreCase(name, want)) {
-            self.sel = @intCast(row);
-            return;
-        }
+        if (name.len == want.len and startsWithIgnoreCase(name, want)) return @intCast(row);
     }
+    return null;
 }
+
+/// 新列表到手后：恢复选中项 / 焦点 / 滚动位置，或者按“返回上一级时选中刚离开的文件夹”处理。
+fn applyAfterLoad(self: *App) void {
+    defer {
+        self.select_after_load.clearRetainingCapacity();
+        const rename = self.rename_after_load;
+        self.clearKeep();
+        if (rename) self.beginRename();
+    }
+    if (self.keep_scroll) |sc| {
+        // 静默刷新：按名字找回选中项。用哈希集合，选中几万个也只是一遍扫描。
+        if (self.keep_selected.items.len > 0) {
+            var set: std.HashMapUnmanaged([]const u16, void, NameCtx, 80) = .empty;
+            defer set.deinit(self.gpa);
+            for (self.keep_selected.items) |n| set.put(self.gpa, n, {}) catch break;
+            var i: u32 = 0;
+            while (i < self.list.len()) : (i += 1) {
+                if (set.contains(self.list.name(i))) self.selected.set(i);
+            }
+        }
+        if (self.findRow(self.select_after_load.items)) |row| {
+            self.focus = row;
+            self.anchor = row;
+        }
+        self.jumpTo(sc);
+        if (self.rename_after_load) self.ensureVisible();
+        return;
+    }
+    self.jumpTo(0);
+    if (self.findRow(self.select_after_load.items)) |row| self.selectOnly(row);
+    self.ensureVisible();
+}
+
+const NameCtx = struct {
+    pub fn hash(_: NameCtx, k: []const u16) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(k));
+    }
+    pub fn eql(_: NameCtx, a: []const u16, b: []const u16) bool {
+        return std.mem.eql(u16, a, b);
+    }
+};
 
 fn setSort(self: *App, key: entries.SortKey) void {
     if (self.sort_key == key) {
@@ -368,12 +526,12 @@ fn setSort(self: *App, key: entries.SortKey) void {
         self.sort_key = key;
         self.sort_dir = .asc;
     }
-    // 保持选中的是同一个条目
-    const sel_idx: ?u32 = if (self.sel) |row| self.list.order.items[row] else null;
+    // 选择按条目下标记录，不受排序影响；焦点和范围起点是“显示行”，要换算回去
+    const focus_idx: ?u32 = if (self.focus) |row| self.rowIdx(row) else null;
+    const anchor_idx: ?u32 = if (self.anchor) |row| self.rowIdx(row) else null;
     self.list.sort(self.gpa, self.sort_key, self.sort_dir) catch return;
-    if (sel_idx) |want| {
-        self.sel = @intCast(std.mem.indexOfScalar(u32, self.list.order.items, want).?);
-    }
+    if (focus_idx) |want| self.focus = @intCast(std.mem.indexOfScalar(u32, self.list.order.items, want).?);
+    if (anchor_idx) |want| self.anchor = @intCast(std.mem.indexOfScalar(u32, self.list.order.items, want).?);
     self.ensureVisible();
     self.invalidate();
 }
@@ -442,7 +600,7 @@ fn jumpTo(self: *App, y: f32) void {
 }
 
 fn ensureVisible(self: *App) void {
-    const row = self.sel orelse return self.clampScroll();
+    const row = self.focus orelse return self.clampScroll();
     const y = @as(f32, @floatFromInt(row)) * row_h;
     var t = self.scroll_target;
     if (y < t) t = y;
@@ -499,11 +657,66 @@ fn currentHit(self: *const App) Hit {
 
 // ======================================================================== 选择 / 键盘
 
+fn rowIdx(self: *const App, row: u32) u32 {
+    return self.list.order.items[row];
+}
+
+fn keyDown(vk: i32) bool {
+    return win32.GetKeyState(vk) < 0;
+}
+
+fn clearSelection(self: *App) void {
+    self.selected.unsetAll();
+}
+
+fn selectOnly(self: *App, row: u32) void {
+    self.selected.unsetAll();
+    self.selected.set(self.rowIdx(row));
+    self.focus = row;
+    self.anchor = row;
+}
+
+/// 选中 [a, b]（显示行，含两端）。`additive` = 按住 Ctrl，保留原有选择。
+fn selectRange(self: *App, a: u32, b: u32, additive: bool) void {
+    if (!additive) self.selected.unsetAll();
+    var r = @min(a, b);
+    while (r <= @max(a, b)) : (r += 1) self.selected.set(self.rowIdx(r));
+}
+
+fn selectAll(self: *App) void {
+    if (self.list.len() == 0) return;
+    self.selected.setRangeValue(.{ .start = 0, .end = self.list.len() }, true);
+    self.invalidate();
+}
+
+/// 鼠标点击一行：普通点击只选这一行，Ctrl 切换，Shift 从起点选到这里（可与 Ctrl 组合）。
+fn clickRow(self: *App, row: u32, ctrl: bool, shift: bool) void {
+    if (shift) {
+        self.selectRange(self.anchor orelse row, row, ctrl);
+        self.focus = row;
+    } else if (ctrl) {
+        self.selected.toggle(self.rowIdx(row));
+        self.focus = row;
+        self.anchor = row;
+    } else {
+        self.selectOnly(row);
+    }
+}
+
+/// 方向键 / 翻页：和资源管理器一样，Shift 扩展选择，Ctrl 只移动焦点（再按 Ctrl+空格选中）。
 fn moveSel(self: *App, delta: i64) void {
     const n = self.rowCount();
     if (n == 0) return;
-    const cur: i64 = if (self.sel) |s| s else -1;
-    self.sel = @intCast(std.math.clamp(cur + delta, 0, @as(i64, n) - 1));
+    const cur: i64 = if (self.focus) |s| s else -1;
+    const row: u32 = @intCast(std.math.clamp(cur + delta, 0, @as(i64, n) - 1));
+    if (keyDown(win32.VK_SHIFT)) {
+        self.selectRange(self.anchor orelse row, row, keyDown(win32.VK_CONTROL));
+        self.focus = row;
+    } else if (keyDown(win32.VK_CONTROL)) {
+        self.focus = row;
+    } else {
+        self.selectOnly(row);
+    }
     self.ensureVisible();
     self.invalidate();
 }
@@ -524,13 +737,13 @@ fn typeAhead(self: *App, ch: u16, time: u32) void {
     const n = self.rowCount();
     if (n == 0) return;
     // 从当前位置开始找；单字符重复按时跳到下一个
-    const start: u32 = if (self.sel) |s| (if (self.typeahead_len == 1) (s + 1) % n else s) else 0;
+    const start: u32 = if (self.focus) |s| (if (self.typeahead_len == 1) (s + 1) % n else s) else 0;
     var k: u32 = 0;
     while (k < n) : (k += 1) {
         const row = (start + k) % n;
         const name = self.list.name(self.list.order.items[row]);
         if (name.len >= prefix.len and startsWithIgnoreCase(name, prefix)) {
-            self.sel = row;
+            self.selectOnly(row);
             self.ensureVisible();
             self.invalidate();
             return;
@@ -548,7 +761,28 @@ fn startsWithIgnoreCase(s: []const u16, prefix: []const u16) bool {
 }
 
 fn onKey(self: *App, vk: usize) !void {
+    const ctrl = keyDown(win32.VK_CONTROL);
+    const shift = keyDown(win32.VK_SHIFT);
+    if (ctrl) switch (vk) {
+        'A' => return self.selectAll(),
+        'C' => return self.invokeOnSelection("copy"),
+        'X' => return self.invokeOnSelection("cut"),
+        'V' => return self.pasteHere(),
+        'N' => if (shift) return self.newFolder(),
+        ' ' => if (self.focus) |row| {
+            self.selected.toggle(self.rowIdx(row));
+            self.anchor = row;
+            return self.invalidate();
+        },
+        else => {},
+    };
     switch (vk) {
+        win32.VK_DELETE => if (shift) self.deletePermanently() else self.invokeOnSelection("delete"),
+        win32.VK_F2 => self.beginRename(),
+        win32.VK_ESCAPE => {
+            self.clearSelection();
+            self.invalidate();
+        },
         win32.VK_UP => self.moveSel(-1),
         win32.VK_DOWN => self.moveSel(1),
         win32.VK_PRIOR => self.moveSel(-self.pageRows()),
@@ -564,6 +798,7 @@ fn onKey(self: *App, vk: usize) !void {
 
 fn onSysKey(self: *App, vk: usize) !bool {
     switch (vk) {
+        win32.VK_RETURN => self.invokeOnSelection("properties"), // Alt+Enter
         win32.VK_LEFT => try self.goBack(),
         win32.VK_RIGHT => try self.goForward(),
         win32.VK_UP => try self.goUp(),
@@ -626,6 +861,7 @@ fn dragThumbTo(self: *App, thumb_top: f32) void {
 }
 
 fn onMouseDown(self: *App, x: f32, y: f32) void {
+    self.endRename(true); // 点到编辑框外面 = 提交（资源管理器的行为）
     self.mouse_x = x;
     self.mouse_y = y;
     switch (self.hitTest(x, y)) {
@@ -639,7 +875,8 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
             .modified => .modified,
             .size => .size,
         }),
-        .row => |row| self.sel = row,
+        .row => |row| self.clickRow(row, keyDown(win32.VK_CONTROL), keyDown(win32.VK_SHIFT)),
+        .list_blank => if (!keyDown(win32.VK_CONTROL)) self.clearSelection(),
         .scrollbar => {
             const t = self.thumbRect(true).?;
             if (y >= t.top and y < t.bottom) {
@@ -653,7 +890,19 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
                 self.startScrollAnimation();
             }
         },
-        .address, .list_blank, .none => {},
+        .address, .none => {},
+    }
+    self.invalidate();
+}
+
+/// 右键按下：点在未选中的行上就只选它（和资源管理器一致），点在空白处清空选择。
+fn onRightDown(self: *App, x: f32, y: f32) void {
+    switch (self.hitTest(x, y)) {
+        .row => |row| if (!self.selected.isSet(self.rowIdx(row))) self.selectOnly(row) else {
+            self.focus = row;
+        },
+        .list_blank => self.clearSelection(),
+        else => {},
     }
     self.invalidate();
 }
@@ -672,6 +921,7 @@ fn onMouseUp(self: *App, x: f32, y: f32) void {
 }
 
 fn onWheel(self: *App, delta: i16) void {
+    self.endRename(true); // 编辑框不跟着滚动，和资源管理器一样先提交
     var lines: u32 = 3;
     _ = win32.SystemParametersInfoW(win32.SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
     self.scroll_target -= @as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA * @as(f32, @floatFromInt(lines)) * row_h;
@@ -722,6 +972,410 @@ fn report(self: *App, err: anyerror) void {
 
 fn invalidate(self: *App) void {
     _ = win32.InvalidateRect(self.hwnd, null, .FALSE);
+}
+
+// ======================================================================== 文件操作
+
+pub const WM_DIR_CHANGED = win32.WM_APP + 2;
+const WM_DELETE_DONE = win32.WM_APP + 3;
+const WM_RENAME_END = win32.WM_APP + 4;
+const timer_refresh: usize = 1;
+const timer_progress: usize = 2;
+/// 目录变化通知合并窗口：批量复制时一秒钟可能有几千条通知，合并成一次重扫。
+const refresh_debounce_ms = 150;
+
+fn setNotice(self: *App, comptime fmt: []const u8, args: anytype, is_error: bool) void {
+    var tmp: [512]u8 = undefined;
+    const s = std.fmt.bufPrint(&tmp, fmt, args) catch tmp[0..0];
+    self.notice.clearRetainingCapacity();
+    const w = self.notice.addManyAsSlice(self.gpa, s.len) catch return;
+    const n = std.unicode.utf8ToUtf16Le(w, s) catch 0;
+    self.notice.shrinkRetainingCapacity(n);
+    self.notice_is_error = is_error;
+    self.invalidate();
+}
+
+/// 第 `idx` 个条目的完整路径，以 0 结尾。驱动器视图里 "C:" → "C:\"。
+fn fullPathZ(self: *const App, buf: *[core.path.max_len + 1]u16, idx: u32) ?[:0]const u16 {
+    const name = self.list.name(idx);
+    if (self.path.items.len == 0) {
+        buf[0] = name[0];
+        buf[1] = ':';
+        buf[2] = '\\';
+        buf[3] = 0;
+        return buf[0..3 :0];
+    }
+    const full = core.path.join(buf[0..core.path.max_len], self.path.items, name) catch return null;
+    buf[full.len] = 0;
+    return buf[0..full.len :0];
+}
+
+fn currentPathZ(self: *const App, buf: *[core.path.max_len + 1]u16) ?[:0]const u16 {
+    const p = self.path.items;
+    if (p.len == 0 or p.len >= buf.len) return null;
+    @memcpy(buf[0..p.len], p);
+    buf[p.len] = 0;
+    return buf[0..p.len :0];
+}
+
+fn collectSelection(self: *const App, set: *shell.ItemSet) !void {
+    const buf = try self.gpa.create([core.path.max_len + 1]u16);
+    defer self.gpa.destroy(buf);
+    var it = self.selected.iterator(.{});
+    while (it.next()) |idx| {
+        const p = self.fullPathZ(buf, @intCast(idx)) orelse continue;
+        try set.add(self.gpa, p);
+    }
+}
+
+fn shellFailed(self: *App, what: []const u8, e: anyerror) void {
+    // 用户在 Shell 自己的对话框里点了“取消”：HRESULT_FROM_WIN32(ERROR_CANCELLED)，不算错误
+    if (e == error.ComCallFailed and @as(u32, @bitCast(@import("../platform/win/com.zig").last_hr)) == 0x800704C7) return;
+    self.setNotice("{s}失败（{t}，HRESULT 0x{x}）", .{ what, e, @as(u32, @bitCast(@import("../platform/win/com.zig").last_hr)) }, true);
+}
+
+/// 对选中项执行一个 Shell 动词：copy / cut / delete（回收站，带系统确认框）/ properties。
+fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
+    if (self.selected.count() == 0) return;
+    // 驱动器视图里只允许“复制”和“属性”，不对整个盘执行删除 / 剪切
+    if (self.path.items.len == 0 and !(std.mem.eql(u8, verb, "copy") or std.mem.eql(u8, verb, "properties"))) return;
+    self.endRename(true);
+    var set: shell.ItemSet = .{};
+    defer set.deinit(self.gpa);
+    self.collectSelection(&set) catch |e| return self.shellFailed(verb, e);
+    const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed(verb, e);
+    defer cm.release();
+    shell.invokeVerb(cm, self.hwnd, verb, 0) catch |e| self.shellFailed(verb, e);
+}
+
+/// 粘贴到当前文件夹：对“当前文件夹这个条目”执行 paste 动词，和资源管理器里在文件夹上右键粘贴是同一条路径。
+/// 冲突对话框、进度窗口、撤销记录都由系统提供；完成后目录监视会自动刷新列表。
+fn pasteHere(self: *App) void {
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    const p = self.currentPathZ(&buf) orelse return;
+    var set: shell.ItemSet = .{};
+    defer set.deinit(self.gpa);
+    set.add(self.gpa, p) catch |e| return self.shellFailed("粘贴", e);
+    const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed("粘贴", e);
+    defer cm.release();
+    shell.invokeVerb(cm, self.hwnd, "paste", 0) catch |e| self.shellFailed("粘贴", e);
+}
+
+/// 弹出系统右键菜单。`on_selection` = 对选中项，否则是文件夹空白处的菜单。
+fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
+    self.endRename(true);
+    var set: shell.ItemSet = .{};
+    defer set.deinit(self.gpa);
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    const cm = if (on_selection) blk: {
+        if (self.selected.count() == 0) return;
+        self.collectSelection(&set) catch |e| return self.shellFailed("右键菜单", e);
+        break :blk set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed("右键菜单", e);
+    } else blk: {
+        const p = self.currentPathZ(&buf) orelse return;
+        break :blk shell.backgroundMenu(p, self.hwnd) catch |e| return self.shellFailed("右键菜单", e);
+    };
+    defer cm.release();
+
+    const menu = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(menu);
+    const first: u32 = 1;
+    var flags: u32 = shell.CMF_NORMAL | shell.CMF_EXPLORE;
+    if (on_selection) flags |= shell.CMF_CANRENAME;
+    if (keyDown(win32.VK_SHIFT)) flags |= shell.CMF_EXTENDEDVERBS;
+    cm.queryContextMenu(menu, first, 0x7FFF, flags) catch |e| return self.shellFailed("右键菜单", e);
+
+    self.menu_handler = .init(cm);
+    defer self.menu_handler.deinit();
+    const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
+    if (cmd <= 0) return;
+    const id: u32 = @intCast(cmd);
+    var vb: [64]u16 = undefined;
+    if (cm.verb(id - first, &vb)) |v| {
+        // “重命名”自己做（原地编辑框），Shell 的重命名需要它自己的视图窗口
+        if (std.mem.eql(u16, v, L("rename"))) return self.beginRename();
+    }
+    var mods: u32 = 0;
+    if (keyDown(win32.VK_SHIFT)) mods |= shell.CMIC_MASK_SHIFT_DOWN;
+    if (keyDown(win32.VK_CONTROL)) mods |= shell.CMIC_MASK_CONTROL_DOWN;
+    shell.invokeId(cm, self.hwnd, id, first, pt, mods) catch |e| self.shellFailed("菜单命令", e);
+}
+
+/// WM_CONTEXTMENU：鼠标右键（屏幕坐标）或键盘（Shift+F10 / 菜单键，坐标为 -1）。
+fn onContextMenu(self: *App, lp: win32.LPARAM) void {
+    if (lp == -1) {
+        // 键盘：菜单出现在焦点行下面
+        var pt: win32.POINT = .{ .x = @intFromFloat(pad + icon_slot), .y = @intFromFloat(listTop() + row_h) };
+        if (self.focus) |row| {
+            const y = listTop() + (@as(f32, @floatFromInt(row)) + 1) * row_h - self.scroll;
+            pt.y = @intFromFloat(std.math.clamp(y, listTop(), listTop() + self.listHeight()));
+        }
+        pt.x = @intFromFloat(@as(f32, @floatFromInt(pt.x)) * self.dpi / 96);
+        pt.y = @intFromFloat(@as(f32, @floatFromInt(pt.y)) * self.dpi / 96);
+        _ = win32.ClientToScreen(self.hwnd, &pt);
+        return self.showContextMenu(pt, self.selected.count() > 0);
+    }
+    const pt: win32.POINT = .{ .x = win32.xParam(lp), .y = win32.yParam(lp) };
+    var client = pt;
+    var origin: win32.POINT = .{ .x = 0, .y = 0 };
+    _ = win32.ClientToScreen(self.hwnd, &origin);
+    client.x -= origin.x;
+    client.y -= origin.y;
+    switch (self.hitTest(self.toDip(client.x), self.toDip(client.y))) {
+        .row => self.showContextMenu(pt, true),
+        .list_blank => self.showContextMenu(pt, false),
+        else => {},
+    }
+}
+
+// ---- 永久删除（Shift+Delete）
+
+const DeleteJob = struct {
+    gpa: Allocator,
+    hwnd: win32.HWND,
+    container_nt: []u16,
+    names: [][]u16,
+    stats: fastdelete.Stats = .{},
+    elapsed_ms: f64 = 0,
+    err: ?fastdelete.Error = null,
+
+    fn destroy(j: *DeleteJob) void {
+        for (j.names) |n| j.gpa.free(n);
+        j.gpa.free(j.names);
+        j.gpa.free(j.container_nt);
+        j.gpa.destroy(j);
+    }
+
+    fn run(j: *DeleteJob) void {
+        const t0 = qpc();
+        fastdelete.deleteItems(j.gpa, j.container_nt, j.names, .{}, &j.stats) catch |e| {
+            j.err = e;
+        };
+        var freq: i64 = 1;
+        _ = ntdll.RtlQueryPerformanceFrequency(&freq);
+        j.elapsed_ms = @as(f64, @floatFromInt(qpc() - t0)) * 1000 / @as(f64, @floatFromInt(freq));
+        if (!win32.PostMessageW(j.hwnd, WM_DELETE_DONE, 0, @bitCast(@intFromPtr(j))).toBool()) j.destroy();
+    }
+};
+
+fn deletePermanently(self: *App) void {
+    if (self.del_job != null or self.path.items.len == 0) return;
+    const count = self.selected.count();
+    if (count == 0) return;
+    self.endRename(false);
+
+    // 确认框（和资源管理器一样，永久删除前必须确认）
+    var msg_buf: [400]u8 = undefined;
+    const msg = if (count == 1) blk: {
+        var it = self.selected.iterator(.{});
+        const name = self.list.name(@intCast(it.next().?));
+        var nb: [300]u8 = undefined;
+        const n8 = std.unicode.utf16LeToUtf8(&nb, name[0..@min(name.len, 90)]) catch 0;
+        break :blk std.fmt.bufPrint(&msg_buf, "确定要永久删除“{s}”吗？\n\n此操作无法撤销，不会放入回收站。", .{nb[0..n8]}) catch "";
+    } else std.fmt.bufPrint(&msg_buf, "确定要永久删除这 {d} 个项目吗？\n\n此操作无法撤销，不会放入回收站。", .{count}) catch "";
+    var wmsg: [400:0]u16 = undefined;
+    const wn = std.unicode.utf8ToUtf16Le(&wmsg, msg) catch 0;
+    wmsg[wn] = 0;
+    if (win32.MessageBoxW(self.hwnd, wmsg[0..wn :0], L("永久删除"), win32.MB_YESNO | win32.MB_ICONWARNING | win32.MB_DEFBUTTON2) != win32.IDYES) return;
+
+    const job = self.makeDeleteJob(count) catch |e| return self.report(e);
+    const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, DeleteJob.run, .{job}) catch {
+        job.destroy();
+        return self.setNotice("无法启动删除线程", .{}, true);
+    };
+    t.detach();
+    self.del_job = job;
+    _ = win32.SetTimer(self.hwnd, timer_progress, 100, null);
+    self.invalidate();
+}
+
+fn makeDeleteJob(self: *App, count: usize) !*DeleteJob {
+    const job = try self.gpa.create(DeleteJob);
+    errdefer self.gpa.destroy(job);
+    var nt_buf: [core.path.max_len + 8]u16 = undefined;
+    const container = try self.gpa.dupe(u16, core.path.toNt(&nt_buf, self.path.items) catch return error.NameTooLong);
+    errdefer self.gpa.free(container);
+    const names = try self.gpa.alloc([]u16, count);
+    var filled: usize = 0;
+    errdefer {
+        for (names[0..filled]) |n| self.gpa.free(n);
+        self.gpa.free(names);
+    }
+    var it = self.selected.iterator(.{});
+    while (it.next()) |idx| : (filled += 1) {
+        names[filled] = try self.gpa.dupe(u16, self.list.name(@intCast(idx)));
+    }
+    job.* = .{ .gpa = self.gpa, .hwnd = self.hwnd, .container_nt = container, .names = names[0..filled] };
+    return job;
+}
+
+fn onDeleteDone(self: *App, job: *DeleteJob) void {
+    defer job.destroy();
+    if (self.del_job == job) self.del_job = null;
+    _ = win32.KillTimer(self.hwnd, timer_progress);
+    const files = job.stats.files.load(.monotonic);
+    const dirs = job.stats.dirs.load(.monotonic);
+    const failed = job.stats.failed.load(.monotonic);
+    if (job.err) |e| {
+        self.setNotice("永久删除失败：{t}", .{e}, true);
+    } else if (failed > 0) {
+        self.setNotice("已永久删除 {d} 个文件、{d} 个文件夹，用时 {d:.0} ms；{d} 个项目删除失败（{?t}，可能被占用或没有权限）", .{ files, dirs, job.elapsed_ms, failed, job.stats.firstError() }, true);
+    } else {
+        self.setNotice("已永久删除 {d} 个文件、{d} 个文件夹，用时 {d:.0} ms", .{ files, dirs, job.elapsed_ms }, false);
+    }
+    self.refreshSilent();
+}
+
+// ---- 新建文件夹（Ctrl+Shift+N）
+
+fn newFolder(self: *App) void {
+    if (self.path.items.len == 0) return;
+    self.endRename(true);
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    var name_buf: [64]u16 = undefined;
+    const base = L("新建文件夹");
+    var n: u32 = 1;
+    while (n < 1000) : (n += 1) {
+        var name: []const u16 = base;
+        if (n > 1) {
+            var tmp: [16]u8 = undefined;
+            const suffix = std.fmt.bufPrint(&tmp, " ({d})", .{n}) catch unreachable;
+            @memcpy(name_buf[0..base.len], base);
+            for (suffix, 0..) |c, i| name_buf[base.len + i] = c;
+            name = name_buf[0 .. base.len + suffix.len];
+        }
+        const full = core.path.join(buf[0..core.path.max_len], self.path.items, name) catch return;
+        buf[full.len] = 0;
+        if (win32.CreateDirectoryW(buf[0..full.len :0], null).toBool()) {
+            self.keepOnly(name, true);
+            self.reloadSilent();
+            return;
+        }
+        const err = std.os.windows.GetLastError();
+        if (err != .ALREADY_EXISTS) return self.setNotice("新建文件夹失败（{t}）", .{err}, true);
+    }
+}
+
+// ---- 原地重命名（F2）
+
+fn beginRename(self: *App) void {
+    if (self.path.items.len == 0 or self.edit != null) return;
+    const row = self.focus orelse return;
+    const idx = self.rowIdx(row);
+    const name = self.list.name(idx);
+    self.selectOnly(row);
+    self.ensureVisible();
+    self.invalidate();
+
+    self.edit_name.clearRetainingCapacity();
+    self.edit_name.appendSlice(self.gpa, name) catch return;
+    var zbuf: [300]u16 = undefined;
+    if (name.len >= zbuf.len) return;
+    @memcpy(zbuf[0..name.len], name);
+    zbuf[name.len] = 0;
+
+    const k = self.dpi / 96;
+    const y = listTop() + @as(f32, @floatFromInt(row)) * row_h - self.scroll;
+    const x0 = pad + icon_slot - 6;
+    const x1 = self.nameRight() - 8;
+    const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null).?);
+    const edit = win32.CreateWindowExW(
+        0,
+        L("EDIT"),
+        zbuf[0..name.len :0],
+        win32.WS_CHILD | win32.WS_VISIBLE | win32.WS_BORDER | win32.ES_AUTOHSCROLL,
+        @intFromFloat(x0 * k),
+        @intFromFloat((y + 2) * k),
+        @intFromFloat((x1 - x0) * k),
+        @intFromFloat((row_h - 4) * k),
+        self.hwnd,
+        null,
+        hinst,
+        null,
+    ) orelse return;
+    // 字号和列表一致（12 DIP），按当前 DPI 换算成像素
+    if (self.edit_font) |f| _ = win32.DeleteObject(f);
+    self.edit_font = win32.CreateFontW(-@as(i32, @intFromFloat(@round(12 * k))), 0, 0, 0, win32.FW_NORMAL, 0, 0, 0, win32.DEFAULT_CHARSET, 0, 0, win32.CLEARTYPE_QUALITY, 0, L("Segoe UI"));
+    if (self.edit_font) |f| _ = win32.SendMessageW(edit, win32.WM_SETFONT, @intFromPtr(f), 1);
+    _ = win32.SendMessageW(edit, win32.EM_LIMITTEXT, 255, 0);
+    // 文件默认只选中主名，不选扩展名（资源管理器的习惯）
+    const is_dir = self.list.items.items(.attrs)[idx].DIRECTORY;
+    const stem_end: usize = if (!is_dir) (if (std.mem.lastIndexOfScalar(u16, name, '.')) |d| (if (d > 0) d else name.len) else name.len) else name.len;
+    _ = win32.SendMessageW(edit, win32.EM_SETSEL, 0, @intCast(stem_end));
+    _ = win32.SetWindowLongPtrW(edit, win32.GWLP_USERDATA, @bitCast(@intFromPtr(self)));
+    self.edit_old_proc = win32.SetWindowLongPtrW(edit, win32.GWLP_WNDPROC, @bitCast(@intFromPtr(&editProc)));
+    self.edit = edit;
+    _ = win32.SetFocus(edit);
+}
+
+fn editProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callconv(.winapi) win32.LRESULT {
+    const self: *App = @ptrFromInt(@as(usize, @bitCast(win32.GetWindowLongPtrW(hwnd, win32.GWLP_USERDATA))));
+    switch (msg) {
+        win32.WM_GETDLGCODE => return win32.DLGC_WANTALLKEYS,
+        win32.WM_KEYDOWN => switch (wp) {
+            win32.VK_RETURN => {
+                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, 1, 0);
+                return 0;
+            },
+            win32.VK_ESCAPE => {
+                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, 0, 0);
+                return 0;
+            },
+            else => {},
+        },
+        win32.WM_CHAR => if (wp == '\r' or wp == 0x1B) return 0, // 不要“叮”一声
+        win32.WM_KILLFOCUS => _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, 1, 0),
+        else => {},
+    }
+    const old: win32.WNDPROC = @ptrFromInt(@as(usize, @bitCast(self.edit_old_proc)));
+    return win32.CallWindowProcW(old, hwnd, msg, wp, lp);
+}
+
+fn endRename(self: *App, commit: bool) void {
+    const edit = self.edit orelse return;
+    self.edit = null;
+    var buf: [300]u16 = undefined;
+    const n: usize = @intCast(@max(0, win32.GetWindowTextW(edit, &buf, buf.len)));
+    // 只有焦点还在编辑框上时才拿回来；因为切到别的程序而结束编辑时不抢焦点
+    const had_focus = win32.GetFocus() == edit;
+    _ = win32.DestroyWindow(edit);
+    if (had_focus) _ = win32.SetFocus(self.hwnd);
+    if (commit) self.doRename(self.edit_name.items, buf[0..n]);
+    self.invalidate();
+}
+
+fn doRename(self: *App, old: []const u16, new_raw: []const u16) void {
+    // 和资源管理器一样去掉首尾空格；Win32 也会去掉末尾的点
+    var new = std.mem.trim(u16, new_raw, &.{' '});
+    while (new.len > 0 and new[new.len - 1] == '.') new = new[0 .. new.len - 1];
+    if (new.len == 0 or std.mem.eql(u16, new, old)) return;
+    if (std.mem.indexOfAny(u16, new, L("\\/:*?\"<>|")) != null) {
+        return self.setNotice("文件名不能包含下列任何字符：\\ / : * ? \" < > |", .{}, true);
+    }
+    var a: [core.path.max_len + 1]u16 = undefined;
+    var b: [core.path.max_len + 1]u16 = undefined;
+    const pa = core.path.join(a[0..core.path.max_len], self.path.items, old) catch return;
+    a[pa.len] = 0;
+    const pb = core.path.join(b[0..core.path.max_len], self.path.items, new) catch return;
+    b[pb.len] = 0;
+    // MoveFileExW 不带 REPLACE_EXISTING：目标已存在时失败，不会覆盖
+    if (!win32.MoveFileExW(a[0..pa.len :0], b[0..pb.len :0], 0).toBool()) {
+        const err = std.os.windows.GetLastError();
+        return self.setNotice("重命名失败（{t}）", .{err}, true);
+    }
+    self.keepOnly(new, false);
+    self.reloadSilent();
+}
+
+fn editColors(self: *App, hdc: win32.HDC) win32.LRESULT {
+    _ = win32.SetTextColor(hdc, self.pal.edit_text);
+    _ = win32.SetBkColor(hdc, self.pal.edit_back);
+    if (self.edit_brush == null or self.edit_brush_color != self.pal.edit_back) {
+        if (self.edit_brush) |br| _ = win32.DeleteObject(br);
+        self.edit_brush = win32.CreateSolidBrush(self.pal.edit_back);
+        self.edit_brush_color = self.pal.edit_back;
+    }
+    return @bitCast(@intFromPtr(self.edit_brush));
 }
 
 // ======================================================================== 窗口过程
@@ -801,11 +1455,45 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.invalidate();
             return 0;
         },
+        win32.WM_RBUTTONDOWN => {
+            self.onRightDown(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
+            return 0;
+        },
+        win32.WM_CONTEXTMENU => {
+            self.onContextMenu(lp);
+            return 0;
+        },
+        win32.WM_INITMENUPOPUP, win32.WM_DRAWITEM, win32.WM_MEASUREITEM, win32.WM_MENUCHAR => {
+            if (self.menu_handler.handle(msg, wp, lp)) |r| return r;
+        },
+        win32.WM_TIMER => {
+            if (wp == timer_refresh) {
+                _ = win32.KillTimer(hwnd, timer_refresh);
+                self.refreshSilent();
+            } else if (wp == timer_progress) {
+                self.invalidate();
+            }
+            return 0;
+        },
+        WM_DIR_CHANGED => {
+            // 旧目录的通知直接丢弃；连续的通知只会不断推迟同一个定时器
+            if (wp == self.watch_tag) _ = win32.SetTimer(hwnd, timer_refresh, refresh_debounce_ms, null);
+            return 0;
+        },
+        WM_DELETE_DONE => {
+            self.onDeleteDone(@ptrFromInt(@as(usize, @bitCast(lp))));
+            return 0;
+        },
+        WM_RENAME_END => {
+            self.endRename(wp != 0);
+            return 0;
+        },
+        win32.WM_CTLCOLOREDIT => return self.editColors(@ptrFromInt(wp)),
         win32.WM_LBUTTONDBLCLK => {
             const hit = self.hitTest(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
             switch (hit) {
                 .row => |row| {
-                    self.sel = row;
+                    self.selectOnly(row);
                     self.openSelected() catch |e| self.report(e);
                 },
                 // 双击按钮 = 连按两次（快速后退两级）
@@ -840,6 +1528,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_DESTROY => {
+            self.stopWatcher();
             win32.PostQuitMessage(0);
             return 0;
         },
@@ -1139,7 +1828,8 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
         const y = top + @as(f32, @floatFromInt(row)) * row_h - self.scroll;
         const a = attrs[idx];
         const name = self.list.name(idx);
-        const selected = self.sel == row;
+        const selected = self.selected.isSet(idx);
+        const is_focus = self.focus == row;
         const hovered = hit == .row and hit.row == row;
 
         // ---- 背景：圆角高亮，选中时左侧一条强调色竖条（Win11 列表样式）；窗口失焦时变灰
@@ -1147,13 +1837,16 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
         if (selected) {
             const c = if (!self.focused) pal.sel_inactive else if (hovered) pal.sel_hover else pal.sel;
             p.fillRound(bg, corner, c);
-            if (self.focused) {
+            // 强调色竖条只画在焦点行上：多选时不至于满屏竖条
+            if (self.focused and is_focus) {
                 const my = y + row_h / 2;
                 p.fillRound(.{ .left = 4, .top = my - 8, .right = 7, .bottom = my + 8 }, 1.5, pal.accent);
             }
         } else if (hovered) {
             p.fillRound(bg, corner, pal.hover);
         }
+        // 焦点行没被选中时画一个细框，键盘操作时知道“当前在哪”
+        if (is_focus and !selected and self.focused) p.strokeRound(insetRect(bg, 0.5), corner, pal.text3, 1);
 
         // ---- 图标：矢量绘制，不调用 SHGetFileInfo / 系统图像列表（见 ARCHITECTURE.md）
         const ix = pad;
@@ -1202,9 +1895,10 @@ fn paintStatus(self: *App, p: Painter) void {
     const sy = self.height - status_h;
     p.fill(.{ .left = 0, .top = sy, .right = self.width, .bottom = self.height }, pal.content);
     p.hline(0, self.width, sy + 0.5, pal.line);
-    var sbuf: [256]u16 = undefined;
+    var sbuf: [512]u16 = undefined;
     const st = self.statusText(&sbuf);
-    p.text(st, self.gfx.text, .{ .left = pad, .top = sy, .right = self.width - pad, .bottom = self.height }, if (self.status == .failed) pal.err else pal.text2);
+    const is_err = self.status == .failed or (self.notice.items.len > 0 and self.notice_is_error);
+    p.text(st, self.gfx.text, .{ .left = pad, .top = sy, .right = self.width - pad, .bottom = self.height }, if (is_err) pal.err else pal.text2);
 }
 
 fn insetRect(r: d2d.RectF, d: f32) d2d.RectF {
@@ -1257,30 +1951,60 @@ fn errorText(e: dirscan.Error) []const u16 {
     };
 }
 
-fn statusText(self: *const App, buf: *[256]u16) []const u16 {
-    var tmp: [256]u8 = undefined;
-    const s: []const u8 = switch (self.status) {
-        .idle => std.fmt.bufPrint(&tmp, "{d} 个项目", .{self.list.len()}) catch "",
-        .loading => "正在读取…",
-        .ok => |ok| blk: {
-            var size_buf: [40]u16 = undefined;
-            const size_w = core.format.sizeHuman(&size_buf, self.list.total_file_bytes);
-            var size_a: [40]u8 = undefined;
-            for (size_w, 0..) |c, i| size_a[i] = @intCast(c);
-            break :blk std.fmt.bufPrint(&tmp, "{d} 个项目（{d} 个文件夹，{d} 个文件，共 {s}）   读取用时 {d:.2} ms", .{
-                self.list.len(),
-                self.list.dir_count,
-                self.list.file_count,
-                size_a[0..size_w.len],
-                @as(f64, @floatFromInt(ok.elapsed_ns)) / std.time.ns_per_ms,
-            }) catch "";
+fn statusText(self: *const App, buf: *[512]u16) []const u16 {
+    var tmp: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&tmp);
+    switch (self.status) {
+        .idle => w.print("{d} 个项目", .{self.list.len()}) catch {},
+        .loading => w.writeAll("正在读取…") catch {},
+        .ok => |ok| {
+            w.print("{d} 个项目（{d} 个文件夹，{d} 个文件，共 ", .{ self.list.len(), self.list.dir_count, self.list.file_count }) catch {};
+            printSize(&w, self.list.total_file_bytes);
+            w.print("）   读取用时 {d:.2} ms", .{@as(f64, @floatFromInt(ok.elapsed_ns)) / std.time.ns_per_ms}) catch {};
         },
         .failed => |e| {
             const t = errorText(e);
             @memcpy(buf[0..t.len], t);
             return buf[0..t.len];
         },
-    };
-    const n = std.unicode.utf8ToUtf16Le(buf, s) catch 0;
+    }
+    const nsel = self.selected.count();
+    if (nsel > 0) {
+        var bytes: u64 = 0;
+        var files: usize = 0;
+        const attrs = self.list.items.items(.attrs);
+        const sizes = self.list.items.items(.size);
+        var it = self.selected.iterator(.{});
+        while (it.next()) |i| if (!attrs[i].DIRECTORY) {
+            bytes += sizes[i];
+            files += 1;
+        };
+        w.print("   已选择 {d} 个项目", .{nsel}) catch {};
+        if (files > 0) {
+            w.writeAll("（") catch {};
+            printSize(&w, bytes);
+            w.writeAll("）") catch {};
+        }
+    }
+    if (self.del_job) |job| {
+        w.print("   正在永久删除… 已删除 {d} 个文件、{d} 个文件夹", .{ job.stats.files.load(.monotonic), job.stats.dirs.load(.monotonic) }) catch {};
+    }
+    var n = std.unicode.utf8ToUtf16Le(buf, w.buffered()) catch 0;
+    if (self.notice.items.len > 0) {
+        const sep = L("   ·   ");
+        const take = @min(self.notice.items.len, buf.len - n -| sep.len);
+        if (n + sep.len + take <= buf.len) {
+            @memcpy(buf[n..][0..sep.len], sep);
+            n += sep.len;
+            @memcpy(buf[n..][0..take], self.notice.items[0..take]);
+            n += take;
+        }
+    }
     return buf[0..n];
+}
+
+fn printSize(w: *std.Io.Writer, bytes: u64) void {
+    var size_buf: [40]u16 = undefined;
+    const size_w = core.format.sizeHuman(&size_buf, bytes);
+    for (size_w) |c| w.writeByte(@intCast(c)) catch {};
 }

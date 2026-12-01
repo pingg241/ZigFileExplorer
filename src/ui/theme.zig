@@ -46,6 +46,9 @@ pub const Palette = struct {
     thumb_hover: ColorF,
     track: ColorF,
     err: ColorF,
+    /// 原地重命名用的系统 EDIT 控件（GDI，COLORREF 格式）
+    edit_text: u32,
+    edit_back: u32,
 };
 
 // 颜色都在编译期从十六进制换算，运行时只是取地址。
@@ -75,6 +78,8 @@ pub const light: Palette = .{
     .thumb_hover = .rgba(0x000000, 0.55),
     .track = .rgba(0x000000, 0.03),
     .err = .rgb(0xC42B1C),
+    .edit_text = win32.colorref(0x1A1A1A),
+    .edit_back = win32.colorref(0xFFFFFF),
 };
 
 pub const dark: Palette = .{
@@ -103,6 +108,8 @@ pub const dark: Palette = .{
     .thumb_hover = .rgba(0xFFFFFF, 0.55),
     .track = .rgba(0xFFFFFF, 0.04),
     .err = .rgb(0xFF99A4),
+    .edit_text = win32.colorref(0xFFFFFF),
+    .edit_back = win32.colorref(0x2B2B2B),
 };
 
 /// 文件图标底部色带：按扩展名分类（core/filetype.zig），两套主题共用。
