@@ -7,6 +7,9 @@ const dirscan = @import("dirscan.zig");
 const win32 = @import("win32.zig");
 const d2d = @import("d2d.zig");
 const dwrite = @import("dwrite.zig");
+const nt = @import("nt.zig");
+const fastdelete = @import("fastdelete.zig");
+const shell = @import("shell.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const t = std.testing;
@@ -15,10 +18,10 @@ var never_cancel: std.atomic.Value(u32) = .init(0);
 
 fn scanPath(gpa: std.mem.Allocator, win_path: []const u16, list: *core.entries.List) dirscan.Error!void {
     var nt_buf: [1024]u16 = undefined;
-    const nt = core.path.toNt(&nt_buf, win_path) catch return error.BadPathName;
+    const nt_path = core.path.toNt(&nt_buf, win_path) catch return error.BadPathName;
     const buf = try gpa.alignedAlloc(u8, .@"8", dirscan.buffer_size);
     defer gpa.free(buf);
-    try dirscan.scan(gpa, nt, list, buf[0..dirscan.buffer_size], .{ .current = &never_cancel, .mine = 0 });
+    try dirscan.scan(gpa, nt_path, list, buf[0..dirscan.buffer_size], .{ .current = &never_cancel, .mine = 0 });
 }
 
 fn containsIgnoreCase(list: *const core.entries.List, want: []const u16) bool {
@@ -155,4 +158,150 @@ test "DWM：深色标题栏和标题栏颜色（Windows 11 22000+ 才支持）" 
 test "注册表读 DWORD" {
     // 这个值在所有 Windows 上都存在（CurrentMajorVersionNumber 在 HKLM，不能用）；读一个肯定不存在的值验证返回 null。
     try t.expect(win32.readUserDword(L("Software\\zfe-does-not-exist-7c1d"), L("x")) == null);
+}
+
+// ---------------------------------------------------------------- 快速删除
+
+/// %TEMP%\zfe-test-<pid>-<tag>，返回 Win32 路径。
+fn tempDir(buf: []u16, tag: []const u8) []u16 {
+    const n = win32.GetTempPathW(@intCast(buf.len), buf.ptr);
+    var len: usize = n;
+    if (buf[len - 1] != '\\') {
+        buf[len] = '\\';
+        len += 1;
+    }
+    var tmp: [64]u8 = undefined;
+    const s = std.fmt.bufPrint(&tmp, "zfe-test-{d}-{s}", .{ win32.GetCurrentProcessId(), tag }) catch unreachable;
+    for (s) |c| {
+        buf[len] = c;
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+fn mkdirAt(parent: ?nt.HANDLE, name: []const u16) !nt.HANDLE {
+    return switch (nt.open(parent, name, .{ .SPECIFIC = .{ .FILE_DIRECTORY = .{ .LIST = true, .TRAVERSE = true, .ADD_FILE = true, .ADD_SUBDIRECTORY = true } } }, .OPEN_IF, .{ .dir = true }, .{})) {
+        .ok => |h| h,
+        .err => error.CreateFailed,
+    };
+}
+
+fn touchAt(parent: nt.HANDLE, name: []const u16, readonly: bool) !void {
+    const h = switch (nt.open(parent, name, .{ .SPECIFIC = .{ .FILE = .{ .WRITE_DATA = true } } }, .CREATE, .{ .non_dir = true }, .{ .READONLY = readonly, .NORMAL = !readonly })) {
+        .ok => |h| h,
+        .err => return error.CreateFailed,
+    };
+    nt.close(h);
+}
+
+fn existsAt(parent: nt.HANDLE, name: []const u16) bool {
+    return switch (nt.open(parent, name, .{ .SPECIFIC = .{ .FILE = .{ .READ_ATTRIBUTES = true } } }, .OPEN, .{ .no_follow = true }, .{})) {
+        .ok => |h| {
+            nt.close(h);
+            return true;
+        },
+        .err => false,
+    };
+}
+
+fn fastDeleteTreeCase(mode: nt.DeleteMode, threads: u32, tag: []const u8) !void {
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, tag);
+    var nbuf: [700]u16 = undefined;
+    const base_nt = try core.path.toNt(&nbuf, base);
+    const root = try mkdirAt(null, base_nt);
+    defer nt.close(root);
+    defer {
+        // 清理整个测试目录（这本身也走一遍快速删除）
+        var s: fastdelete.Stats = .{};
+        const parent = core.path.parent(base).?;
+        var pbuf: [700]u16 = undefined;
+        fastdelete.deleteItems(t.allocator, core.path.toNt(&pbuf, parent) catch unreachable, &.{base[parent.len + 1 ..]}, .{}, &s) catch {};
+    }
+
+    // keep\important.txt 在要删的树之外；victim\link 是指向 keep 的目录联接。
+    const keep = try mkdirAt(root, L("keep"));
+    defer nt.close(keep);
+    try touchAt(keep, L("important.txt"), false);
+
+    {
+        const v = try mkdirAt(root, L("victim"));
+        defer nt.close(v);
+        const a = try mkdirAt(v, L("a"));
+        defer nt.close(a);
+        const b = try mkdirAt(a, L("b"));
+        defer nt.close(b);
+        try touchAt(b, L("readonly.txt"), true);
+        try touchAt(b, L("normal.txt"), false);
+        try touchAt(v, L("top.txt"), false);
+        nt.close(try mkdirAt(v, L("empty")));
+        // 目录联接指向 keep（\??\<base>\keep）
+        var tb: [800]u16 = undefined;
+        const kn = L("\\keep");
+        @memcpy(tb[0..base_nt.len], base_nt);
+        @memcpy(tb[base_nt.len..][0..kn.len], kn);
+        const target = tb[0 .. base_nt.len + kn.len];
+        const rc = nt.createJunction(v, L("link"), target, target[4..]);
+        if (rc != .SUCCESS) {
+            std.debug.print("创建联接失败：{t}\n", .{rc});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try touchAt(root, L("single.txt"), true);
+
+    var stats: fastdelete.Stats = .{};
+    try fastdelete.deleteItems(t.allocator, base_nt, &.{ L("victim"), L("single.txt") }, .{ .threads = threads, .mode = mode }, &stats);
+    if (stats.failed.load(.monotonic) != 0) std.debug.print("失败 {d} 个，第一个：{?t}\n", .{ stats.failed.load(.monotonic), stats.firstError() });
+    try t.expectEqual(@as(u64, 0), stats.failed.load(.monotonic));
+    try t.expect(!existsAt(root, L("victim")));
+    try t.expect(!existsAt(root, L("single.txt")));
+    // 最关键的一条：联接指向的目录和里面的文件完好无损
+    try t.expect(existsAt(keep, L("important.txt")));
+    // 文件：readonly、normal、top、single、link（联接作为链接本身删除）= 5；目录：victim、a、b、empty = 4
+    try t.expectEqual(@as(u64, 5), stats.files.load(.monotonic));
+    try t.expectEqual(@as(u64, 4), stats.dirs.load(.monotonic));
+}
+
+test "快速删除：并行 + POSIX 语义，只读文件、不跟随目录联接" {
+    try fastDeleteTreeCase(.posix, 4, "del-posix");
+}
+
+test "快速删除：单线程 + 传统删除语义" {
+    try fastDeleteTreeCase(.legacy, 1, "del-legacy");
+}
+
+test "快速删除：不存在的条目只记失败，不影响其他条目" {
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, "del-missing");
+    var nbuf: [700]u16 = undefined;
+    const base_nt = try core.path.toNt(&nbuf, base);
+    const root = try mkdirAt(null, base_nt);
+    try touchAt(root, L("x.txt"), false);
+    nt.close(root);
+    var stats: fastdelete.Stats = .{};
+    try fastdelete.deleteItems(t.allocator, base_nt, &.{ L("no-such-file"), L("x.txt") }, .{}, &stats);
+    try t.expectEqual(@as(u64, 1), stats.failed.load(.monotonic));
+    try t.expectEqual(@as(u64, 1), stats.files.load(.monotonic));
+    try t.expectEqual(std.os.windows.NTSTATUS.OBJECT_NAME_NOT_FOUND, stats.firstError().?);
+    // 清掉空的测试目录
+    var s2: fastdelete.Stats = .{};
+    const parent = core.path.parent(base).?;
+    var pbuf: [700]u16 = undefined;
+    try fastdelete.deleteItems(t.allocator, try core.path.toNt(&pbuf, parent), &.{base[parent.len + 1 ..]}, .{}, &s2);
+    try t.expectEqual(@as(u64, 0), s2.failed.load(.monotonic));
+}
+
+test "IFileOperation / IShellFolder 能创建（核对 CLSID、IID 和 vtable 槽位）" {
+    _ = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
+    const op = try shell.IFileOperation.create();
+    defer op.release();
+    try op.setOperationFlags(shell.FOF_NO_UI);
+    const folder = try shell.IShellFolder.fromPath(L("C:\\Windows"));
+    defer folder.release();
+    const e = try folder.enumObjects(shell.SHCONTF_FOLDERS | shell.SHCONTF_NONFOLDERS);
+    defer e.release();
+    var pidls: [8]?*shell.ITEMIDLIST = undefined;
+    const n = e.next(&pidls);
+    try t.expect(n > 0);
+    for (pidls[0..n]) |p| win32.CoTaskMemFree(p);
 }

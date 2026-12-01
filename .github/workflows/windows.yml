@@ -28,6 +28,18 @@ jobs:
       - name: 构建 ReleaseFast
         run: python -m ziglang build -Doptimize=ReleaseFast
 
+      # 用户要求：复用系统 API 之前先和自己写的实现实测对比。结果同时写进 Job Summary。
+      - name: 基准对比：自研 NT 实现 vs Windows 原生 API
+        shell: cmd
+        run: zig-out\bin\zfe-bench.exe > bench.md
+
+      - name: 基准结果
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Content bench.md -Encoding utf8
+          Get-Content bench.md -Encoding utf8 | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
       - name: 冒烟：启动 zfe.exe 并确认窗口活着
         shell: pwsh
         run: |
@@ -68,7 +80,10 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zfe-x86_64-windows
-          path: zig-out/bin/zfe.exe
+          path: |
+            zig-out/bin/zfe.exe
+            zig-out/bin/zfe-bench.exe
+            bench.md
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -59,6 +59,24 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
+    // 基准对比程序：自己的 NT 实现 vs Windows 自带的各种做法（CI 上每次都跑，结果写进 Job Summary）。
+    const bench = b.addExecutable(.{
+        .name = "zfe-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast, // 基准永远用优化构建
+            .imports = &.{.{ .name = "core", .module = core }},
+        }),
+    });
+    const bench_step = b.step("bench", "构建并运行基准对比（仅在 Windows 主机上可用）");
+    const bench_install = b.addInstallArtifact(bench, .{});
+    const bench_run = b.addRunArtifact(bench);
+    bench_run.addPassthruArgs();
+    bench_step.dependOn(&bench_install.step);
+    bench_step.dependOn(&bench_run.step);
+    b.getInstallStep().dependOn(&bench_install.step);
+
     // 单元测试：核心模块是纯 Zig，在构建主机（包括 Linux CI）上直接跑。
     const host = b.graph.host;
     const core_tests = b.addTest(.{

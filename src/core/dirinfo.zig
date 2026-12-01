@@ -42,33 +42,66 @@ pub const info_class: windows.FILE.INFORMATION_CLASS = .FullDirectory;
 
 pub const ParseError = error{ Corrupt, OutOfMemory };
 
-/// 把 `buf`（一次 NtQueryDirectoryFile 返回的有效字节）里的所有条目追加到 `list`，跳过 `.` 和 `..`。
-pub fn appendAll(list: *entries.List, gpa: std.mem.Allocator, buf: []const u8) ParseError!void {
-    const name_off = @offsetOf(FILE_FULL_DIR_INFORMATION, "FileName");
-    var off: usize = 0;
-    while (true) {
-        if (off + name_off > buf.len) return error.Corrupt;
-        // align(1)：不信任缓冲区对齐（std 也做了同样的防御，见 Io/Threaded.zig dirReadWindows）。
-        const info: *align(1) const FILE_FULL_DIR_INFORMATION = @ptrCast(buf[off..].ptr);
-        const name_bytes = info.FileNameLength;
-        if (name_bytes % 2 != 0 or off + name_off + name_bytes > buf.len) return error.Corrupt;
-        const name_ptr: [*]align(1) const u16 = @ptrCast(buf[off + name_off ..].ptr);
-        const name = name_ptr[0 .. name_bytes / 2];
+/// 缓冲区里的一个条目（名字直接指向缓冲区，不复制）。
+pub const Item = struct {
+    name: []align(1) const u16,
+    attrs: windows.FILE.ATTRIBUTE,
+    size: u64,
+    mtime: i64,
+    /// 重解析点的 tag（符号链接 / 联接 / 云占位符），普通条目为 0。
+    reparse_tag: u32,
+};
 
-        if (!isDotOrDotDot(name)) {
+/// 逐个遍历一次 NtQueryDirectoryFile 返回的有效字节，跳过 `.` 和 `..`。
+/// 浏览（appendAll）和快速删除（platform/win/fastdelete.zig）共用这一份边界检查。
+pub const Iterator = struct {
+    buf: []const u8,
+    off: usize = 0,
+    done: bool = false,
+
+    pub fn init(buf: []const u8) Iterator {
+        return .{ .buf = buf, .done = buf.len == 0 };
+    }
+
+    pub fn next(it: *Iterator) ParseError!?Item {
+        const name_off = @offsetOf(FILE_FULL_DIR_INFORMATION, "FileName");
+        while (!it.done) {
+            const off = it.off;
+            const buf = it.buf;
+            if (off + name_off > buf.len) return error.Corrupt;
+            // align(1)：不信任缓冲区对齐（std 也做了同样的防御，见 Io/Threaded.zig dirReadWindows）。
+            const info: *align(1) const FILE_FULL_DIR_INFORMATION = @ptrCast(buf[off..].ptr);
+            const name_bytes = info.FileNameLength;
+            if (name_bytes % 2 != 0 or off + name_off + name_bytes > buf.len) return error.Corrupt;
+            const name_ptr: [*]align(1) const u16 = @ptrCast(buf[off + name_off ..].ptr);
+            const name = name_ptr[0 .. name_bytes / 2];
+
+            const next_off = info.NextEntryOffset;
+            if (next_off == 0) {
+                it.done = true;
+            } else {
+                if (next_off < name_off) return error.Corrupt;
+                it.off = off + next_off;
+            }
+            if (isDotOrDotDot(name)) continue;
             const attrs = info.FileAttributes;
-            try list.append(gpa, name, .{
+            return .{
+                .name = name,
                 .attrs = attrs,
                 .size = @bitCast(info.EndOfFile),
                 .mtime = info.LastWriteTime,
                 .reparse_tag = if (attrs.REPARSE_POINT) info.EaSize else 0,
-            });
+            };
         }
+        return null;
+    }
+};
 
-        const next = info.NextEntryOffset;
-        if (next == 0) return;
-        if (next < name_off) return error.Corrupt;
-        off += next;
+/// 把 `buf`（一次 NtQueryDirectoryFile 返回的有效字节）里的所有条目追加到 `list`，跳过 `.` 和 `..`。
+pub fn appendAll(list: *entries.List, gpa: std.mem.Allocator, buf: []const u8) ParseError!void {
+    var it: Iterator = .init(buf);
+    while (try it.next()) |e| {
+        try list.append(gpa, e.name, .{ .attrs = e.attrs, .size = e.size, .mtime = e.mtime, .reparse_tag = e.reparse_tag });
     }
 }
 

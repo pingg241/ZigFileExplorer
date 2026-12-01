@@ -279,3 +279,58 @@ pub fn readUserDword(subkey: [*:0]const u16, value: [*:0]const u16) ?u32 {
 comptime {
     std.debug.assert(colorref(0x112233) == 0x00332211);
 }
+
+// ---- 同步原语（synchapi.h）。std.Thread 在 0.17 里不再提供 Mutex/Condition（移到了需要 Io 实例的 std.Io），
+// 后台工作线程直接用系统的 SRW 锁和条件变量：都是用户态快速路径，不进内核。
+pub const SRWLOCK = extern struct { ptr: ?*anyopaque = null };
+pub const CONDITION_VARIABLE = extern struct { ptr: ?*anyopaque = null };
+pub const INFINITE: u32 = 0xFFFFFFFF;
+pub extern "kernel32" fn AcquireSRWLockExclusive(*SRWLOCK) callconv(.winapi) void;
+pub extern "kernel32" fn ReleaseSRWLockExclusive(*SRWLOCK) callconv(.winapi) void;
+pub extern "kernel32" fn SleepConditionVariableSRW(*CONDITION_VARIABLE, *SRWLOCK, u32, u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn WakeConditionVariable(*CONDITION_VARIABLE) callconv(.winapi) void;
+pub extern "kernel32" fn WakeAllConditionVariable(*CONDITION_VARIABLE) callconv(.winapi) void;
+pub extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
+
+// ---- 传统 Win32 文件 API（fileapi.h / minwinbase.h）：只用于基准对比，看看自己用 NT API 写的版本到底快不快。
+pub const WIN32_FIND_DATAW = extern struct {
+    dwFileAttributes: u32,
+    ftCreationTime: windows.FILETIME,
+    ftLastAccessTime: windows.FILETIME,
+    ftLastWriteTime: windows.FILETIME,
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+    dwReserved0: u32,
+    dwReserved1: u32,
+    cFileName: [260]u16,
+    cAlternateFileName: [14]u16,
+};
+pub const FindExInfoStandard = 0;
+pub const FindExInfoBasic = 1;
+pub const FindExSearchNameMatch = 0;
+pub const FIND_FIRST_EX_LARGE_FETCH = 0x2;
+pub const INVALID_HANDLE_VALUE: windows.HANDLE = @ptrFromInt(std.math.maxInt(usize));
+pub const GENERIC_WRITE: u32 = 0x40000000;
+pub const CREATE_NEW = 1;
+pub const FILE_ATTRIBUTE_NORMAL = 0x80;
+pub const FILE_ATTRIBUTE_READONLY = 0x1;
+pub extern "kernel32" fn FindFirstFileW([*:0]const u16, *WIN32_FIND_DATAW) callconv(.winapi) windows.HANDLE;
+pub extern "kernel32" fn FindFirstFileExW([*:0]const u16, u32, *WIN32_FIND_DATAW, u32, ?*anyopaque, u32) callconv(.winapi) windows.HANDLE;
+pub extern "kernel32" fn FindNextFileW(windows.HANDLE, *WIN32_FIND_DATAW) callconv(.winapi) BOOL;
+pub extern "kernel32" fn FindClose(windows.HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) BOOL;
+pub extern "kernel32" fn RemoveDirectoryW([*:0]const u16) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CreateDirectoryW([*:0]const u16, ?*anyopaque) callconv(.winapi) BOOL;
+pub extern "kernel32" fn SetFileAttributesW([*:0]const u16, u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
+pub extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?windows.HANDLE) callconv(.winapi) windows.HANDLE;
+pub extern "kernel32" fn WriteFile(windows.HANDLE, [*]const u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetTempPathW(u32, [*]u16) callconv(.winapi) u32;
+pub extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
+
+// ---- ole32
+pub const CLSCTX_INPROC_SERVER = 0x1;
+pub extern "ole32" fn CoCreateInstance(*const windows.GUID, ?*anyopaque, u32, *const windows.GUID, *?*anyopaque) callconv(.winapi) HRESULT;
+pub extern "ole32" fn CoTaskMemFree(?*anyopaque) callconv(.winapi) void;
+pub extern "ole32" fn CoUninitialize() callconv(.winapi) void;
