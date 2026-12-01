@@ -34,13 +34,15 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 - Direct2D + DirectWrite 绘制的虚拟列表：只画可见行，长文件名省略号截断，彩色 emoji 文件名
 - 自然排序（`file2` 在 `file10` 前面），按名称 / 修改日期 / 大小排序，文件夹始终在前
 - “此电脑”驱动器列表；双击或回车打开（文件交给系统文件关联）
+- Windows 11 风格外观：跟随系统深色/浅色、标题栏与工具栏同色、圆角悬停与选中、细滚动条（可拖动）、平滑滚动；
+  CI 每次都会在真实 Windows 上截一张浅色和一张深色的图（Actions 运行页的 screenshots 附件）
 
 | 操作 | 按键 |
 |---|---|
 | 移动选择 | ↑ ↓ PgUp PgDn Home End，或直接输入文件名开头几个字 |
 | 打开 | Enter / 双击 |
 | 上一级 | Backspace / Alt+↑ |
-| 后退 / 前进 | Alt+← / Alt+→，鼠标侧键 |
+| 后退 / 前进 | Alt+← / Alt+→，鼠标侧键，工具栏按钮 |
 | 刷新 | F5 |
 | 排序 | 点列标题，再点一次反向 |
 
@@ -55,11 +57,13 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   dirinfo.zig      解析 NtQueryDirectoryFile 返回的缓冲区
   path.zig         Win32 路径 ⇄ NT 路径
   format.zig       大小 / 日期格式化（只为可见行生成，不分配内存）
+  filetype.zig     按扩展名分类（编译期 StaticStringMap），给图标着色
 src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文件核对过）
   dirscan.zig      NtOpenFile + NtQueryDirectoryFile
   com.zig          comptime 的 COM vtable 调用
   d2d.zig dwrite.zig win32.zig
 src/ui/
   App.zig          窗口、输入、绘制
+  theme.zig        浅色 / 深色配色和 DWM 标题栏设置
   loader.zig       后台扫描线程
 ```
