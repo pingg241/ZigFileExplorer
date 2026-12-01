@@ -24,10 +24,18 @@ pub const ColorF = extern struct {
             .b = @as(f32, @floatFromInt(hex & 0xff)) / 255.0,
         };
     }
+
+    pub fn rgba(comptime hex: u24, comptime a: f32) ColorF {
+        var c = rgb(hex);
+        c.a = a;
+        return c;
+    }
 };
 pub const RectF = extern struct { left: f32, top: f32, right: f32, bottom: f32 };
 pub const Point2F = extern struct { x: f32, y: f32 };
 pub const SizeU = extern struct { width: u32, height: u32 };
+pub const RoundedRect = extern struct { rect: RectF, radiusX: f32, radiusY: f32 };
+pub const Ellipse = extern struct { point: Point2F, radiusX: f32, radiusY: f32 };
 pub const PixelFormat = extern struct { format: u32 = 0, alphaMode: u32 = 0 }; // DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_UNKNOWN
 
 pub const RenderTargetProperties = extern struct {
@@ -48,6 +56,7 @@ pub const HwndRenderTargetProperties = extern struct {
 pub const PRESENT_OPTIONS_NONE = 0x0;
 pub const FACTORY_TYPE_SINGLE_THREADED = 0;
 pub const ANTIALIAS_MODE_PER_PRIMITIVE = 0;
+pub const TEXT_ANTIALIAS_MODE_CLEARTYPE = 1;
 pub const ANTIALIAS_MODE_ALIASED = 1;
 pub const TEXT_ANTIALIAS_MODE_DEFAULT = 0;
 pub const TEXT_ANTIALIAS_MODE_GRAYSCALE = 2;
@@ -136,6 +145,21 @@ pub const HwndRenderTarget = opaque {
     /// 槽位 17：FillRectangle
     pub fn fillRectangle(self: *Self, r: RectF, brush: *Brush) void {
         com.call(fn (*Self, *const RectF, *Brush) callconv(.winapi) void, self, 17, .{ &r, brush });
+    }
+
+    /// 槽位 18：DrawRoundedRectangle
+    pub fn drawRoundedRectangle(self: *Self, r: RoundedRect, brush: *Brush, width: f32) void {
+        com.call(fn (*Self, *const RoundedRect, *Brush, f32, ?*anyopaque) callconv(.winapi) void, self, 18, .{ &r, brush, width, null });
+    }
+
+    /// 槽位 19：FillRoundedRectangle
+    pub fn fillRoundedRectangle(self: *Self, r: RoundedRect, brush: *Brush) void {
+        com.call(fn (*Self, *const RoundedRect, *Brush) callconv(.winapi) void, self, 19, .{ &r, brush });
+    }
+
+    /// 槽位 21：FillEllipse
+    pub fn fillEllipse(self: *Self, e: Ellipse, brush: *Brush) void {
+        com.call(fn (*Self, *const Ellipse, *Brush) callconv(.winapi) void, self, 21, .{ &e, brush });
     }
 
     /// 槽位 27：DrawText

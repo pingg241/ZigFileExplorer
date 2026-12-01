@@ -5,6 +5,7 @@ pub const path = @import("path.zig");
 pub const entries = @import("entries.zig");
 pub const dirinfo = @import("dirinfo.zig");
 pub const format = @import("format.zig");
+pub const filetype = @import("filetype.zig");
 
 test {
     _ = natural;
@@ -12,4 +13,5 @@ test {
     _ = entries;
     _ = dirinfo;
     _ = format;
+    _ = filetype;
 }

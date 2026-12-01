@@ -37,7 +37,34 @@ jobs:
           Stop-Process -Id $p.Id
           "zfe.exe 运行正常"
 
+      - name: 截图：浅色和深色主题各一张
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          New-Item -ItemType Directory -Force shots | Out-Null
+          function Shot([string]$theme, [int]$light) {
+            $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+            New-Item -Path $key -Force | Out-Null
+            Set-ItemProperty -Path $key -Name AppsUseLightTheme -Value $light -Type DWord
+            $p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList 'C:\Windows' -PassThru
+            Start-Sleep -Seconds 3
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("shots\zfe-$theme.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            Stop-Process -Id $p.Id
+            "截图 zfe-$theme.png：$($b.Width)x$($b.Height)"
+          }
+          Shot 'light' 1
+          Shot 'dark' 0
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zfe-x86_64-windows
           path: zig-out/bin/zfe.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: screenshots
+          path: shots/*.png

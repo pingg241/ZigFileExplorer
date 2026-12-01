@@ -80,6 +80,9 @@ test "DirectWrite：工厂、TextFormat、省略号（核对 vtable 槽位）" {
     try f.setTextAlignment(dwrite.TEXT_ALIGNMENT_TRAILING);
     try f.setParagraphAlignment(dwrite.PARAGRAPH_ALIGNMENT_CENTER);
     try f.setWordWrapping(dwrite.WORD_WRAPPING_NO_WRAP);
+    // 字体集合查询（GetSystemFontCollection 槽位 3 / FindFamilyName 槽位 5）
+    try t.expect(dw.hasFamily(L("Segoe UI")));
+    try t.expect(!dw.hasFamily(L("zfe no such font 7c1d")));
     const sign = try dw.createEllipsisTrimmingSign(f);
     defer sign.release();
     try f.setTrimming(.{ .granularity = dwrite.TRIMMING_GRANULARITY_CHARACTER }, sign);
@@ -122,6 +125,9 @@ test "Direct2D：在隐藏窗口上完整画一帧（核对 vtable 槽位）" {
     rt.fillRectangle(.{ .left = 1, .top = 1, .right = 50, .bottom = 20 }, b);
     rt.drawRectangle(.{ .left = 1, .top = 30, .right = 50, .bottom = 50 }, b, 1);
     rt.drawLine(.{ .x = 0, .y = 60 }, .{ .x = 100, .y = 60 }, b, 1);
+    rt.fillRoundedRectangle(.{ .rect = .{ .left = 60, .top = 1, .right = 120, .bottom = 20 }, .radiusX = 4, .radiusY = 4 }, b);
+    rt.drawRoundedRectangle(.{ .rect = .{ .left = 60, .top = 30, .right = 120, .bottom = 50 }, .radiusX = 4, .radiusY = 4 }, b, 1);
+    rt.fillEllipse(.{ .point = .{ .x = 150, .y = 40 }, .radiusX = 3, .radiusY = 3 }, b);
     rt.drawText(L("你好 zfe 😀"), fmt, .{ .left = 0, .top = 70, .right = 200, .bottom = 90 }, b, d2d.DRAW_TEXT_OPTIONS_CLIP | d2d.DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     rt.popClip();
     const hr = rt.endDraw();
@@ -129,4 +135,24 @@ test "Direct2D：在隐藏窗口上完整画一帧（核对 vtable 槽位）" {
         std.debug.print("EndDraw HRESULT = 0x{x}\n", .{@as(u32, @bitCast(hr))});
         return error.TestUnexpectedResult;
     }
+}
+
+test "DWM：深色标题栏和标题栏颜色（Windows 11 22000+ 才支持）" {
+    const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null).?);
+    const cls = L("zfe-test-window-dwm");
+    const wc: win32.WNDCLASSEXW = .{ .style = 0, .lpfnWndProc = &win32.DefWindowProcW, .hInstance = hinst, .lpszClassName = cls };
+    _ = win32.RegisterClassExW(&wc);
+    const hwnd = win32.CreateWindowExW(0, cls, L("t"), win32.WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, null, null, hinst, null) orelse
+        return error.SkipZigTest;
+    defer _ = win32.DestroyWindow(hwnd);
+    const on: i32 = 1;
+    const hr = win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_USE_IMMERSIVE_DARK_MODE, &on, @sizeOf(i32));
+    if (hr < 0) return error.SkipZigTest; // Windows 10 / Server 2022 等旧系统
+    const color: u32 = win32.colorref(0x202020);
+    try t.expect(win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_CAPTION_COLOR, &color, @sizeOf(u32)) >= 0);
+}
+
+test "注册表读 DWORD" {
+    // 这个值在所有 Windows 上都存在（CurrentMajorVersionNumber 在 HKLM，不能用）；读一个肯定不存在的值验证返回 null。
+    try t.expect(win32.readUserDword(L("Software\\zfe-does-not-exist-7c1d"), L("x")) == null);
 }

@@ -13,6 +13,7 @@ pub const FONT_STYLE_NORMAL = 0;
 pub const FONT_STRETCH_NORMAL = 5;
 pub const TEXT_ALIGNMENT_LEADING = 0;
 pub const TEXT_ALIGNMENT_TRAILING = 1;
+pub const TEXT_ALIGNMENT_CENTER = 2;
 pub const PARAGRAPH_ALIGNMENT_CENTER = 2;
 pub const WORD_WRAPPING_NO_WRAP = 1;
 pub const TRIMMING_GRANULARITY_CHARACTER = 1;
@@ -39,6 +40,20 @@ pub const InlineObject = opaque {
     }
 };
 
+/// IDWriteFontCollection
+pub const FontCollection = opaque {
+    pub fn release(self: *FontCollection) void {
+        com.release(self);
+    }
+    /// 槽位 5：FindFamilyName
+    pub fn findFamilyName(self: *FontCollection, family: [*:0]const u16) bool {
+        var index: u32 = 0;
+        var exists: i32 = 0;
+        const hr = com.call(fn (*FontCollection, [*:0]const u16, *u32, *i32) callconv(.winapi) HRESULT, self, 5, .{ family, &index, &exists });
+        return hr >= 0 and exists != 0;
+    }
+};
+
 pub const Factory = opaque {
     pub fn create() com.Error!*Factory {
         var out: ?*anyopaque = null;
@@ -48,6 +63,20 @@ pub const Factory = opaque {
 
     pub fn release(self: *Factory) void {
         com.release(self);
+    }
+
+    /// 槽位 3：GetSystemFontCollection
+    pub fn getSystemFontCollection(self: *Factory) com.Error!*FontCollection {
+        var out: ?*FontCollection = null;
+        try com.check(com.call(fn (*Factory, *?*FontCollection, i32) callconv(.winapi) HRESULT, self, 3, .{ &out, 0 }));
+        return out.?;
+    }
+
+    /// 系统里有没有这个字体家族（例如 Windows 11 才自带的 “Segoe UI Variable Text”）。
+    pub fn hasFamily(self: *Factory, family: [*:0]const u16) bool {
+        const fc = self.getSystemFontCollection() catch return false;
+        defer fc.release();
+        return fc.findFamilyName(family);
     }
 
     /// 槽位 15：CreateTextFormat

@@ -20,6 +20,13 @@ pub const LRESULT = isize;
 pub const HRESULT = i32;
 
 pub const POINT = extern struct { x: i32, y: i32 };
+
+pub const TRACKMOUSEEVENT = extern struct {
+    cbSize: u32 = @sizeOf(TRACKMOUSEEVENT),
+    dwFlags: u32,
+    hwndTrack: HWND,
+    dwHoverTime: u32 = 0,
+};
 pub const RECT = extern struct { left: i32, top: i32, right: i32, bottom: i32 };
 
 pub const WNDPROC = *const fn (HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
@@ -78,6 +85,9 @@ pub const SW_SHOWDEFAULT = 10;
 pub const SW_SHOWNORMAL = 1;
 pub const GWLP_USERDATA = -21;
 pub const IDC_ARROW: usize = 32512;
+pub const IDC_HAND: usize = 32649;
+pub const HTCLIENT = 1;
+pub const TME_LEAVE = 0x00000002;
 pub const WHEEL_DELTA = 120;
 pub const SPI_GETWHEELSCROLLLINES = 0x0068;
 pub const SWP_NOZORDER = 0x0004;
@@ -90,6 +100,9 @@ pub const WM_CREATE = 0x0001;
 pub const WM_DESTROY = 0x0002;
 pub const WM_SIZE = 0x0005;
 pub const WM_SETFOCUS = 0x0007;
+pub const WM_KILLFOCUS = 0x0008;
+pub const WM_SETTINGCHANGE = 0x001A; // = WM_WININICHANGE
+pub const WM_SETCURSOR = 0x0020;
 pub const WM_PAINT = 0x000F;
 pub const WM_ERASEBKGND = 0x0014;
 pub const WM_NCCREATE = 0x0081;
@@ -98,9 +111,13 @@ pub const WM_CHAR = 0x0102;
 pub const WM_SYSKEYDOWN = 0x0104;
 pub const WM_MOUSEMOVE = 0x0200;
 pub const WM_LBUTTONDOWN = 0x0201;
+pub const WM_LBUTTONUP = 0x0202;
 pub const WM_LBUTTONDBLCLK = 0x0203;
 pub const WM_MOUSEWHEEL = 0x020A;
 pub const WM_XBUTTONUP = 0x020C;
+pub const WM_CAPTURECHANGED = 0x0215;
+pub const WM_MOUSELEAVE = 0x02A3;
+pub const WM_THEMECHANGED = 0x031A;
 pub const WM_DPICHANGED = 0x02E0;
 pub const WM_APP = 0x8000;
 
@@ -168,6 +185,11 @@ pub extern "user32" fn SetProcessDpiAwarenessContext(*anyopaque) callconv(.winap
 pub extern "user32" fn SystemParametersInfoW(u32, u32, ?*anyopaque, u32) callconv(.winapi) BOOL;
 pub extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
 pub extern "user32" fn GetMessageTime() callconv(.winapi) i32;
+pub extern "user32" fn UpdateWindow(HWND) callconv(.winapi) BOOL;
+pub extern "user32" fn TrackMouseEvent(*TRACKMOUSEEVENT) callconv(.winapi) BOOL;
+pub extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
+pub extern "user32" fn ReleaseCapture() callconv(.winapi) BOOL;
+pub extern "user32" fn SetCursor(?HCURSOR) callconv(.winapi) ?HCURSOR;
 pub extern "user32" fn MessageBoxW(?HWND, [*:0]const u16, [*:0]const u16, u32) callconv(.winapi) i32;
 
 // ---- kernel32
@@ -222,3 +244,37 @@ pub extern "kernel32" fn GetUserDefaultLocaleName([*]u16, i32) callconv(.winapi)
 
 /// CREATESTRUCTW 的第一个字段 lpCreateParams（winuser.h tagCREATESTRUCTW）。
 pub const CREATESTRUCTW_head = extern struct { lpCreateParams: ?*anyopaque };
+
+// ---- DWM（dwmapi.h）。属性号对照 mingw-w64 头文件的枚举顺序和 MS 文档：
+// https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE = 20; // Windows 11 22000+
+pub const DWMWA_WINDOW_CORNER_PREFERENCE = 33; // 22000+
+pub const DWMWA_CAPTION_COLOR = 35; // 22000+，COLORREF
+pub const DWMWA_TEXT_COLOR = 36; // 22000+，COLORREF
+pub const DWMWA_SYSTEMBACKDROP_TYPE = 38; // 22621+
+pub const DWMWCP_ROUND = 2;
+pub const DWMSBT_MAINWINDOW = 2; // Mica
+pub extern "dwmapi" fn DwmSetWindowAttribute(HWND, u32, *const anyopaque, u32) callconv(.winapi) HRESULT;
+
+/// COLORREF 是 0x00BBGGRR。
+pub fn colorref(comptime rgb: u24) u32 {
+    return ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | (rgb >> 16);
+}
+
+// ---- 注册表（winreg.h）
+pub const HKEY = *opaque {};
+pub const HKEY_CURRENT_USER: HKEY = @ptrFromInt(0x80000001);
+pub const RRF_RT_REG_DWORD = 0x00000010;
+pub extern "advapi32" fn RegGetValueW(HKEY, ?[*:0]const u16, ?[*:0]const u16, u32, ?*u32, ?*anyopaque, ?*u32) callconv(.winapi) i32;
+
+/// 读一个 HKCU 下的 DWORD 值；不存在时返回 null。
+pub fn readUserDword(subkey: [*:0]const u16, value: [*:0]const u16) ?u32 {
+    var data: u32 = 0;
+    var cb: u32 = @sizeOf(u32);
+    if (RegGetValueW(HKEY_CURRENT_USER, subkey, value, RRF_RT_REG_DWORD, null, &data, &cb) != 0) return null;
+    return data;
+}
+
+comptime {
+    std.debug.assert(colorref(0x112233) == 0x00332211);
+}
