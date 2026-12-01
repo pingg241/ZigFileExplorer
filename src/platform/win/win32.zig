@@ -90,6 +90,7 @@ pub const HTCLIENT = 1;
 pub const TME_LEAVE = 0x00000002;
 pub const WHEEL_DELTA = 120;
 pub const SPI_GETWHEELSCROLLLINES = 0x0068;
+pub const SPI_GETWORKAREA = 0x0030;
 pub const SWP_NOZORDER = 0x0004;
 pub const SWP_NOACTIVATE = 0x0010;
 pub const MB_OK = 0x00000000;

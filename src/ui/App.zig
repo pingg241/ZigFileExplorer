@@ -169,11 +169,26 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.loader = .{ .gpa = gpa, .hwnd = self.hwnd };
     self.dpi = @floatFromInt(win32.GetDpiForWindow(self.hwnd));
     if (self.dpi == 0) self.dpi = 96;
+    self.fitToWorkArea();
     self.syncClientSize();
     try self.navigate(start_path, .no_history);
     _ = win32.ShowWindow(self.hwnd, win32.SW_SHOWDEFAULT);
     _ = win32.UpdateWindow(self.hwnd); // 立即画第一帧，避免先闪一下空白窗口
     return self;
+}
+
+/// 初始窗口 1100×720 DIP，但不超过屏幕工作区的 90%（小屏幕、高缩放时不会出界），并居中。
+fn fitToWorkArea(self: *App) void {
+    var wa: win32.RECT = undefined;
+    if (!win32.SystemParametersInfoW(win32.SPI_GETWORKAREA, 0, &wa, 0).toBool()) return;
+    const scale = self.dpi / 96.0;
+    const wa_w: f32 = @floatFromInt(wa.right - wa.left);
+    const wa_h: f32 = @floatFromInt(wa.bottom - wa.top);
+    const w: i32 = @intFromFloat(@min(1100 * scale, wa_w * 0.9));
+    const h: i32 = @intFromFloat(@min(720 * scale, wa_h * 0.9));
+    const x = wa.left + @divTrunc(wa.right - wa.left - w, 2);
+    const y = wa.top + @divTrunc(wa.bottom - wa.top - h, 2);
+    _ = win32.SetWindowPos(self.hwnd, null, x, y, w, h, win32.SWP_NOZORDER | win32.SWP_NOACTIVATE);
 }
 
 // ======================================================================== 导航

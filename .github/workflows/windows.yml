@@ -42,11 +42,11 @@ jobs:
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           New-Item -ItemType Directory -Force shots | Out-Null
-          function Shot([string]$theme, [int]$light) {
+          function Shot([string]$theme, [int]$light, [string]$dir) {
             $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
             New-Item -Path $key -Force | Out-Null
             Set-ItemProperty -Path $key -Name AppsUseLightTheme -Value $light -Type DWord
-            $p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList 'C:\Windows' -PassThru
+            $p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList $dir -PassThru
             Start-Sleep -Seconds 3
             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
@@ -56,8 +56,8 @@ jobs:
             Stop-Process -Id $p.Id
             "截图 zfe-$theme.png：$($b.Width)x$($b.Height)"
           }
-          Shot 'light' 1
-          Shot 'dark' 0
+          Shot 'light' 1 'C:\Windows'
+          Shot 'dark' 0 'C:\Windows\System32'
           # 同时以 base64 打进日志：在下载不了附件的环境里也能取回截图查看
           foreach ($f in Get-ChildItem shots\*.png) {
             "==BEGIN $($f.Name)=="
