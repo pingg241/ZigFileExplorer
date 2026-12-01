@@ -58,6 +58,12 @@ jobs:
           }
           Shot 'light' 1
           Shot 'dark' 0
+          # 同时以 base64 打进日志：在下载不了附件的环境里也能取回截图查看
+          foreach ($f in Get-ChildItem shots\*.png) {
+            "==BEGIN $($f.Name)=="
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) -split '(.{1000})' | Where-Object { $_ }
+            "==END $($f.Name)=="
+          }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
