@@ -153,6 +153,7 @@ pub extern "user32" fn DispatchMessageW(*const MSG) callconv(.winapi) LRESULT;
 pub extern "user32" fn PostQuitMessage(i32) callconv(.winapi) void;
 pub extern "user32" fn PostMessageW(?HWND, u32, WPARAM, LPARAM) callconv(.winapi) BOOL;
 pub extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) BOOL;
+pub extern "user32" fn DestroyWindow(HWND) callconv(.winapi) BOOL;
 pub extern "user32" fn InvalidateRect(HWND, ?*const RECT, BOOL) callconv(.winapi) BOOL;
 pub extern "user32" fn BeginPaint(HWND, *PAINTSTRUCT) callconv(.winapi) ?HDC;
 pub extern "user32" fn EndPaint(HWND, *const PAINTSTRUCT) callconv(.winapi) BOOL;

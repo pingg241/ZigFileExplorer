@@ -58,5 +58,6 @@ fn fatal(e: anyerror) void {
 
 test {
     _ = @import("platform/win/dirscan.zig");
+    _ = @import("platform/win/tests.zig");
     _ = @import("ui/App.zig");
 }

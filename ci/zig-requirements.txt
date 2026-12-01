@@ -1,0 +1,4 @@
+# Zig 0.17.1 的官方 PyPI 打包（ziglang），用 sha256 锁定，与 .zigversion 一致。
+# 哈希来自 https://pypi.org/project/ziglang/0.17.1/#files
+ziglang==0.17.1 \
+    --hash=sha256:69c3dfc3aff6a297ec4017aa904782c0e450eb988982d7f675d83edce27526fb
