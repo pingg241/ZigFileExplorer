@@ -1862,6 +1862,72 @@ fn shellListBin() !usize {
     return n;
 }
 
+/// Shell 的“还原”，照资源管理器回收站视图的做法（Raymond Chen，“Invoking commands on items in the Recycle Bin”）：
+/// 枚举回收站文件夹，按“原位置”列和名字挑出要还原的条目，一次 GetUIObjectOf 拿多选的右键菜单，执行 "undelete"。
+/// 名字按显示名判断（可能不带扩展名）。返回挑出的条目数；计时只算执行“还原”。
+fn shellUndeleteFromBin(gpa: std.mem.Allocator, hwnd: win32.HWND, dir: []const u16, lo: usize, hi: usize, ms_out: *f64) !usize {
+    var pidl: ?*shell.ITEMIDLIST = null;
+    try com.check(shell.SHParseDisplayName(L("::{645FF040-5081-101B-9F08-00AA002F954E}"), null, &pidl, 0, null));
+    defer win32.CoTaskMemFree(pidl);
+    var obj: ?*anyopaque = null;
+    try com.check(shell.SHBindToObject(null, pidl.?, null, &IID_IShellFolder2, &obj));
+    const sf: *shell.IShellFolder = @ptrCast(obj.?);
+    defer sf.release();
+    const en = try sf.enumObjects(shell.SHCONTF_FOLDERS | shell.SHCONTF_NONFOLDERS | shell.SHCONTF_INCLUDEHIDDEN);
+    defer en.release();
+    var picked: std.ArrayList(*shell.ITEMIDLIST) = .empty;
+    defer {
+        for (picked.items) |it| win32.CoTaskMemFree(it);
+        picked.deinit(gpa);
+    }
+    var batch: [64]?*shell.ITEMIDLIST = undefined;
+    while (true) {
+        const got = en.next(&batch);
+        if (got == 0) break;
+        for (batch[0..got]) |item| {
+            const it = item.?;
+            if (binPick(sf, it, dir, lo, hi)) {
+                picked.append(gpa, it) catch win32.CoTaskMemFree(it);
+            } else win32.CoTaskMemFree(it);
+        }
+    }
+    if (picked.items.len == 0) return 0;
+    // IShellFolder::GetUIObjectOf（槽 10）
+    var cm: ?*anyopaque = null;
+    try com.check(com.call(fn (*shell.IShellFolder, ?win32.HWND, u32, [*]const *shell.ITEMIDLIST, *const com.GUID, ?*u32, *?*anyopaque) callconv(.winapi) com.HRESULT, sf, 10, .{ hwnd, @as(u32, @intCast(picked.items.len)), picked.items.ptr, &shell.IID_IContextMenu, null, &cm }));
+    const menu: *shell.IContextMenu = @ptrCast(cm.?);
+    defer menu.release();
+    const t0 = qpc();
+    try shell.invokeVerb(menu, hwnd, "undelete", 0x400); // CMIC_MASK_FLAG_NO_UI
+    ms_out.* = msSince(t0);
+    return picked.items.len;
+}
+
+/// 回收站里这一项是不是 `dir` 下第 lo..hi 个基准文件（原位置列 = dir，名字 = f{i} 或 f{i}.txt）。
+fn binPick(sf: *shell.IShellFolder, it: *const shell.ITEMIDLIST, dir: []const u16, lo: usize, hi: usize) bool {
+    var d: SHELLDETAILS = undefined;
+    if (com.call(fn (*shell.IShellFolder, *const shell.ITEMIDLIST, u32, *SHELLDETAILS) callconv(.winapi) com.HRESULT, sf, 18, .{ it, 1, &d }) < 0) return false;
+    var loc: ?[*:0]u16 = null;
+    if (shell.StrRetToStrW(&d.str, it, &loc) < 0) return false;
+    defer win32.CoTaskMemFree(loc);
+    const l = std.mem.sliceTo(loc.?, 0);
+    if (!std.ascii.eqlIgnoreCase(std.mem.sliceAsBytes(l), std.mem.sliceAsBytes(dir))) return false;
+    var sr: shell.STRRET = undefined;
+    sf.getDisplayNameOf(it, shell.SHGDN_INFOLDER, &sr) catch return false;
+    var nm: ?[*:0]u16 = null;
+    if (shell.StrRetToStrW(&sr, it, &nm) < 0) return false;
+    defer win32.CoTaskMemFree(nm);
+    var name: []const u16 = std.mem.sliceTo(nm.?, 0);
+    if (name.len > 4 and std.mem.eql(u16, name[name.len - 4 ..], L(".txt"))) name = name[0 .. name.len - 4];
+    if (name.len < 2 or name[0] != 'f') return false;
+    var v: usize = 0;
+    for (name[1..]) |c| {
+        if (c < '0' or c > '9') return false;
+        v = v * 10 + (c - '0');
+    }
+    return v >= lo and v < hi;
+}
+
 fn binIndexOf(original: []const u16, dir: []const u16) ?usize {
     if (original.len <= dir.len + 1 or !std.ascii.eqlIgnoreCase(std.mem.sliceAsBytes(original[0..dir.len]), std.mem.sliceAsBytes(dir))) return null;
     const name = original[dir.len + 1 ..]; // f123.txt
@@ -1963,10 +2029,21 @@ fn benchRecycleBin(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         try out.print("| 还原 | **zfe：$R 改名回原处 + 删 $I** | {d} | {d:.1} ms | {d:.3} ms | {d} |\n", .{ ours_restore.items.len, ms, ms / @as(f64, @floatFromInt(@max(1, ours_restore.items.len))), r.restored });
     }
     {
+        var ms: f64 = 0;
         const t0 = qpc();
-        const ok = recycle_op.undeleteAll(hwnd, shell_restore.items);
-        const ms = msSince(t0);
-        try out.print("| 还原 | Shell：回收站条目的“还原”命令（undelete） | {d} | {d:.1} ms | {d:.3} ms | {d} |\n", .{ shell_restore.items.len, ms, ms / @as(f64, @floatFromInt(@max(1, shell_restore.items.len))), ok });
+        const picked = shellUndeleteFromBin(gpa, hwnd, dir.slice(), q, 2 * q, &ms) catch |e| blk: {
+            try out.print("（Shell 还原失败：{t}）\n", .{e});
+            break :blk 0;
+        };
+        if (ms == 0) ms = msSince(t0);
+        var back: usize = 0;
+        for (q..2 * q) |i| {
+            var p: PathBuf = .{};
+            _ = p.set(dir.slice());
+            p.pushAscii("f{d}.txt", .{i});
+            if (win32.GetFileAttributesW(p.z()) != win32.INVALID_FILE_ATTRIBUTES) back += 1;
+        }
+        try out.print("| 还原 | Shell：回收站视图多选后右键“还原”（枚举回收站、GetUIObjectOf、undelete；只计执行还原） | {d} | {d:.1} ms | {d:.3} ms | {d} |\n", .{ picked, ms, ms / @as(f64, @floatFromInt(@max(1, picked))), back });
     }
     try out.flush();
     {
@@ -2420,7 +2497,13 @@ fn benchZipCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         _ = zp.set(base);
         zp.push(L("new-shell.zip"));
         const t0 = qpc();
-        const ok = if (shellCreateZip(src.z(), zp.z())) true else |_| false;
+        var err: ?anyerror = null;
+        shellCreateZip(src.z(), zp.z()) catch |e| {
+            err = e;
+        };
+        const ok = err == null;
+        var ebuf: [64]u8 = undefined;
+        const etext: []const u8 = if (err) |e| (std.fmt.bufPrint(&ebuf, "：{s} 0x{X:0>8}", .{ @errorName(e), @as(u32, @bitCast(com.last_hr)) }) catch "") else "";
         const done = ok and waitZipComplete(gpa, zp.z(), files, 180_000);
         const ms = msSince(t0);
         var tc: TreeCount = .{};
@@ -2433,7 +2516,7 @@ fn benchZipCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
             ziparchive.extract(gpa, a, &.{}, &.{}, xp.slice(), cpus, &xs) catch {};
             countTree(gpa, xp.slice(), &tc);
         } else |_| {}
-        try out.print("| Shell：空 zip + IFileOperation 复制进 zip 文件夹（“发送到 → 压缩文件夹”的做法；zipfldr 在后台线程写，计到 zip 写完） | {d:.0} ms{s} | {d:.1} MiB | {d} | {d} |\n", .{ ms, if (!ok) "（报错）" else if (!done) "（3 分钟内没写完）" else "", @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024), tc.files, tc.bytes });
+        try out.print("| Shell：空 zip + IFileOperation 复制进 zip 文件夹（“发送到 → 压缩文件夹”的做法；zipfldr 在后台线程写，计到 zip 写完） | {d:.0} ms{s}{s} | {d:.1} MiB | {d} | {d} |\n", .{ ms, etext, if (!ok) "（报错）" else if (!done) "（3 分钟内没写完）" else "", @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024), tc.files, tc.bytes });
     }
     // 资源管理器能不能打开我们的 zip：用 zipfldr 列根目录
     var ours: PathBuf = .{};

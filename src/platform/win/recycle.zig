@@ -264,15 +264,6 @@ pub fn restore(hwnd: win32.HWND, entries: []const Entry) usize {
     return ok;
 }
 
-/// 只用 Shell 的“还原”（不走退路），返回成功的个数。基准对比用。
-pub fn undeleteAll(hwnd: win32.HWND, entries: []const Entry) usize {
-    var ok: usize = 0;
-    for (entries) |e| {
-        if (undelete(hwnd, e.item)) ok += 1;
-    }
-    return ok;
-}
-
 /// 用 Shell 从回收站里永久删除这些条目（IFileOperation::DeleteItem，不弹界面）。基准对比用。
 pub fn destroyAll(hwnd: win32.HWND, entries: []const Entry) !void {
     const op = try shell.IFileOperation.create();
