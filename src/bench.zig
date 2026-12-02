@@ -31,6 +31,7 @@ const recycle_op = @import("platform/win/recycle.zig");
 const recyclebin = @import("platform/win/recyclebin.zig");
 const ziparchive = @import("platform/win/ziparchive.zig");
 const zipcreate = @import("platform/win/zipcreate.zig");
+const typename = @import("ui/typename.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -102,6 +103,7 @@ pub fn main(init: std.process.Init) !void {
     try benchRecycleBin(gpa, base_z);
     try benchZip(gpa, base_z);
     try benchZipCreate(gpa, base_z);
+    try benchTypeNames(gpa);
 }
 
 fn windowsBuild() u32 {
@@ -2416,5 +2418,50 @@ fn benchZipCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     ours.push(L("new-ours.zip"));
     const listed = shellListZip(ours.z()) catch 0;
     try out.print("\n检查：源 {d} 个文件 {d} 字节；资源管理器的 zip 文件夹打开 zfe 生成的 zip，根下列出 {d} 项（应为 {d}）。\n", .{ files, bytes, listed, tops.items.len });
+    try out.flush();
+}
+
+// ============================================================================ 16. “类型”列
+
+fn benchTypeNames(gpa: std.mem.Allocator) !void {
+    try out.print("\n### 16. “类型”列：10 万个文件名取类型名\n\n", .{});
+    // 60 种扩展名（常见的和没人认识的混在一起），10 万个文件轮流用
+    const exts = [_][]const u8{ "txt", "log", "jpg", "png", "pdf", "docx", "xlsx", "zip", "exe", "dll", "lnk", "mp4", "mp3", "json", "xml", "html", "css", "js", "zig", "c", "h", "cpp", "rs", "py", "md", "ini", "cfg", "bat", "ps1", "msi", "iso", "7z", "rar", "gz", "tar", "svg", "gif", "bmp", "webp", "ico", "ttf", "otf", "wav", "flac", "mkv", "avi", "mov", "csv", "tsv", "sql", "db", "bak", "tmp", "dat", "bin", "q1x", "zz9", "foo", "bar", "" };
+    const n = 100_000;
+    var names: std.ArrayList([:0]u16) = .empty;
+    defer {
+        for (names.items) |x| gpa.free(x);
+        names.deinit(gpa);
+    }
+    var buf: [64]u8 = undefined;
+    for (0..n) |i| {
+        const e = exts[i % exts.len];
+        const s = if (e.len > 0) try std.fmt.bufPrint(&buf, "file{d}.{s}", .{ i, e }) else try std.fmt.bufPrint(&buf, "file{d}", .{i});
+        try names.append(gpa, try std.unicode.utf8ToUtf16LeAllocZ(gpa, s));
+    }
+    try out.print("| 做法 | 耗时 | 每项 |\n|---|---:|---:|\n", .{});
+    {
+        // 每个文件都问一次（不缓存；资源管理器按项取类型名的成本下限）
+        var sum: usize = 0;
+        const t0 = qpc();
+        for (names.items) |nm| {
+            var sfi: win32.SHFILEINFOW = .{};
+            _ = win32.SHGetFileInfoW(nm.ptr, 0x80, &sfi, @sizeOf(win32.SHFILEINFOW), 0x400 | win32.SHGFI_USEFILEATTRIBUTES);
+            sum += std.mem.sliceTo(&sfi.szTypeName, 0).len;
+        }
+        const ms = msSince(t0);
+        try out.print("| Shell：每个文件调一次 SHGetFileInfoW(SHGFI_TYPENAME) | {d:.1} ms | {d:.2} µs |\n", .{ ms, ms * 1000 / n });
+        std.mem.doNotOptimizeAway(sum);
+    }
+    {
+        var c: typename.Cache = .{};
+        defer c.deinit();
+        var sum: usize = 0;
+        const t0 = qpc();
+        for (names.items) |nm| sum += c.get(nm, false).len;
+        const ms = msSince(t0);
+        try out.print("| **zfe：每种扩展名问一次，之后查哈希表** | {d:.1} ms | {d:.2} µs |\n", .{ ms, ms * 1000 / n });
+        std.mem.doNotOptimizeAway(sum);
+    }
     try out.flush();
 }

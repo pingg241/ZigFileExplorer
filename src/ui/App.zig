@@ -39,6 +39,7 @@ const dragdrop = @import("../platform/win/dragdrop.zig");
 const binview = @import("binview.zig");
 const zipview = @import("zipview.zig");
 const marquee = @import("marquee.zig");
+const typename = @import("typename.zig");
 const settings_mod = @import("settings.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 
@@ -63,6 +64,7 @@ const pad: f32 = 12;
 const icon_slot: f32 = 28;
 const col_date_w: f32 = 160;
 const col_size_w: f32 = 110;
+const col_type_w: f32 = 140;
 /// 右侧为滚动条保留的宽度（滚动条本身只有 3~7 DIP，悬停时变粗）。
 const scroll_area_w: f32 = 14;
 pub const btn_size: f32 = 32;
@@ -99,7 +101,7 @@ const Button = enum(u2) {
 const glyph_chevron_up: u16 = 0xE70E;
 const glyph_chevron_down: u16 = 0xE70D;
 
-const Column = enum { name, modified, size };
+const Column = enum { name, modified, type, size };
 
 /// 鼠标下面是什么。悬停效果和点击都从这里派生。
 pub const Hit = union(enum) {
@@ -246,6 +248,8 @@ drag_grab: ?f32 = null,
 drag_arm: ?struct { x: f32, y: f32 } = null,
 /// 框选（在列表空白处按住拖动）
 band: marquee.State = .{},
+/// “类型”列：每种扩展名问一次系统
+type_names: typename.Cache = .{},
 /// 按下的是已选中的行（不带 Ctrl/Shift）：可能要拖动整组，松开时才改成只选它（资源管理器的行为）
 click_pending: ?u32 = null,
 /// 正在把自己的选中项拖出去（拖回自己身上时不能放到这些项和当前文件夹里）
@@ -777,7 +781,7 @@ fn paneRight(self: *const App) f32 {
 }
 
 fn nameRight(self: *const App) f32 {
-    return @max(self.listLeft() + pad + icon_slot + 40, self.contentRight() - col_size_w - col_date_w);
+    return @max(self.listLeft() + pad + icon_slot + 40, self.contentRight() - col_size_w - col_type_w - col_date_w);
 }
 
 pub fn addressRect(self: *const App) d2d.RectF {
@@ -862,7 +866,8 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
     if (y < self.listTop()) {
         const nr = self.nameRight();
         if (x >= self.contentRight()) return .none;
-        if (x >= nr + col_date_w) return .{ .header = .size };
+        if (x >= nr + col_date_w + col_type_w) return .{ .header = .size };
+        if (x >= nr + col_date_w) return .{ .header = .type };
         if (x >= nr) return .{ .header = .modified };
         return .{ .header = .name };
     }
@@ -1167,6 +1172,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
         .header => |c| self.setSort(switch (c) {
             .name => .name,
             .modified => .modified,
+            .type => .type,
             .size => .size,
         }),
         .row => |row| {
@@ -2846,6 +2852,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             split_mod.shutdown(self);
             self.search.deinit(self.gpa);
             self.band.deinit(self.gpa);
+            self.type_names.deinit();
             self.icons.deinit();
             self.icons_big.deinit();
             self.preview.deinit(self.gpa);
@@ -3155,7 +3162,8 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
     const cols = [_]struct { c: Column, key: entries.SortKey, left: f32, right: f32, label: []const u16, right_align: bool }{
         .{ .c = .name, .key = .name, .left = lx + 4, .right = nr, .label = L("名称"), .right_align = false },
         .{ .c = .modified, .key = .modified, .left = nr, .right = nr + col_date_w, .label = if (binview.active(self)) L("删除日期") else L("修改日期"), .right_align = false },
-        .{ .c = .size, .key = .size, .left = nr + col_date_w, .right = cr, .label = L("大小"), .right_align = true },
+        .{ .c = .type, .key = .type, .left = nr + col_date_w, .right = nr + col_date_w + col_type_w, .label = L("类型"), .right_align = false },
+        .{ .c = .size, .key = .size, .left = nr + col_date_w + col_type_w, .right = cr, .label = L("大小"), .right_align = true },
     };
     for (cols, 0..) |col, i| {
         const cell: d2d.RectF = .{ .left = col.left, .top = top + 2, .right = col.right - 2, .bottom = bottom - 2 };
@@ -3287,8 +3295,15 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
                 p.text(core.format.dateTime(&tbuf, dt), self.gfx.text, .{ .left = nr + pad, .top = y, .right = nr + col_date_w - 8, .bottom = y + row_h }, pal.text2);
             }
         }
+        const tl = nr + col_date_w;
+        const type_text = if (drives_view) blk: {
+            const nm = self.list.name(idx);
+            const root: [4:0]u16 = .{ nm[0], ':', '\\', 0 };
+            break :blk typename.driveType(&root);
+        } else self.type_names.get(name, a.DIRECTORY);
+        p.text(type_text, self.gfx.text, .{ .left = tl + pad, .top = y, .right = tl + col_type_w - 8, .bottom = y + row_h }, pal.text2);
         if (!a.DIRECTORY) {
-            p.text(core.format.sizeColumn(&tbuf, sizes[idx]), self.gfx.text_right, .{ .left = nr + col_date_w, .top = y, .right = cr - pad, .bottom = y + row_h }, pal.text2);
+            p.text(core.format.sizeColumn(&tbuf, sizes[idx]), self.gfx.text_right, .{ .left = tl + col_type_w, .top = y, .right = cr - pad, .bottom = y + row_h }, pal.text2);
         }
     }
 }
