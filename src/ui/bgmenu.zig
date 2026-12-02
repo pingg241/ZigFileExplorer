@@ -65,7 +65,8 @@ fn viewMenus(self: *App, menu: win32.HMENU) void {
     const sort = win32.CreatePopupMenu() orelse return;
     append(sort, check(self.sort_key == .name), id_sort, L("名称"));
     for (self.columns.slice(), 0..) |c, i| {
-        append(sort, check(self.sort_key == columns_mod.sortKey(c.kind)), id_sort + 1 + @as(u32, @intCast(i)), columns_mod.label(c.kind, false));
+        const k = columns_mod.sortKey(c.kind) orelse continue; // 属性列还不能排序
+        append(sort, check(self.sort_key == k), id_sort + 1 + @as(u32, @intCast(i)), columns_mod.label(c.kind, false));
     }
     _ = win32.AppendMenuW(sort, win32.MF_SEPARATOR, 0, null);
     append(sort, check(self.sort_dir == .asc), id_asc, L("递增"));
@@ -193,7 +194,7 @@ fn own(self: *App, id: u32) void {
             self.setGroup(k);
         } else if (id >= id_sort) {
             const i = id - id_sort;
-            const key: core.entries.SortKey = if (i == 0) .name else if (i - 1 < self.columns.n) columns_mod.sortKey(self.columns.cols[i - 1].kind) else return;
+            const key: core.entries.SortKey = if (i == 0) .name else if (i - 1 < self.columns.n) (columns_mod.sortKey(self.columns.cols[i - 1].kind) orelse return) else return;
             if (self.sort_key != key) self.setSort(key);
         } else {
             const v = std.enums.fromInt(grid.View, id - id_view) orelse return;

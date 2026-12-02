@@ -374,6 +374,7 @@ pub extern "kernel32" fn GetTempPathW(u32, [*]u16) callconv(.winapi) u32;
 // stringapiset.h：系统 ANSI 代码页 → UTF-16（预览不带 BOM、又不是 UTF-8 的文本）
 pub const CP_ACP = 0;
 pub extern "kernel32" fn MultiByteToWideChar(u32, u32, [*]const u8, i32, ?[*]u16, i32) callconv(.winapi) i32;
+pub extern "kernel32" fn GetFileSizeEx(windows.HANDLE, *i64) callconv(.winapi) BOOL;
 pub extern "kernel32" fn ReadFile(windows.HANDLE, [*]u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
 pub extern "ntdll" fn RtlNtStatusToDosError(windows.NTSTATUS) callconv(.winapi) u32;
 // ---- 剪贴板（粘贴时读 CF_HDROP 和 "Preferred DropEffect"）

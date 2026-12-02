@@ -24,6 +24,7 @@ const fastdelete = @import("../platform/win/fastdelete.zig");
 const fastcopy = @import("../platform/win/fastcopy.zig");
 const foldersize = @import("../platform/win/foldersize.zig");
 const transfer = @import("transfer.zig");
+const propcols = @import("propcols.zig");
 const watcher_mod = @import("../platform/win/watcher.zig");
 const benchmode = @import("../benchmode.zig");
 const addressbar = @import("address.zig");
@@ -264,6 +265,8 @@ mouse_y: f32 = -1,
 mouse_in: bool = false,
 /// 复制 / 移动的冲突对话框（开着时窗口其余部分不接受输入）
 xfer: transfer.State = .{},
+/// Shell 属性列的缓存和后台线程
+props: propcols.State = .{},
 last_hit: Hit = .none,
 /// 拖动经过时要高亮的放置目标（OLE 拖动循环里收不到 WM_MOUSEMOVE，悬停效果靠它）
 drop_hit: Hit = .none,
@@ -826,6 +829,7 @@ fn onScanDone(self: *App, r: *loader_mod.Result) void {
         groupview.compute(self);
     }
     self.resetSelection() catch {};
+    propcols.onNavigate(self);
     self.applyAfterLoad();
     self.invalidate();
 }
@@ -1575,7 +1579,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
         .header => |c| if (c == 0 and self.view_opts.check_boxes and x < self.listLeft() + pad + check_slot - 4) {
             // 名称标题前的复选框：全选 / 全不选
             if (self.rowCount() > 0 and self.selected.count() == self.rowCount()) self.clearSelection() else self.selectAll();
-        } else self.setSort(if (c == 0) .name else columns_mod.sortKey(self.columns.cols[c - 1].kind)),
+        } else if (c == 0) self.setSort(.name) else if (columns_mod.sortKey(self.columns.cols[c - 1].kind)) |k| self.setSort(k) else self.setNotice("按“{f}”排序还不支持", .{std.unicode.fmtUtf16Le(self.colLabel(self.columns.cols[c - 1].kind))}, false),
         .header_split => |b| {
             const room = @max(0, self.nameRight() - (self.listLeft() + self.lead() + name_min_w));
             self.col_drag = .{ .b = b, .x0 = x, .w0 = self.columns.widths(), .room = room };
@@ -3624,6 +3628,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             split_mod.onScanDone(self, @ptrFromInt(@as(usize, @bitCast(lp))), onScanDone);
             return 0;
         },
+        propcols.WM_PROPS => {
+            propcols.onResults(self);
+            return 0;
+        },
         loader_mod.WM_DIRSIZE => {
             const b: *loader_mod.SizeBatch = @ptrFromInt(@as(usize, @bitCast(lp)));
             const final = wp == 1;
@@ -3668,6 +3676,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.undo.deinit(self.gpa);
             // 还在跑的复制 / 删除：线程发完成消息失败后自己释放
             transfer.deinit(self);
+            self.props.deinit(self.gpa);
             if (self.xfer.job) |j| j.destroy(); // 冲突对话框还开着：没开始，直接释放
             self.xfer.job = null;
             self.copy_jobs.deinit(self.gpa);
@@ -3975,7 +3984,7 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         const right = if (i == 0) nr else self.colRect(i - 1).right;
         if (left >= cr) break;
         const kind: ?columns_mod.Kind = if (i == 0) null else self.columns.cols[i - 1].kind;
-        const key: entries.SortKey = if (kind) |k| columns_mod.sortKey(k) else .name;
+        const key: ?entries.SortKey = if (kind) |k| columns_mod.sortKey(k) else .name;
         const label = if (kind) |k| self.colLabel(k) else L("名称");
         const right_align = if (kind) |k| columns_mod.rightAligned(k) else false;
         const cell: d2d.RectF = .{ .left = left, .top = top + 2, .right = @min(right, cr) - 2, .bottom = bottom - 2 };
@@ -3988,7 +3997,7 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         const tr: d2d.RectF = .{ .left = text_l, .top = top, .right = @min(right, cr) - pad, .bottom = bottom };
         p.text(label, if (right_align) self.gfx.text_right else self.gfx.text, tr, pal.text2);
         // 排序指示：和 Win11 资源管理器一样，小箭头在列标题顶部居中
-        if (self.sort_key == key) {
+        if (key != null and self.sort_key == key.?) {
             const chev: d2d.RectF = .{ .left = left, .top = top, .right = @min(right, cr), .bottom = top + 10 };
             if (self.gfx.icon_small) |f| {
                 const g = [1]u16{if (self.sort_dir == .asc) glyph_chevron_up else glyph_chevron_down};
@@ -4196,6 +4205,7 @@ fn cellText(self: *App, kind: columns_mod.Kind, idx: u32, a: entries.Attributes,
             return entries.attrLetters(a, buf[0..8]);
         },
         .status => return &.{}, // 画成图标（cloudview.paintStatus）
+        .dimensions, .duration, .authors, .title, .tags => return propcols.cellText(self, kind, idx, buf),
     }
 }
 

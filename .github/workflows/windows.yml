@@ -1125,6 +1125,35 @@ jobs:
           if ($p.HasExited) { throw "zfe.exe 打开预览窗格后退出，代码 $($p.ExitCode)" }
           "✓ 预览窗格"
 
+          # 属性列：命令面板「选择详细信息视图的列」弹出列菜单，从底部往上数第 7 项是「尺寸」、第 6 项是「时长」
+          Get-ChildItem C:\Windows\Media\*.wav -ErrorAction SilentlyContinue | Select-Object -First 3 | Copy-Item -Destination $pics.FullName
+          foreach ($ups in 7, 6) {
+            [System.Windows.Forms.SendKeys]::SendWait('^+p')
+            Start-Sleep -Milliseconds 500
+            [System.Windows.Forms.SendKeys]::SendWait('choose columns')
+            Start-Sleep -Milliseconds 300
+            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+            Start-Sleep -Milliseconds 600
+            [System.Windows.Forms.SendKeys]::SendWait(('{UP}' * $ups) + '{ENTER}')
+            Start-Sleep -Milliseconds 600
+          }
+          Start-Sleep -Milliseconds 2500
+          Snap "e2e-prop-columns"
+          $cols = (Get-ItemProperty -Path 'HKCU:\Software\zfe' -Name Columns).Columns
+          $kinds = for ($i = 0; $i -lt $cols.Length; $i += 2) { $cols[$i] }
+          if (-not (($kinds -contains 7) -and ($kinds -contains 8))) { Snap "e2e-fail"; throw "列菜单没有加上「尺寸」「时长」列（$($kinds -join ',')）" }
+          if ($p.HasExited) { throw "zfe.exe 加上属性列后退出，代码 $($p.ExitCode)" }
+          # 恢复默认的列（菜单最后一项）
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('choose columns')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 600
+          [System.Windows.Forms.SendKeys]::SendWait('{UP}{ENTER}')
+          Start-Sleep -Milliseconds 500
+          "✓ 属性列：尺寸、时长（后台读，截图里能看到图片尺寸和 wav 时长）"
+
           # 库：地址栏输入 shell:Libraries，键入 doc 选中“文档”库进去，选中放在“文档”文件夹里的测试文件，复制路径
           $docs = [Environment]::GetFolderPath('MyDocuments')
           $libFile = Join-Path $docs 'zfelibtest.txt'

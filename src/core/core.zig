@@ -24,8 +24,10 @@ pub const lnk = @import("lnk.zig");
 pub const library = @import("library.zig");
 pub const wsd = @import("wsd.zig");
 pub const copyname = @import("copyname.zig");
+pub const mediainfo = @import("mediainfo.zig");
 
 test {
+    _ = mediainfo;
     _ = natural;
     _ = path;
     _ = entries;

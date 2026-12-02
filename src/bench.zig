@@ -32,6 +32,7 @@ const recyclebin = @import("platform/win/recyclebin.zig");
 const ziparchive = @import("platform/win/ziparchive.zig");
 const zipcreate = @import("platform/win/zipcreate.zig");
 const tarcreate = @import("platform/win/tarcreate.zig");
+const mediaprops = @import("platform/win/mediaprops.zig");
 const typename = @import("ui/typename.zig");
 const foldersize = @import("platform/win/foldersize.zig");
 const contentsearch = @import("platform/win/contentsearch.zig");
@@ -127,6 +128,7 @@ pub fn main(init: std.process.Init) !void {
     try benchLibraries(base_z);
     try benchNetwork();
     try benchTarCreate(gpa, base_z);
+    try benchMediaProps(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -3850,5 +3852,184 @@ fn benchTarCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         try out.flush();
     }
     try out.print("\n检查：源 {d} 个文件 {d} 字节；zfe 打的包 tar.exe 解开后{s}。\n", .{ src_count.files, src_count.bytes, if (ok_all) "文件数、字节数都一致" else "**不一致**" });
+    try out.flush();
+}
+
+// ============================================================================ 30. 属性列：尺寸、时长
+
+/// 一张真的 PNG（RGB 8 位，无隔行；IDAT 用 zlib 压缩）。
+fn makePng(gpa: std.mem.Allocator, w: u32, h: u32, seed: u32) ![]u8 {
+    const flate = std.compress.flate;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(gpa);
+    for (0..h) |y| {
+        try raw.append(gpa, 0); // 过滤：无
+        for (0..w) |x| try raw.appendSlice(gpa, &.{ @truncate(x *% 7 +% seed), @truncate(y *% 5), @truncate(x ^ y) });
+    }
+    var z: std.Io.Writer.Allocating = try .initCapacity(gpa, raw.items.len + 1024);
+    defer z.deinit();
+    const window = try gpa.alloc(u8, flate.max_window_len);
+    defer gpa.free(window);
+    var c = try flate.Compress.init(&z.writer, window, .zlib, .default);
+    try c.writer.writeAll(raw.items);
+    try c.finish();
+    var png: std.ArrayList(u8) = .empty;
+    try png.appendSlice(gpa, "\x89PNG\r\n\x1a\n");
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], w, .big);
+    std.mem.writeInt(u32, ihdr[4..8], h, .big);
+    @memcpy(ihdr[8..13], &[_]u8{ 8, 2, 0, 0, 0 });
+    try pngChunk(gpa, &png, "IHDR", &ihdr);
+    try pngChunk(gpa, &png, "IDAT", z.written());
+    try pngChunk(gpa, &png, "IEND", "");
+    return png.toOwnedSlice(gpa);
+}
+
+fn pngChunk(gpa: std.mem.Allocator, png: *std.ArrayList(u8), kind: *const [4]u8, data: []const u8) !void {
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(data.len), .big);
+    try png.appendSlice(gpa, &len);
+    try png.appendSlice(gpa, kind);
+    try png.appendSlice(gpa, data);
+    var crc = std.hash.Crc32.init();
+    crc.update(kind);
+    crc.update(data);
+    var cb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &cb, crc.final(), .big);
+    try png.appendSlice(gpa, &cb);
+}
+
+/// 24 位 BMP（自下而上）。
+fn makeBmp(gpa: std.mem.Allocator, w: u32, h: u32) ![]u8 {
+    const stride = (w * 3 + 3) & ~@as(u32, 3);
+    const size = 54 + stride * h;
+    const buf = try gpa.alloc(u8, size);
+    @memset(buf, 0x80);
+    @memset(buf[0..54], 0);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    std.mem.writeInt(u32, buf[2..6], size, .little);
+    std.mem.writeInt(u32, buf[10..14], 54, .little);
+    std.mem.writeInt(u32, buf[14..18], 40, .little);
+    std.mem.writeInt(i32, buf[18..22], @intCast(w), .little);
+    std.mem.writeInt(i32, buf[22..26], @intCast(h), .little);
+    std.mem.writeInt(u16, buf[26..28], 1, .little);
+    std.mem.writeInt(u16, buf[28..30], 24, .little);
+    return buf;
+}
+
+/// PCM WAV：22050 Hz 16 位单声道，`ms` 毫秒的锯齿波。
+fn makeWav(gpa: std.mem.Allocator, ms: u32) ![]u8 {
+    const rate = 22050;
+    const samples: u32 = rate * ms / 1000;
+    const data_len = samples * 2;
+    const buf = try gpa.alloc(u8, 44 + data_len);
+    @memcpy(buf[0..4], "RIFF");
+    std.mem.writeInt(u32, buf[4..8], 36 + data_len, .little);
+    @memcpy(buf[8..16], "WAVEfmt ");
+    std.mem.writeInt(u32, buf[16..20], 16, .little);
+    std.mem.writeInt(u16, buf[20..22], 1, .little);
+    std.mem.writeInt(u16, buf[22..24], 1, .little);
+    std.mem.writeInt(u32, buf[24..28], rate, .little);
+    std.mem.writeInt(u32, buf[28..32], rate * 2, .little);
+    std.mem.writeInt(u16, buf[32..34], 2, .little);
+    std.mem.writeInt(u16, buf[34..36], 16, .little);
+    @memcpy(buf[36..40], "data");
+    std.mem.writeInt(u32, buf[40..44], data_len, .little);
+    for (0..samples) |i| std.mem.writeInt(i16, buf[44 + 2 * i ..][0..2], @truncate(@as(i32, @intCast(i % 200)) * 300 - 30000), .little);
+    return buf;
+}
+
+const MediaRes = struct { w: u32 = 0, h: u32 = 0, ms: ?u64 = null, ok: bool = false };
+
+/// 第 30 节：详细信息视图的“尺寸”“时长”列。自己读文件头（core/mediainfo.zig）vs 属性系统
+/// （SHGetPropertyStoreFromParsingName + IPropertyStore::GetValue，资源管理器的详细信息视图走的就是它）。
+fn benchMediaProps(gpa: std.mem.Allocator, base: [:0]const u16) !void {
+    try out.print("\n### 30. 属性列：图片尺寸、音频时长\n\n", .{});
+    var dir: PathBuf = .{};
+    _ = dir.set(base);
+    dir.pushAscii("media30", .{});
+    _ = win32.CreateDirectoryW(dir.z(), null);
+    const per = 200;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var paths: std.ArrayList([:0]const u16) = .empty;
+    var names: std.ArrayList([]const u16) = .empty;
+    for (0..per) |i| {
+        const k: u32 = @intCast(i);
+        inline for (.{ "png", "bmp", "wav" }) |ext| {
+            var p: PathBuf = .{};
+            _ = p.set(dir.z());
+            p.pushAscii("m{d:0>3}." ++ ext, .{i});
+            const bytes = if (comptime std.mem.eql(u8, ext, "png"))
+                try makePng(gpa, 16 + k % 97, 9 + (k * 7) % 61, k)
+            else if (comptime std.mem.eql(u8, ext, "bmp"))
+                try makeBmp(gpa, 5 + k % 83, 3 + (k * 5) % 71)
+            else
+                try makeWav(gpa, 300 + (k % 40) * 250);
+            defer gpa.free(bytes);
+            writeFileBytes(p.z(), bytes);
+            const z = try a.dupeSentinel(u16, p.z(), 0);
+            try paths.append(a, z);
+            try names.append(a, z[dir.slice().len + 1 ..]);
+        }
+    }
+
+    const ours = try a.alloc(MediaRes, paths.items.len);
+    const theirs = try a.alloc(MediaRes, paths.items.len);
+    var t_ours: FirstBest = .{};
+    var t_shell: FirstBest = .{};
+    for (0..4) |_| {
+        {
+            const t0 = qpc();
+            for (paths.items, names.items, ours) |p, n, *r| {
+                var eb: [8]u8 = undefined;
+                var pr: mediaprops.Props = .{};
+                _ = mediaprops.readOwn(p.ptr, mediaprops.extOf(&eb, n), .{ .size = true, .duration = true }, &pr);
+                r.* = .{ .ok = pr.size != null or pr.duration_ms != null, .ms = pr.duration_ms };
+                if (pr.size) |sz| {
+                    r.w = sz.w;
+                    r.h = sz.h;
+                }
+            }
+            t_ours.add(msSince(t0));
+        }
+        {
+            const t0 = qpc();
+            for (paths.items, theirs) |p, *r| {
+                r.* = .{};
+                const st = mediaprops.Store.open(p.ptr) orelse continue;
+                defer st.close();
+                if (st.dims()) |sz| {
+                    r.w = sz.w;
+                    r.h = sz.h;
+                    r.ok = true;
+                }
+                r.ms = st.durationMs();
+                if (r.ms != null) r.ok = true;
+            }
+            t_shell.add(msSince(t0));
+        }
+    }
+    var same: usize = 0;
+    var shown: usize = 0;
+    var mismatch: std.ArrayList(u8) = .empty;
+    for (ours, theirs, names.items) |o, t, n| {
+        // 时长：属性系统是 100 ns 的整数，换成毫秒后可能差 1
+        const ms_same = if (o.ms != null and t.ms != null) @max(o.ms.?, t.ms.?) - @min(o.ms.?, t.ms.?) <= 1 else o.ms == null and t.ms == null;
+        if (o.w == t.w and o.h == t.h and ms_same) {
+            same += 1;
+        } else if (shown < 5) {
+            shown += 1;
+            try mismatch.print(a, "  - {f}：zfe {d}×{d} {?d} ms，Shell {d}×{d} {?d} ms\n", .{ std.unicode.fmtUtf16Le(n), o.w, o.h, o.ms, t.w, t.h, t.ms });
+        }
+    }
+    try out.print("{d} 个文件（PNG、BMP、WAV 各 {d} 个，尺寸和时长各不相同）。\n\n", .{ paths.items.len, per });
+    try out.print("| 读全部 {d} 个的尺寸 / 时长 | 第 1 次 | 之后最快（3 次） | 相对 zfe |\n|---|---:|---:|---:|\n", .{paths.items.len});
+    try out.print("| **zfe：自己读文件头（CreateFileW + 一两次 ReadFile）** | {d:.1} ms | {d:.1} ms | 1.0× |\n", .{ t_ours.first, t_ours.best });
+    try out.print("| 属性系统：SHGetPropertyStoreFromParsingName + GetValue | {d:.1} ms | {d:.1} ms | {d:.1}× |\n", .{ t_shell.first, t_shell.best, t_shell.best / @max(0.001, t_ours.best) });
+    try out.print("\n检查：{d} / {d} 个两边一致{s}\n", .{ same, paths.items.len, if (same == paths.items.len) "。" else "；不一致的前几个：" });
+    if (mismatch.items.len > 0) try out.print("{s}", .{mismatch.items});
     try out.flush();
 }

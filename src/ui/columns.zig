@@ -11,7 +11,8 @@ const App = @import("App.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
-pub const Kind = enum(u8) { modified, type, size, created, accessed, attributes, status };
+/// 后五个是 Shell 属性列（propcols.zig 在后台线程读）。
+pub const Kind = enum(u8) { modified, type, size, created, accessed, attributes, status, dimensions, duration, authors, title, tags };
 
 pub const max = std.enums.values(Kind).len;
 pub const min_w: f32 = 48;
@@ -100,6 +101,9 @@ pub fn defaultWidth(k: Kind) f32 {
         .size => 110,
         .attributes => 72,
         .status => 64,
+        .dimensions => 110,
+        .duration => 90,
+        .authors, .title, .tags => 150,
     };
 }
 
@@ -112,10 +116,16 @@ pub fn label(k: Kind, recycle: bool) []const u16 {
         .accessed => L("访问日期"),
         .attributes => L("属性"),
         .status => L("状态"),
+        .dimensions => L("尺寸"),
+        .duration => L("时长"),
+        .authors => L("作者"),
+        .title => L("标题"),
+        .tags => L("标记"),
     };
 }
 
-pub fn sortKey(k: Kind) core.entries.SortKey {
+/// 属性列还不能排序（返回 null）。
+pub fn sortKey(k: Kind) ?core.entries.SortKey {
     return switch (k) {
         .modified => .modified,
         .type => .type,
@@ -124,6 +134,7 @@ pub fn sortKey(k: Kind) core.entries.SortKey {
         .accessed => .accessed,
         .attributes => .attributes,
         .status => .status,
+        .dimensions, .duration, .authors, .title, .tags => null,
     };
 }
 
@@ -170,8 +181,9 @@ pub fn headerMenu(self: *App, pt: win32.POINT) void {
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
     _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_CHECKED | win32.MF_GRAYED, 1, L("名称"));
-    const all = [_]Kind{ .modified, .type, .size, .created, .accessed, .attributes, .status };
+    const all = [_]Kind{ .modified, .type, .size, .created, .accessed, .attributes, .status, .dimensions, .duration, .authors, .title, .tags };
     for (all) |k| {
+        if (k == .dimensions) _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
         var z: [16:0]u16 = @splat(0);
         const t = label(k, false);
         @memcpy(z[0..t.len], t);
@@ -189,7 +201,7 @@ pub fn headerMenu(self: *App, pt: win32.POINT) void {
         const k: Kind = @fromBackingInt(@intCast(cmd - 100));
         self.columns.toggle(k);
         // 按一列排序时把这一列关掉了：改回按名称排
-        if (!self.columns.has(k) and self.sort_key == sortKey(k)) {
+        if (!self.columns.has(k) and sortKey(k) != null and self.sort_key == sortKey(k).?) {
             self.sort_key = .name;
             self.sort_dir = .asc;
             self.rememberView();
