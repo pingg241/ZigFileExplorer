@@ -1,6 +1,6 @@
 //! 设置：显示隐藏的项目、显示受保护的操作系统文件、显示文件扩展名、主题。
 //!
-//! 前三项和资源管理器共用同一份设置（SHGetSetSettings 读写 SHELLSTATE），在 zfe 里改了资源管理器
+//! 前三项（还有“项目复选框”“用彩色显示加密或压缩的 NTFS 文件”）和资源管理器共用同一份设置（SHGetSetSettings 读写 SHELLSTATE），在 zfe 里改了资源管理器
 //! 也跟着变，反过来也一样（收到 WM_SETTINGCHANGE 时重读）——换掉资源管理器的人不需要再设一遍。
 //! 文档：
 //!   https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-shgetsetsettings
@@ -39,10 +39,15 @@ comptime {
 // 位域顺序（shlobj.h）：fShowAllObjects 第 0 位，fShowExtensions 第 1 位，…，fShowSuperHidden 第 15 位
 const bit_all_objects: u32 = 1 << 0;
 const bit_extensions: u32 = 1 << 1;
+const bit_comp_color: u32 = 1 << 4; // fShowCompColor
 const bit_super_hidden: u32 = 1 << 15;
+// 第二个位域：fSepProcess、fStartPanelOn、fShowStartPage 之后第 3 位是 fAutoCheckSelect
+const bit2_auto_check_select: u32 = 1 << 3;
 const SSF_SHOWALLOBJECTS: u32 = 0x00000001;
 const SSF_SHOWEXTENSIONS: u32 = 0x00000002;
+const SSF_SHOWCOMPCOLOR: u32 = 0x00000008;
 const SSF_SHOWSUPERHIDDEN: u32 = 0x00040000;
+const SSF_AUTOCHECKSELECT: u32 = 0x00800000;
 
 extern "shell32" fn SHGetSetSettings(*SHELLSTATEW, u32, i32) callconv(.winapi) void;
 
@@ -50,6 +55,10 @@ pub const Shell = struct {
     show_hidden: bool = true,
     show_protected: bool = true,
     show_ext: bool = true,
+    /// “项目复选框”（fAutoCheckSelect）
+    check_boxes: bool = false,
+    /// “用彩色显示加密或压缩的 NTFS 文件”（fShowCompColor）
+    comp_color: bool = false,
 
     pub fn visibility(s: Shell) core.entries.Visibility {
         return .{ .hide_hidden = !s.show_hidden, .hide_protected = !s.show_protected };
@@ -58,23 +67,31 @@ pub const Shell = struct {
 
 pub fn readShell() Shell {
     var ss: SHELLSTATEW = .{};
-    SHGetSetSettings(&ss, SSF_SHOWALLOBJECTS | SSF_SHOWEXTENSIONS | SSF_SHOWSUPERHIDDEN, 0);
+    SHGetSetSettings(&ss, SSF_SHOWALLOBJECTS | SSF_SHOWEXTENSIONS | SSF_SHOWSUPERHIDDEN | SSF_AUTOCHECKSELECT | SSF_SHOWCOMPCOLOR, 0);
     return .{
         .show_hidden = ss.flags & bit_all_objects != 0,
         .show_protected = ss.flags & bit_super_hidden != 0,
         .show_ext = ss.flags & bit_extensions != 0,
+        .check_boxes = ss.flags2 & bit2_auto_check_select != 0,
+        .comp_color = ss.flags & bit_comp_color != 0,
     };
 }
 
-pub const Which = enum { hidden, protected, ext };
+pub const Which = enum { hidden, protected, ext, check_boxes, comp_color };
 
 /// 改一项（同时改了资源管理器的这项设置）。
 pub fn writeShell(which: Which, on: bool) void {
     var ss: SHELLSTATEW = .{};
+    if (which == .check_boxes) {
+        if (on) ss.flags2 |= bit2_auto_check_select;
+        return SHGetSetSettings(&ss, SSF_AUTOCHECKSELECT, 1);
+    }
     const mask, const bit = switch (which) {
         .hidden => .{ SSF_SHOWALLOBJECTS, bit_all_objects },
         .protected => .{ SSF_SHOWSUPERHIDDEN, bit_super_hidden },
         .ext => .{ SSF_SHOWEXTENSIONS, bit_extensions },
+        .comp_color => .{ SSF_SHOWCOMPCOLOR, bit_comp_color },
+        .check_boxes => unreachable,
     };
     if (on) ss.flags |= bit;
     SHGetSetSettings(&ss, mask, 1);

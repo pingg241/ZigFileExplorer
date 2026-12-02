@@ -50,6 +50,10 @@ pub const Palette = struct {
     err: ColorF,
     /// 成功 / 已同步（云盘状态的绿勾）
     ok: ColorF,
+    /// “用彩色显示加密或压缩的 NTFS 文件”打开时的名字颜色：资源管理器里压缩是蓝色、加密是绿色
+    /// （只有颜色名，微软没写具体色值，这里按各自主题取能看清的蓝 / 绿）
+    compressed: ColorF,
+    encrypted: ColorF,
     /// 原地重命名用的系统 EDIT 控件（GDI，COLORREF 格式）
     edit_text: u32,
     edit_back: u32,
@@ -84,6 +88,8 @@ pub const light: Palette = .{
     .track = .rgba(0x000000, 0.03),
     .err = .rgb(0xC42B1C),
     .ok = .rgb(0x0F7B0F),
+    .compressed = .rgb(0x0000FF),
+    .encrypted = .rgb(0x008000),
     .edit_text = win32.colorref(0x1A1A1A),
     .edit_back = win32.colorref(0xFFFFFF),
 };
@@ -116,6 +122,8 @@ pub const dark: Palette = .{
     .track = .rgba(0xFFFFFF, 0.04),
     .err = .rgb(0xFF99A4),
     .ok = .rgb(0x6CCB5F),
+    .compressed = .rgb(0x6CB4FF),
+    .encrypted = .rgb(0x6CCB5F),
     .edit_text = win32.colorref(0xFFFFFF),
     .edit_back = win32.colorref(0x2B2B2B),
 };

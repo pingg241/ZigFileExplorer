@@ -78,6 +78,9 @@ pub const row_height = row_h;
 pub const status_h: f32 = 28;
 const pad: f32 = 12;
 const icon_slot: f32 = 28;
+/// “项目复选框”打开时名称列前面多出来的一格
+pub const check_slot: f32 = 22;
+pub const check_size: f32 = 14;
 /// 右侧为滚动条保留的宽度（滚动条本身只有 3~7 DIP，悬停时变粗）。
 const scroll_area_w: f32 = 14;
 pub const btn_size: f32 = 32;
@@ -1015,8 +1018,58 @@ fn paneRight(self: *const App) f32 {
 /// 名称列最窄留多少（图标右边）。
 const name_min_w: f32 = 80;
 
+/// 详细信息视图里名称文字左边留的宽度：边距 + （复选框）+ 图标。
+fn lead(self: *const App) f32 {
+    return pad + icon_slot + self.checkSlot();
+}
+
+fn checkSlot(self: *const App) f32 {
+    return if (self.view_opts.check_boxes) check_slot else 0;
+}
+
+/// 详细信息视图第 `y` 行的复选框（行和名称标题共用这个横向位置）。
+fn detailCheckRect(self: *const App, y: f32, h: f32) d2d.RectF {
+    const x = self.listLeft() + pad - 2;
+    const cy = y + h / 2;
+    return .{ .left = x, .top = cy - check_size / 2, .right = x + check_size, .bottom = cy + check_size / 2 };
+}
+
+/// 点在复选框上（比框本身宽一圈，好点中）？详细信息视图按 x 判断，图标类视图看格子左上角。
+fn onCheckBox(self: *const App, row: u32, x: f32, y: f32) bool {
+    if (!self.view_opts.check_boxes) return false;
+    if (self.view == .details) return x >= self.listLeft() and x < self.listLeft() + pad + check_slot - 4;
+    const r = grid.checkRect(self, grid.cellRect(self, row));
+    return x >= r.left - 4 and x < r.right + 4 and y >= r.top - 4 and y < r.bottom + 4;
+}
+
+/// 复选框：没勾是空心圆角框，勾上是强调色底加白勾（Win11 的样式）。
+pub fn drawCheck(p: Painter, pal: *const theme.Palette, r: d2d.RectF, on: bool) void {
+    if (on) {
+        p.fillRound(r, 3, pal.accent);
+        p.brush.setColor(pal.content);
+        const w = r.right - r.left;
+        const a: d2d.Point2F = .{ .x = r.left + w * 0.24, .y = r.top + w * 0.52 };
+        const m: d2d.Point2F = .{ .x = r.left + w * 0.42, .y = r.top + w * 0.70 };
+        const z: d2d.Point2F = .{ .x = r.left + w * 0.78, .y = r.top + w * 0.32 };
+        p.rt.drawLine(a, m, p.b(), 1.6);
+        p.rt.drawLine(m, z, p.b(), 1.6);
+    } else {
+        p.fillRound(r, 3, pal.field);
+        p.strokeRound(insetRect(r, 0.5), 3, pal.text2, 1);
+    }
+}
+
+/// 名字的颜色：打开“彩色显示”时加密绿、压缩蓝；隐藏的项目淡一些。
+pub fn nameColor(self: *const App, a: entries.Attributes) d2d.ColorF {
+    if (self.view_opts.comp_color) {
+        if (a.ENCRYPTED) return self.pal.encrypted;
+        if (a.COMPRESSED) return self.pal.compressed;
+    }
+    return if (a.HIDDEN) self.pal.text3 else self.pal.text;
+}
+
 fn nameRight(self: *const App) f32 {
-    return @max(self.listLeft() + pad + icon_slot + name_min_w, self.contentRight() - self.columns.total());
+    return @max(self.listLeft() + self.lead() + name_min_w, self.contentRight() - self.columns.total());
 }
 
 /// 第 `i` 列（不含名称）的左右边。列太多放不下时往右伸出去（被裁掉），名称不再变窄。
@@ -1466,16 +1519,22 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
             self.pressed = b;
             _ = win32.SetCapture(self.hwnd);
         },
-        .header => |c| self.setSort(if (c == 0) .name else columns_mod.sortKey(self.columns.cols[c - 1].kind)),
+        .header => |c| if (c == 0 and self.view_opts.check_boxes and x < self.listLeft() + pad + check_slot - 4) {
+            // 名称标题前的复选框：全选 / 全不选
+            if (self.rowCount() > 0 and self.selected.count() == self.rowCount()) self.clearSelection() else self.selectAll();
+        } else self.setSort(if (c == 0) .name else columns_mod.sortKey(self.columns.cols[c - 1].kind)),
         .header_split => |b| {
-            const room = @max(0, self.nameRight() - (self.listLeft() + pad + icon_slot + name_min_w));
+            const room = @max(0, self.nameRight() - (self.listLeft() + self.lead() + name_min_w));
             self.col_drag = .{ .b = b, .x0 = x, .w0 = self.columns.widths(), .room = room };
             _ = win32.SetCapture(self.hwnd);
         },
         .row => |row| {
             const ctrl = keyDown(win32.VK_CONTROL);
             const shift = keyDown(win32.VK_SHIFT);
-            if (!ctrl and !shift and self.selected.isSet(self.rowIdx(row))) {
+            if (!shift and self.onCheckBox(row, x, y)) {
+                // 点复选框 = Ctrl+单击：只切换这一项，别的选择不动
+                self.clickRow(row, true, false);
+            } else if (!ctrl and !shift and self.selected.isSet(self.rowIdx(row))) {
                 self.focus = row;
                 self.click_pending = row;
             } else self.clickRow(row, ctrl, shift);
@@ -2344,7 +2403,7 @@ fn beginRename(self: *App) void {
     self.edit_name.clearRetainingCapacity();
     self.edit_name.appendSlice(self.gpa, full) catch return;
     const y = self.listTop() + self.rowTop(row) - self.scroll;
-    const r: d2d.RectF = if (self.view != .details) grid.nameRect(self, row) else .{ .left = self.listLeft() + pad + icon_slot - 6, .top = y + 2, .right = self.nameRight() - 8, .bottom = y + row_h - 2 };
+    const r: d2d.RectF = if (self.view != .details) grid.nameRect(self, row) else .{ .left = self.listLeft() + self.lead() - 6, .top = y + 2, .right = self.nameRight() - 8, .bottom = y + row_h - 2 };
     const edit = self.createEdit(name, r, 255, true) orelse return;
     self.edit_kind = .rename;
     // 文件默认只选中主名，不选扩展名（资源管理器的习惯）
@@ -2759,6 +2818,8 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .toggle_hidden => self.setShell(.hidden, !self.view_opts.show_hidden),
         .toggle_protected => self.setShell(.protected, !self.view_opts.show_protected),
         .toggle_ext => self.setShell(.ext, !self.view_opts.show_ext),
+        .toggle_check_boxes => self.setShell(.check_boxes, !self.view_opts.check_boxes),
+        .toggle_comp_color => self.setShell(.comp_color, !self.view_opts.comp_color),
         .sort_name => self.setSort(.name),
         .sort_modified => self.setSort(.modified),
         .sort_type => self.setSort(.type),
@@ -2828,11 +2889,15 @@ fn setShell(self: *App, which: settings_mod.Which, on: bool) void {
         .hidden => self.view_opts.show_hidden,
         .protected => self.view_opts.show_protected,
         .ext => self.view_opts.show_ext,
+        .check_boxes => self.view_opts.check_boxes,
+        .comp_color => self.view_opts.comp_color,
     };
     const what = switch (which) {
         .hidden => "隐藏的项目",
         .protected => "受保护的操作系统文件",
         .ext => "文件扩展名",
+        .check_boxes => "项目复选框",
+        .comp_color => "彩色的压缩 / 加密文件名",
     };
     if (now != on) return self.setNotice("没能更改“{s}”的设置（可能被组策略锁定）", .{what}, true);
     self.setNotice("{s}{s}（资源管理器里也一样）", .{ if (on) "显示" else "不显示", what }, false);
@@ -2843,7 +2908,7 @@ fn onShellMaybeChanged(self: *App) void {
     const s = settings_mod.readShell();
     const old = self.view_opts;
     self.view_opts = s;
-    if (s.show_ext != old.show_ext) self.invalidate();
+    if (s.show_ext != old.show_ext or s.check_boxes != old.check_boxes or s.comp_color != old.comp_color) self.invalidate();
     if (s.show_hidden == old.show_hidden and s.show_protected == old.show_protected) return;
     entries.setVisibility(s.visibility());
     self.refilter();
@@ -3618,7 +3683,11 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         const right_align = if (kind) |k| columns_mod.rightAligned(k) else false;
         const cell: d2d.RectF = .{ .left = left, .top = top + 2, .right = @min(right, cr) - 2, .bottom = bottom - 2 };
         if (hit == .header and hit.header == i) p.fillRound(cell, corner, pal.hover);
-        const text_l = if (i == 0) lx + pad + icon_slot else left + pad;
+        const text_l = if (i == 0) lx + self.lead() else left + pad;
+        if (i == 0 and self.view_opts.check_boxes and self.rowCount() > 0) {
+            // 名称标题前的“全选”框：全选时勾上
+            drawCheck(p, pal, self.detailCheckRect(top, header_h), self.selected.count() == self.rowCount());
+        }
         const tr: d2d.RectF = .{ .left = text_l, .top = top, .right = @min(right, cr) - pad, .bottom = bottom };
         p.text(label, if (right_align) self.gfx.text_right else self.gfx.text, tr, pal.text2);
         // 排序指示：和 Win11 资源管理器一样，小箭头在列标题顶部居中
@@ -3639,7 +3708,7 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
     }
     if (self.splitNameColumn()) {
         // 搜索结果多一列“所在文件夹”，回收站多一列“原位置”（和行里的分法一致）
-        const name_left = lx + pad + icon_slot;
+        const name_left = lx + self.lead();
         const split = name_left + (nr - name_left) * 0.55;
         p.vline(split - pad - 0.5, top + 8, bottom - 8, pal.line);
         p.text(if (self.search.active) L("所在文件夹") else L("原位置"), self.gfx.text, .{ .left = split, .top = top, .right = nr - pad, .bottom = bottom }, pal.text2);
@@ -3749,8 +3818,11 @@ const DetailRows = struct {
         // 焦点行没被选中时画一个细框，键盘操作时知道“当前在哪”
         if (is_focus and !selected and self.focused) p.strokeRound(insetRect(bg, 0.5), corner, pal.text3, 1);
 
+        // ---- 项目复选框：和资源管理器一样，鼠标停留或选中时才出现
+        if (self.view_opts.check_boxes and (selected or hovered)) drawCheck(p, pal, self.detailCheckRect(y, row_h), selected);
+
         // ---- 图标：系统图标（后台取、按扩展名缓存），还没取到时画矢量占位
-        const ix = lx + pad;
+        const ix = lx + pad + self.checkSlot();
         const iy = y + row_h / 2;
         const sys_icon = self.drawSystemIcon(p, self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf), ix, iy, if (a.HIDDEN) 0.5 else 1);
         if (sys_icon) {} else if (drives_view) {
@@ -3769,8 +3841,8 @@ const DetailRows = struct {
         }
 
         // ---- 文字
-        const text_color = if (a.HIDDEN) pal.text3 else pal.text;
-        const name_left = lx + pad + icon_slot;
+        const text_color = self.nameColor(a);
+        const name_left = lx + self.lead();
         if (self.splitNameColumn()) {
             // 搜索结果 / 回收站：名称列再分成“名称 | 所在文件夹（原位置）”
             const split = name_left + (nr - name_left) * 0.55;
@@ -3888,7 +3960,7 @@ fn fitName(self: *App) void {
     for (self.list.order.items[0..@min(self.list.order.items.len, fit_rows_max)]) |idx| {
         w = @max(w, self.gfx.dw.measure(self.displayName(self.list.baseName(idx), attrs[idx]), self.gfx.text));
     }
-    const want = self.listLeft() + pad + icon_slot + @max(name_min_w, w + 8);
+    const want = self.listLeft() + self.lead() + @max(name_min_w, w + 8);
     const c0 = &self.columns.cols[0];
     c0.width = @max(columns_mod.min_w, c0.width + (self.nameRight() - want));
 }

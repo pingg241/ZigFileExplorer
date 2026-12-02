@@ -97,6 +97,14 @@ fn rectAt(self: *const App, pos: groupview.Pos) d2d.RectF {
     return .{ .left = x, .top = y, .right = x + c.w, .bottom = y + c.h };
 }
 
+/// “项目复选框”在格子里的位置：格子左上角（小图标 / 列表这种矮的格子竖直居中，盖在图标上）。
+pub fn checkRect(self: *const App, r: d2d.RectF) d2d.RectF {
+    _ = self;
+    const sz = App.check_size;
+    const top = if (r.bottom - r.top < 2 * sz + 4) r.top + (r.bottom - r.top - sz) / 2 else r.top + 5;
+    return .{ .left = r.left + 5, .top = top, .right = r.left + 5 + sz, .bottom = top + sz };
+}
+
 /// 文件名那一块（重命名编辑框放在这里）。
 pub fn nameRect(self: *const App, row: u32) d2d.RectF {
     const r = cellRect(self, row);
@@ -192,6 +200,7 @@ const Cells = struct {
         }
         if (is_focus and !selected and self.focused) p.strokeRound(App.insetRect(bg, 0.5), App.corner, pal.text3, 1);
 
+        defer if (self.view_opts.check_boxes and (selected or hovered)) App.drawCheck(p, pal, checkRect(self, r), selected);
         if (c.horiz) {
             paintHoriz(self, p, c, r, idx, name, a, drives_view, ebuf, scale);
             return;
@@ -219,7 +228,7 @@ const Cells = struct {
 
         // ---- 文件名：居中，最多两行，放不下末尾省略号
         const t = iy + c.icon + text_gap;
-        p.text(self.displayName(name, a), self.gfx.grid_text, .{ .left = r.left + 4, .top = t, .right = r.right - 4, .bottom = t + text_h }, if (a.HIDDEN) pal.text3 else pal.text);
+        p.text(self.displayName(name, a), self.gfx.grid_text, .{ .left = r.left + 4, .top = t, .right = r.right - 4, .bottom = t + text_h }, self.nameColor(a));
     }
 };
 
@@ -249,7 +258,7 @@ fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name:
     }
 
     const tx = r.left + textX(c);
-    const color = if (a.HIDDEN) pal.text3 else pal.text;
+    const color = self.nameColor(a);
     if (self.view != .tiles) {
         p.text(self.displayName(name, a), self.gfx.text, .{ .left = tx, .top = r.top, .right = r.right - 6, .bottom = r.bottom }, color);
         return;

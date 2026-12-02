@@ -27,6 +27,9 @@ const id_asc: u32 = 0x8180;
 const id_desc: u32 = 0x8181;
 const id_group: u32 = 0x8200; // + groups.Key
 const id_refresh: u32 = 0x8300;
+const id_show: u32 = 0x8400; // + Show
+/// “查看 → 显示”里的开关（Win11 资源管理器命令栏“查看 → 显示”那几项）
+const Show = enum(u32) { check_boxes, ext, hidden };
 
 fn append(menu: win32.HMENU, flags: u32, id: usize, text: []const u16) void {
     var z: [64:0]u16 = @splat(0);
@@ -48,6 +51,15 @@ fn check(on: bool) u32 {
 fn viewMenus(self: *App, menu: win32.HMENU) void {
     const view = win32.CreatePopupMenu() orelse return;
     for (std.enums.values(grid.View)) |v| append8(view, check(self.view == v), id_view + @as(u32, @backingInt(v)), v.label());
+    _ = win32.AppendMenuW(view, win32.MF_SEPARATOR, 0, null);
+    const tick = struct {
+        fn f(on: bool) u32 {
+            return if (on) win32.MF_CHECKED else 0;
+        }
+    }.f;
+    append(view, tick(self.view_opts.check_boxes), id_show + @backingInt(Show.check_boxes), L("项目复选框"));
+    append(view, tick(self.view_opts.show_ext), id_show + @backingInt(Show.ext), L("文件扩展名"));
+    append(view, tick(self.view_opts.show_hidden), id_show + @backingInt(Show.hidden), L("隐藏的项目"));
     append(menu, win32.MF_POPUP, @intFromPtr(view), L("查看"));
 
     const sort = win32.CreatePopupMenu() orelse return;
@@ -160,6 +172,14 @@ pub fn show(self: *App, pt: win32.POINT, path: [*:0]const u16) void {
 fn own(self: *App, id: u32) void {
     switch (id) {
         id_refresh => self.refresh() catch |e| self.report(e),
+        id_show...id_show + 0xFF => {
+            const sh = std.enums.fromInt(Show, id - id_show) orelse return;
+            self.runCommand(switch (sh) {
+                .check_boxes => .toggle_check_boxes,
+                .ext => .toggle_ext,
+                .hidden => .toggle_hidden,
+            });
+        },
         id_asc, id_desc => {
             const want: core.entries.Direction = if (id == id_asc) .asc else .desc;
             if (self.sort_dir != want) {
