@@ -125,6 +125,15 @@ jobs:
             $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $bmp.Save("shots\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            if ($name -eq 'e2e-fail') {
+              # 失败截图也缩小成 JPEG 以 base64 打到日志里（拿不到 artifact 时也能看）
+              $small = New-Object System.Drawing.Bitmap $bmp, ([int]($b.Width / 2)), ([int]($b.Height / 2))
+              $ms = New-Object System.IO.MemoryStream
+              $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+              "----- e2e-fail.jpg base64 -----"
+              [Convert]::ToBase64String($ms.ToArray())
+              "----- end -----"
+            }
           }
           function WaitFor([scriptblock]$cond, [string]$what) {
             for ($i = 0; $i -lt 100; $i++) { if (& $cond) { "✓ $what"; return }; Start-Sleep -Milliseconds 100 }
@@ -396,25 +405,16 @@ jobs:
           Snap "e2e-zip-extracted"
           if (-not $p.HasExited) { "✓ 压缩包：打开 zip、全部解压" } else { throw "zfe 退出了" }
 
-          # tar.gz：同一批文件用系统的 tar.exe 打包，地址栏打开、键入选中“内层”文件夹、全部解压到 pack2
+          # tar.gz：同一批文件打包，地址栏打开、键入选中“内层”文件夹、全部解压到 pack2
           $tgz = Join-Path $root 'pack2.tar.gz'
-          # 打 tar（再可选 gzip）：先用系统的 tar.exe；它失败就打印退出码和输出，改用 7-Zip 打包
-          function Make-Tar([string]$out, [string]$dir, [bool]$gz) {
-            $flag = if ($gz) { '-czf' } else { '-cf' }
-            $o = & "$env:SystemRoot\System32\tar.exe" $flag $out -C $dir . 2>&1 | Out-String
-            if ($LASTEXITCODE -eq 0) { return }
-            "tar.exe 退出码 $LASTEXITCODE，输出：$o，改用 7-Zip 打包"
-            Remove-Item -Force -ErrorAction SilentlyContinue $out
-            $t = if ($gz) { "$out.tmp.tar" } else { $out }
-            & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -ttar $t (Join-Path $dir '*')
-            if ($LASTEXITCODE -ne 0) { throw "7z.exe 打 tar 失败" }
-            if ($gz) {
-              & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -tgzip $out $t
-              if ($LASTEXITCODE -ne 0) { throw "7z.exe 压 gzip 失败" }
-              Remove-Item -Force $t
-            }
-          }
-          Make-Tar $tgz (Join-Path $root 'zipsrc') $true
+          # 用 7-Zip 打包：runner 上的 tar.exe 会崩（0xC0000005），崩溃报告窗口可能抢走焦点
+          & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -ttar "$tgz.tmp.tar" (Join-Path $root 'zipsrc\*')
+          if ($LASTEXITCODE -ne 0) { throw "7z.exe 打 tar 失败" }
+          & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -tgzip $tgz "$tgz.tmp.tar"
+          if ($LASTEXITCODE -ne 0) { throw "7z.exe 压 gzip 失败" }
+          Remove-Item -Force "$tgz.tmp.tar"
+          [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+          Start-Sleep -Milliseconds 300
           & zig-out\bin\zfe-bench.exe --list $tgz
           [System.Windows.Forms.SendKeys]::SendWait('^l')
           Start-Sleep -Milliseconds 300

@@ -47,6 +47,7 @@ const quickpins = @import("quickpins.zig");
 const settings_mod = @import("settings.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 const columns_mod = @import("columns.zig");
+const drivesview = @import("drivesview.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -687,8 +688,8 @@ pub fn loadDrives(self: *App) !void {
         }
         if (letter == 25) break;
     }
-    try self.list.sort(self.gpa, .name, .asc);
-    groupview.compute(self);
+    drivesview.refresh(self);
+    try self.sortList();
     self.status = .idle;
     try self.resetSelection();
     self.applyAfterLoad();
@@ -2735,7 +2736,7 @@ fn refilter(self: *App) void {
 
 /// 列表里显示的名字（按设置去掉已知类型的扩展名）。
 pub fn displayName(self: *App, name: []const u16, a: entries.Attributes) []const u16 {
-    if (self.path.items.len == 0) return name; // 此电脑：盘符
+    if (self.path.items.len == 0) return drivesview.displayName(name); // 此电脑：“卷标 (C:)”
     return settings_mod.displayName(&self.ext_cache, self.view_opts.show_ext, name, a.DIRECTORY);
 }
 
@@ -3036,6 +3037,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         win32.WM_ACTIVATEAPP => {
             if (wp != 0) quickpins.refresh(self, false); // 可能在资源管理器里改过固定项
+        },
+        drivesview.WM_VOLINFO => {
+            drivesview.onMessage(self, lp);
+            return 0;
         },
         netview.WM_NET_DONE => {
             netview.onDone(self, lp);
@@ -3458,7 +3463,7 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         if (left >= cr) break;
         const kind: ?columns_mod.Kind = if (i == 0) null else self.columns.cols[i - 1].kind;
         const key: entries.SortKey = if (kind) |k| columns_mod.sortKey(k) else .name;
-        const label = if (kind) |k| columns_mod.label(k, recycle_view) else L("名称");
+        const label = if (kind) |k| (if (drivesview.active(self)) drivesview.columnLabel(k) else null) orelse columns_mod.label(k, recycle_view) else L("名称");
         const right_align = if (kind) |k| columns_mod.rightAligned(k) else false;
         const cell: d2d.RectF = .{ .left = left, .top = top + 2, .right = @min(right, cr) - 2, .bottom = bottom - 2 };
         if (hit == .header and hit.header == i) p.fillRound(cell, corner, pal.hover);
@@ -3638,6 +3643,7 @@ const DetailRows = struct {
 /// 第 `idx` 个条目在某一列里显示的文字（画行和“调到合适宽度”共用）。
 fn cellText(self: *App, kind: columns_mod.Kind, idx: u32, a: entries.Attributes, drives_view: bool, buf: *[40]u16) []const u16 {
     const s = self.list.items.slice();
+    if (drives_view and kind != .type) return drivesview.cellText(kind, self.list.name(idx), buf);
     switch (kind) {
         .modified, .created, .accessed => {
             const t = switch (kind) {

@@ -15,6 +15,8 @@ const App = @import("App.zig");
 const theme = @import("theme.zig");
 const typename = @import("typename.zig");
 const groupview = @import("groupview.zig");
+const drivesview = @import("drivesview.zig");
+const volinfo = @import("../platform/win/volinfo.zig");
 
 pub const View = enum(u8) {
     details,
@@ -256,6 +258,16 @@ fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name:
     var t = r.top + (c.h - 3 * tile_line) / 2;
     p.text(self.displayName(name, a), self.gfx.text, .{ .left = tx, .top = t, .right = r.right - 6, .bottom = t + tile_line }, color);
     t += tile_line;
+    if (drives_view) {
+        // 此电脑：容量条和“120 GB 可用，共 476 GB”（还没取到时只写类型）
+        if (drivesview.infoOf(self.list.name(idx))) |info| {
+            const bar_w = @min(r.right - 6 - tx, 180);
+            drivesview.paintBar(p, pal, .{ .left = tx, .top = t + tile_line / 2 - 5, .right = tx + bar_w, .bottom = t + tile_line / 2 + 5 }, info);
+            var fb: [64]u16 = undefined;
+            p.text(volinfo.freeOfTotal(&fb, info), self.gfx.text, .{ .left = tx, .top = t + tile_line, .right = r.right - 6, .bottom = t + 2 * tile_line }, pal.text2);
+            return;
+        }
+    }
     const type_text = if (drives_view) blk: {
         const nm = self.list.name(idx);
         const root: [4:0]u16 = .{ nm[0], ':', '\\', 0 };

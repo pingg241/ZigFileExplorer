@@ -562,6 +562,7 @@ pub const DRIVE_FIXED = 3;
 pub const DRIVE_REMOTE = 4;
 pub const DRIVE_CDROM = 5;
 pub extern "kernel32" fn GetDriveTypeW([*:0]const u16) callconv(.winapi) u32;
+pub extern "kernel32" fn GetDiskFreeSpaceExW(root: [*:0]const u16, free_to_caller: ?*u64, total: ?*u64, total_free: ?*u64) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetVolumeInformationW(
     root: [*:0]const u16,
     name: ?[*]u16,

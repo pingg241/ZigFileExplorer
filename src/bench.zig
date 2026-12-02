@@ -35,6 +35,7 @@ const typename = @import("ui/typename.zig");
 const foldersize = @import("platform/win/foldersize.zig");
 const contentsearch = @import("platform/win/contentsearch.zig");
 const netshare = @import("platform/win/netshare.zig");
+const volinfo = @import("platform/win/volinfo.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -114,6 +115,7 @@ pub fn main(init: std.process.Init) !void {
     try benchTar(gpa, base_z);
     try benchSeven(gpa, base_z);
     try benchXz(gpa);
+    try benchVolumes();
 }
 
 fn windowsBuild() u32 {
@@ -3227,5 +3229,39 @@ fn listArchive(gpa: std.mem.Allocator, path8: []const u8) !void {
         const n = std.unicode.utf16LeToUtf8(&buf, e.name) catch 0;
         try out.print("{s}{s}  {d}\n", .{ buf[0..n], if (e.dir) "\\" else "", e.size });
     }
+    try out.flush();
+}
+
+// ---------------------------------------------------------------- 23. 此电脑：卷标和容量
+
+fn benchVolumes() !void {
+    try out.print("\n### 23. 此电脑：读卷标、总容量、可用空间\n\n", .{});
+    try out.print("| 驱动器 | zfe：打开根目录一次 + NtQueryVolumeInformationFile ×2 | GetVolumeInformationW + GetDiskFreeSpaceExW | 相对 zfe | 结果 |\n|---|---:|---:|---:|---|\n", .{});
+    const mask = win32.GetLogicalDrives();
+    const rounds = 2000;
+    for (0..26) |l| {
+        if (mask & (@as(u32, 1) << @intCast(l)) == 0) continue;
+        const letter: u16 = 'A' + @as(u16, @intCast(l));
+        const root = [_:0]u16{ letter, ':', '\\' };
+        if (win32.GetDriveTypeW(&root) != win32.DRIVE_FIXED) continue; // 只量本机硬盘（光驱、网络盘时间不稳）
+        const a0 = volinfo.query(letter) orelse continue;
+        const b0 = volinfo.queryWin32(letter) orelse continue;
+        var best_nt: f64 = std.math.inf(f64);
+        var best_w: f64 = std.math.inf(f64);
+        // 两种做法交替跑 5 轮，各取最快的一轮
+        for (0..5) |_| {
+            var t0 = qpc();
+            for (0..rounds) |_| std.mem.doNotOptimizeAway(volinfo.query(letter));
+            best_nt = @min(best_nt, msSince(t0));
+            t0 = qpc();
+            for (0..rounds) |_| std.mem.doNotOptimizeAway(volinfo.queryWin32(letter));
+            best_w = @min(best_w, msSince(t0));
+        }
+        const same = a0.total == b0.total and std.mem.eql(u16, a0.labelSlice(), b0.labelSlice());
+        const us_nt = best_nt * 1000 / rounds;
+        const us_w = best_w * 1000 / rounds;
+        try out.print("| {c}: | {d:.1} µs | {d:.1} µs | {d:.2}× | {s} |\n", .{ @as(u8, @intCast(letter)), us_nt, us_w, us_w / us_nt, if (same) "卷标、总容量一致" else "不一致" });
+    }
+    try out.print("\n每次的平均耗时（{d} 次一轮，5 轮取最快）。界面用的是 zfe 的做法（`platform/win/volinfo.zig`），在后台线程里取。\n", .{rounds});
     try out.flush();
 }

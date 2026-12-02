@@ -37,6 +37,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   拖放（拖到别的程序或文件夹，从别处拖进来；放到文件夹行上就放进那个文件夹）、
   Shell 右键菜单、属性；目录变化自动刷新
 - **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级、新窗口；
+- **此电脑**：驱动器显示成“卷标 (C:)”，平铺视图有容量条（用掉超过 90% 变红）和“X 可用，共 Y”，详细信息视图有“可用空间”“总大小”两列；卷标和容量在后台线程里取，断开的网络盘不卡界面（基准第 23 节和系统 API 对比）
   导航窗格显示快速访问里固定的文件夹，“固定到快速访问”/“取消固定”和资源管理器共用同一份列表（后台读，不拖慢启动）
 - **标签页**：Ctrl+T / Ctrl+W / Ctrl+Tab、中键关闭、拖动换位置；右键菜单有复制标签页、在新窗口中打开、
   关闭其他 / 右侧的标签页、重新打开关闭的标签页（Ctrl+Shift+T，记最近 20 个）
@@ -129,6 +130,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
   foldersize.zig   文件夹大小：所有子文件夹的目录放进同一个任务栈多线程枚举，每个子文件夹算完就通知界面
   propgroups.zig   读系统属性 System.Size 的分组档位（PSGetPropertyDescription）
   netshare.zig     列出服务器上的共享（NetShareEnum），映射 / 断开网络驱动器对话框
+  volinfo.zig      卷标、总容量、可用空间（打开根目录一次查两次，基准第 23 节）
   contentsearch.zig 搜文件内容：相对父目录句柄打开文件，256 KiB 分块读，跳过媒体 / 压缩包 / 可执行文件
   quickaccess.zig  快速访问（读 Shell 的快速访问文件夹，pintohome / unpinfromhome）
   dragdrop.zig     拖出（SHDoDragDrop）和放置目标（转给目标文件夹的 Shell 放置目标）
@@ -147,6 +149,7 @@ src/ui/
   quickpins.zig    导航窗格的快速访问固定项
   groupview.zig    分组显示：组标题、按组布局、点组标题选中整组
   columns.zig      详细信息视图的列：选列、拖动调宽、存注册表
+  drivesview.zig   此电脑：卷标、容量条、可用空间（后台线程取）
   viewmem.zig      每个文件夹记住视图、排序和分组
   tabs.zig split.zig grid.zig preview.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig
