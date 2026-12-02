@@ -8,6 +8,7 @@ pub const format = @import("format.zig");
 pub const filetype = @import("filetype.zig");
 pub const search = @import("search.zig");
 pub const textsniff = @import("textsniff.zig");
+pub const index = @import("index.zig");
 
 test {
     _ = natural;
@@ -18,4 +19,5 @@ test {
     _ = filetype;
     _ = search;
     _ = textsniff;
+    _ = index;
 }

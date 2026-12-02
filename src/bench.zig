@@ -24,6 +24,7 @@ const fastcopy = @import("platform/win/fastcopy.zig");
 const icons = @import("ui/icons.zig");
 const preview = @import("ui/preview.zig");
 const prevhost = @import("platform/win/prevhost.zig");
+const mft = @import("platform/win/mft.zig");
 const search = @import("platform/win/search.zig");
 const com = @import("platform/win/com.zig");
 
@@ -81,6 +82,7 @@ pub fn main(init: std.process.Init) !void {
     try benchSearch(gpa);
     try benchThumbs(gpa, base_z, scale);
     try benchPreview(gpa, base_z);
+    try benchIndex(gpa);
 }
 
 fn windowsBuild() u32 {
@@ -1611,4 +1613,96 @@ fn asciiLower(s: []const u16) []const u8 {
     const n = @min(s.len, S.buf.len);
     for (s[0..n], 0..) |c, i| S.buf[i] = if (c < 0x80) std.ascii.toLower(@intCast(c)) else '?';
     return S.buf[0..n];
+}
+
+// ============================================================================ 11. 整卷索引（MFT）
+
+fn indexBytes(ix: *const core.index.Index) usize {
+    return ix.frn.capacity * 8 + ix.parent.capacity * 8 + ix.attrs.capacity * 4 + ix.name_off.capacity * 4 +
+        ix.name_len.capacity * 2 + ix.names.capacity * 2 + ix.by_record.len * 4;
+}
+
+fn benchIndex(gpa: std.mem.Allocator) !void {
+    try out.print("\n### 11. 整卷文件名索引（从 MFT 读，FSCTL_ENUM_USN_DATA）和用它搜索\n\n", .{});
+    const vol = switch (mft.openVolume('C')) {
+        .ok => |h| h,
+        .err => |e| {
+            try out.print("打开卷 \\\\.\\C: 失败（Win32 错误 {d}；需要管理员权限）。\n", .{e});
+            return;
+        },
+    };
+    defer nt.close(vol);
+    var high: i64 = std.math.maxInt(i64);
+    switch (mft.queryJournal(vol)) {
+        .ok => |j| {
+            high = j.next_usn;
+            try out.print("USN 日志：已启用（NextUsn {d}）。\n\n", .{j.next_usn});
+        },
+        .err => |e| try out.print("USN 日志：查询失败，Win32 错误 {d}（HighUsn 用最大值）。\n\n", .{e}),
+    }
+    var ix: core.index.Index = .{};
+    defer ix.deinit(gpa);
+    const t0 = qpc();
+    const br = try mft.build(gpa, vol, &ix, high);
+    try ix.finish(gpa);
+    const build_ms = msSince(t0);
+    try out.print("| 建索引 | 耗时 | 读到的记录 | 留下的条目 | DeviceIoControl 次数 | 结束时的错误码 | 内存 |\n|---|---:|---:|---:|---:|---:|---:|\n", .{});
+    try out.print("| C: 整卷 | {d:.0} ms | {d} | {d} | {d} | {d} | {d:.1} MiB |\n\n", .{ build_ms, br.records, ix.len(), br.calls, br.last_error, @as(f64, @floatFromInt(indexBytes(&ix))) / (1 << 20) });
+    try out.flush();
+    if (ix.len() == 0) return;
+
+    // C:\Windows 的记录号：限定“在这个文件夹里”的搜索，和第 8 节比
+    var win_rec: ?u64 = null;
+    {
+        var ntb: [4200]u16 = undefined;
+        const p = toNt(&ntb, L("C:\\Windows"));
+        switch (nt.open(null, p, .{ .SPECIFIC = .{ .FILE = .{ .READ_ATTRIBUTES = true } } }, .OPEN, .{ .dir = true }, .{})) {
+            .ok => |h| {
+                defer nt.close(h);
+                if (nt.fileId(h)) |id| win_rec = core.index.record(id);
+            },
+            .err => {},
+        }
+    }
+
+    try out.print("| 查询 | 范围 | 做法 | 耗时 | 命中 |\n|---|---|---|---:|---:|\n", .{});
+    var pbuf: [core.path.max_len]u16 = undefined;
+    for ([_][]const u16{ L("*.dll"), L("config") }) |q| {
+        var m = (try core.search.Matcher.init(gpa, q)).?;
+        defer m.deinit(gpa);
+        const scopes = [_]struct { label: []const u8, rec: ?u64 }{
+            .{ .label = "C:\\Windows", .rec = win_rec },
+            .{ .label = "C: 整卷", .rec = core.index.root_record },
+        };
+        for (scopes) |sc| {
+            const rec = sc.rec orelse continue;
+            var best: f64 = std.math.inf(f64);
+            var hits: usize = 0;
+            for (0..3) |_| {
+                const t1 = qpc();
+                const found = try core.index.searchParallel(&ix, gpa, &m, rec, std.math.maxInt(usize), 0);
+                defer gpa.free(found);
+                // 连同拼出完整路径（界面显示结果时要做的）
+                var chars: usize = 0;
+                for (found) |i| if (ix.relPath(&pbuf, i)) |rp| {
+                    chars += rp.len;
+                };
+                std.mem.doNotOptimizeAway(chars);
+                best = @min(best, msSince(t1));
+                hits = found.len;
+            }
+            try out.print("| `{f}` | {s} | **zfe 索引，多线程，含拼路径** | {d:.1} ms | {d} |\n", .{ std.unicode.fmtUtf16Le(q), sc.label, best, hits });
+            try out.flush();
+        }
+        // 对照：不用索引，NT 枚举 + 多线程（第 8 节的 zfe 做法）扫整个 C:
+        const t2 = qpc();
+        const hits2 = searchZfe(0)(gpa, L("C:\\"), &m) catch |e| {
+            try out.print("| `{f}` | C: 整卷 | 不用索引：NT 枚举 + 多线程 | 失败：{t} | |\n", .{ std.unicode.fmtUtf16Le(q), e });
+            continue;
+        };
+        try out.print("| `{f}` | C: 整卷 | 不用索引：NT 枚举 + 多线程（一轮） | {d:.0} ms | {d} |\n", .{ std.unicode.fmtUtf16Le(q), msSince(t2), hits2 });
+        try out.flush();
+    }
+    try out.print("\n索引里一个文件只有一条（MFT 记录），硬链接只算一个名字；不用索引的枚举按目录项计数、不进入目录联接，" ++
+        "所以两边命中数会有差别（WinSxS 里大量硬链接）。索引搜索 C:\\Windows 时按父文件夹链判断范围，不拼字符串。\n", .{});
 }

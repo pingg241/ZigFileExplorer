@@ -199,3 +199,11 @@ pub fn createJunction(dir: HANDLE, name: []const u16, target_nt: []const u16, pr
     var iosb: windows.IO_STATUS_BLOCK = undefined;
     return ntdll.NtFsControlFile(h, null, null, null, &iosb, .SET_REPARSE_POINT, &buf, @intCast(off), null, 0);
 }
+
+/// 文件引用号（FileInternalInformation 的 IndexNumber；NTFS 上就是 MFT 的 FRN）。
+pub fn fileId(h: HANDLE) ?u64 {
+    var iosb: windows.IO_STATUS_BLOCK = undefined;
+    var info: windows.FILE.INTERNAL_INFORMATION = undefined;
+    const rc = ntdll.NtQueryInformationFile(h, &iosb, &info, @sizeOf(@TypeOf(info)), .Internal);
+    return if (rc == .SUCCESS) @bitCast(info.IndexNumber) else null;
+}
