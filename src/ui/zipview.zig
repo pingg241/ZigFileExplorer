@@ -9,6 +9,7 @@ const std = @import("std");
 const core = @import("core");
 const win32 = @import("../platform/win/win32.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
+const zipcreate = @import("../platform/win/zipcreate.zig");
 const App = @import("App.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -120,6 +121,118 @@ pub fn extractHere(self: *App, selection_only: bool) void {
         self.setNotice("已解压 {d} 个文件，用时 {d:.0} ms；{d} 个已存在没有覆盖，{d} 个失败", .{ files, ms, skipped, failed }, true);
     } else {
         self.setNotice("已解压 {d} 个文件，用时 {d:.0} ms", .{ files, ms }, false);
+    }
+}
+
+// ---- 压缩为 ZIP 文件
+
+pub const WM_ZIP_DONE = win32.WM_APP + 11;
+
+const Job = struct {
+    gpa: std.mem.Allocator,
+    hwnd: win32.HWND,
+    arena: std.heap.ArenaAllocator,
+    srcs: []const []const u16,
+    dest: [:0]const u16,
+    /// 目标所在的文件夹和 zip 的文件名（完成后刷新、选中它）
+    dir: []const u16,
+    name: []const u16,
+    stats: zipcreate.Stats = .{},
+    err: ?anyerror = null,
+    ms: f64 = 0,
+
+    fn run(j: *Job) void {
+        const t0 = App.qpc();
+        const threads = @min(16, std.Thread.getCpuCount() catch 4);
+        zipcreate.create(j.gpa, j.srcs, j.dest, .{ .threads = threads }, &j.stats) catch |e| {
+            j.err = e;
+        };
+        j.ms = @as(f64, @floatFromInt(App.nsSince(t0))) / std.time.ns_per_ms;
+        if (!win32.PostMessageW(j.hwnd, WM_ZIP_DONE, 0, @bitCast(@intFromPtr(j))).toBool()) j.destroy();
+    }
+
+    fn destroy(j: *Job) void {
+        var a = j.arena;
+        a.deinit();
+        j.gpa.destroy(j);
+    }
+};
+
+/// “压缩为 ZIP 文件”：把选中项压成当前文件夹里的 `<焦点项的名字>.zip`（重名时加“ (2)”），后台多线程压缩，
+/// 完成后选中新的 zip。
+pub fn compressSelection(self: *App) void {
+    if (self.path.items.len == 0 or active(self) or @import("binview.zig").active(self)) return self.setNotice("这里的项目没法压缩", .{}, true);
+    if (self.selected.count() == 0) return;
+    const gpa = self.gpa;
+    const job = gpa.create(Job) catch return;
+    job.* = .{ .gpa = gpa, .hwnd = self.hwnd, .arena = .init(gpa), .srcs = &.{}, .dest = undefined, .dir = &.{}, .name = &.{} };
+    const a = job.arena.allocator();
+    const ok = blk: {
+        var srcs: std.ArrayList([]const u16) = .empty;
+        var buf: [core.path.max_len + 1]u16 = undefined;
+        var it = self.selected.iterator(.{});
+        while (it.next()) |i| {
+            const p = self.fullPathZ(&buf, @intCast(i)) orelse continue;
+            srcs.append(a, a.dupe(u16, p) catch break :blk false) catch break :blk false;
+        }
+        if (srcs.items.len == 0) break :blk false;
+        job.srcs = srcs.items;
+        // 名字：焦点项（不在选择里就用第一个）去掉扩展名
+        const fidx: u32 = if (self.focus) |row| self.list.order.items[row] else 0;
+        const base_idx: u32 = if (self.selected.isSet(fidx)) fidx else @intCast(self.selected.findFirstSet().?);
+        var base = self.list.baseName(base_idx);
+        if (!self.list.items.items(.attrs)[base_idx].DIRECTORY) {
+            const ext = core.entries.extension(base);
+            if (ext.len > 0) base = base[0 .. base.len - ext.len - 1];
+        }
+        job.dir = a.dupe(u16, self.path.items) catch break :blk false;
+        var k: u32 = 1;
+        while (k < 1000) : (k += 1) {
+            var nb: std.ArrayList(u16) = .empty;
+            nb.appendSlice(a, base) catch break :blk false;
+            if (k > 1) {
+                var tmp: [16]u8 = undefined;
+                const sfx = std.fmt.bufPrint(&tmp, " ({d})", .{k}) catch unreachable;
+                for (sfx) |c| nb.append(a, c) catch break :blk false;
+            }
+            nb.appendSlice(a, L(".zip")) catch break :blk false;
+            const full = core.path.join(buf[0..core.path.max_len], self.path.items, nb.items) catch break :blk false;
+            buf[full.len] = 0;
+            if (win32.GetFileAttributesW(buf[0..full.len :0]) != win32.INVALID_FILE_ATTRIBUTES) continue;
+            job.dest = a.dupeSentinel(u16, full, 0) catch break :blk false;
+            job.name = nb.items;
+            break :blk true;
+        }
+        break :blk false;
+    };
+    if (!ok) {
+        job.destroy();
+        return self.setNotice("无法压缩", .{}, true);
+    }
+    const t = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Job.run, .{job}) catch {
+        job.destroy();
+        return self.setNotice("无法压缩", .{}, true);
+    };
+    t.detach();
+    self.setNotice("正在压缩为“{f}”…", .{std.unicode.fmtUtf16Le(job.name)}, false);
+}
+
+pub fn onCompressDone(self: *App, j: *Job) void {
+    defer j.destroy();
+    if (j.err) |e| return self.setNotice("压缩失败：{t}", .{e}, true);
+    const files = j.stats.files.load(.monotonic);
+    const in = j.stats.bytes_in.load(.monotonic);
+    const out = j.stats.bytes_out.load(.monotonic);
+    const failed = j.stats.failed.load(.monotonic);
+    if (std.ascii.eqlIgnoreCase(std.mem.sliceAsBytes(self.path.items), std.mem.sliceAsBytes(j.dir))) {
+        self.keepOnly(j.name, false);
+        self.reloadSilent();
+    }
+    const pct: f64 = if (in == 0) 100 else @as(f64, @floatFromInt(out)) * 100 / @as(f64, @floatFromInt(in));
+    if (failed > 0) {
+        self.setNotice("已压缩 {d} 个文件（{d} 个读不了，没放进去），用时 {d:.0} ms", .{ files, failed, j.ms }, true);
+    } else {
+        self.setNotice("已压缩 {d} 个文件，压缩后是原来的 {d:.0}%，用时 {d:.0} ms", .{ files, pct, j.ms }, false);
     }
 }
 

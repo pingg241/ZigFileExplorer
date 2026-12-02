@@ -30,6 +30,7 @@ const com = @import("platform/win/com.zig");
 const recycle_op = @import("platform/win/recycle.zig");
 const recyclebin = @import("platform/win/recyclebin.zig");
 const ziparchive = @import("platform/win/ziparchive.zig");
+const zipcreate = @import("platform/win/zipcreate.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -100,6 +101,7 @@ pub fn main(init: std.process.Init) !void {
     try benchPinyin(gpa);
     try benchRecycleBin(gpa, base_z);
     try benchZip(gpa, base_z);
+    try benchZipCreate(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -2218,5 +2220,201 @@ fn benchZip(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         try out.print("| Shell：IFileOperation 从 zip 文件夹复制出来 | {d:.0} ms{s} | {d} | {d} |\n", .{ ms, if (ok) "" else "（报错）", counts[2].files, counts[2].bytes });
     }
     try out.print("\n检查：三种做法解出的文件数和字节数{s}。\n", .{if (counts[0].files == counts[2].files and counts[0].bytes == counts[2].bytes and counts[1].files == counts[0].files) "一致" else "不一致"});
+    try out.flush();
+}
+
+// ============================================================================ 15. 新建 zip
+
+fn writeFileBytes(path: [:0]const u16, bytes: []const u8) void {
+    const h = win32.CreateFileW(path, win32.GENERIC_WRITE, 0, null, win32.CREATE_NEW, win32.FILE_ATTRIBUTE_NORMAL, null);
+    if (h == win32.INVALID_HANDLE_VALUE) return;
+    defer windows.CloseHandle(h);
+    var rest = bytes;
+    while (rest.len > 0) {
+        var w: u32 = 0;
+        if (!win32.WriteFile(h, rest.ptr, @intCast(@min(rest.len, 1 << 30)), &w, null).toBool() or w == 0) return;
+        rest = rest[w..];
+    }
+}
+
+/// Shell 的“发送到 → 压缩(zipped)文件夹”：先放一个空 zip（只有结束记录），再用 IFileOperation 把文件夹里的
+/// 东西复制进这个 zip 文件夹（zipfldr 负责压缩）。
+fn shellCreateZip(src_dir: [:0]const u16, zip_path: [:0]const u16) !void {
+    var empty: [22]u8 = @splat(0);
+    empty[0] = 'P';
+    empty[1] = 'K';
+    empty[2] = 5;
+    empty[3] = 6;
+    writeFileBytes(zip_path, &empty);
+    const si = try shell.IShellItem.fromPath(src_dir.ptr);
+    defer si.release();
+    var en: ?*anyopaque = null;
+    try com.check(com.call(fn (*shell.IShellItem, ?*anyopaque, *const com.GUID, *const com.GUID, *?*anyopaque) callconv(.winapi) com.HRESULT, si, 3, .{ null, &BHID_EnumItems, &IID_IEnumShellItems, &en }));
+    defer com.release(en.?);
+    const zi = try shell.IShellItem.fromPath(zip_path.ptr);
+    defer zi.release();
+    const op = try shell.IFileOperation.create();
+    defer op.release();
+    try op.setOperationFlags(shell.FOF_NO_UI);
+    try com.check(com.call(fn (*shell.IFileOperation, *anyopaque, *shell.IShellItem) callconv(.winapi) com.HRESULT, op, 17, .{ en.?, zi }));
+    try op.performOperations();
+}
+
+fn fileLen(path: [:0]const u16) u64 {
+    const h = win32.CreateFileW(path, win32.GENERIC_READ, win32.FILE_SHARE_ALL, null, win32.OPEN_EXISTING, 0, null);
+    if (h == win32.INVALID_HANDLE_VALUE) return 0;
+    defer windows.CloseHandle(h);
+    var sz: i64 = 0;
+    if (!GetFileSizeEx(h, &sz).toBool()) return 0;
+    return @intCast(sz);
+}
+extern "kernel32" fn GetFileSizeEx(windows.HANDLE, *i64) callconv(.winapi) win32.BOOL;
+
+fn benchZipCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
+    try out.print("\n### 15. 新建 zip（“压缩为 ZIP 文件”）\n\n", .{});
+    // 源：1200 个文本类文件（1 ~ 48 KiB，像日志 / 源代码，好压缩）分在 12 个子文件夹，
+    // 40 个 256 KiB 的伪随机文件（压不动，应该 store），再加一个 40 MiB 的文本（走大文件流式路径）
+    var src: PathBuf = .{};
+    _ = src.set(base);
+    src.push(L("zipsrc"));
+    _ = win32.CreateDirectoryW(src.z(), null);
+    var prng = std.Random.DefaultPrng.init(42);
+    const rnd = prng.random();
+    const words = [_][]const u8{ "error ", "warning ", "info ", "request ", "handler ", "user=", "id=", "time=", "ok ", "200 ", "404 ", "GET ", "/api/v1/items ", "\n" };
+    const text = try gpa.alloc(u8, 48 * 1024);
+    defer gpa.free(text);
+    var tn: usize = 0;
+    while (tn < text.len) {
+        const wd = words[rnd.uintLessThan(usize, words.len)];
+        const k = @min(wd.len, text.len - tn);
+        @memcpy(text[tn..][0..k], wd[0..k]);
+        tn += k;
+    }
+    var files: u64 = 0;
+    var bytes: u64 = 0;
+    for (0..12) |d| {
+        var dp: PathBuf = .{};
+        _ = dp.set(src.slice());
+        dp.pushAscii("dir{d}", .{d});
+        _ = win32.CreateDirectoryW(dp.z(), null);
+        for (0..100) |f| {
+            var fp: PathBuf = .{};
+            _ = fp.set(dp.slice());
+            fp.pushAscii("log{d}.txt", .{f});
+            const len = 1024 + rnd.uintLessThan(usize, 47 * 1024);
+            writeFileBytes(fp.z(), text[0..len]);
+            files += 1;
+            bytes += len;
+        }
+    }
+    const noise = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(noise);
+    for (0..40) |f| {
+        rnd.bytes(noise);
+        var fp: PathBuf = .{};
+        _ = fp.set(src.slice());
+        fp.pushAscii("blob{d}.bin", .{f});
+        writeFileBytes(fp.z(), noise);
+        files += 1;
+        bytes += noise.len;
+    }
+    {
+        const bigf = try gpa.alloc(u8, 40 * 1024 * 1024);
+        defer gpa.free(bigf);
+        var o: usize = 0;
+        while (o < bigf.len) : (o += text.len) {
+            const k = @min(text.len, bigf.len - o);
+            @memcpy(bigf[o..][0..k], text[0..k]);
+        }
+        var fp: PathBuf = .{};
+        _ = fp.set(src.slice());
+        fp.push(L("big.log"));
+        writeFileBytes(fp.z(), bigf);
+        files += 1;
+        bytes += bigf.len;
+    }
+    try out.print("源文件夹：{d} 个文件，共 {d:.1} MiB（文本类、压不动的随机数据、一个 40 MiB 的大文件）。\n\n", .{ files, @as(f64, @floatFromInt(bytes)) / (1024 * 1024) });
+    try out.print("| 做法 | 耗时 | zip 大小 | 解开后文件 | 解开后字节 |\n|---|---:|---:|---:|---:|\n", .{});
+    try out.flush();
+
+    // 把源文件夹里的每一项作为一个来源（和在文件夹里全选后“压缩为 ZIP 文件”一样）
+    var tops: std.ArrayList([]const u16) = .empty;
+    defer {
+        for (tops.items) |t| gpa.free(t);
+        tops.deinit(gpa);
+    }
+    for (0..12) |d| {
+        var dp: PathBuf = .{};
+        _ = dp.set(src.slice());
+        dp.pushAscii("dir{d}", .{d});
+        try tops.append(gpa, try gpa.dupe(u16, dp.slice()));
+    }
+    for (0..40) |f| {
+        var fp: PathBuf = .{};
+        _ = fp.set(src.slice());
+        fp.pushAscii("blob{d}.bin", .{f});
+        try tops.append(gpa, try gpa.dupe(u16, fp.slice()));
+    }
+    {
+        var fp: PathBuf = .{};
+        _ = fp.set(src.slice());
+        fp.push(L("big.log"));
+        try tops.append(gpa, try gpa.dupe(u16, fp.slice()));
+    }
+
+    const cpus = @min(16, std.Thread.getCpuCount() catch 4);
+    const Variant = struct { name: []const u8, threads: usize, file: []const u16, check: []const u16 };
+    const variants = [_]Variant{
+        .{ .name = "**zfe：多线程 deflate，各线程直接写到预留的位置**", .threads = cpus, .file = L("new-ours.zip"), .check = L("new-ours-x") },
+        .{ .name = "zfe：单线程", .threads = 1, .file = L("new-ours1.zip"), .check = L("new-ours1-x") },
+    };
+    for (variants) |v| {
+        var zp: PathBuf = .{};
+        _ = zp.set(base);
+        zp.push(v.file);
+        var st: zipcreate.Stats = .{};
+        const t0 = qpc();
+        const res = zipcreate.create(gpa, tops.items, zp.z(), .{ .threads = v.threads }, &st);
+        const ms = msSince(t0);
+        var tc: TreeCount = .{};
+        if (res) |_| {
+            // 用自己的解压解开核对
+            var xp: PathBuf = .{};
+            _ = xp.set(base);
+            xp.push(v.check);
+            const a = try ziparchive.Archive.open(gpa, zp.z());
+            defer a.close();
+            var xs: ziparchive.Stats = .{};
+            try ziparchive.extract(gpa, a, &.{}, &.{}, xp.slice(), cpus, &xs);
+            countTree(gpa, xp.slice(), &tc);
+        } else |e| try out.print("（{s} 失败：{t}）\n", .{ v.name, e });
+        try out.print("| {s}（{d} 线程） | {d:.0} ms | {d:.1} MiB | {d} | {d} |\n", .{ v.name, v.threads, ms, @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024), tc.files, tc.bytes });
+        try out.flush();
+    }
+    {
+        var zp: PathBuf = .{};
+        _ = zp.set(base);
+        zp.push(L("new-shell.zip"));
+        const t0 = qpc();
+        const ok = if (shellCreateZip(src.z(), zp.z())) true else |_| false;
+        const ms = msSince(t0);
+        var tc: TreeCount = .{};
+        var xp: PathBuf = .{};
+        _ = xp.set(base);
+        xp.push(L("new-shell-x"));
+        if (ziparchive.Archive.open(gpa, zp.z())) |a| {
+            defer a.close();
+            var xs: ziparchive.Stats = .{};
+            ziparchive.extract(gpa, a, &.{}, &.{}, xp.slice(), cpus, &xs) catch {};
+            countTree(gpa, xp.slice(), &tc);
+        } else |_| {}
+        try out.print("| Shell：空 zip + IFileOperation 复制进 zip 文件夹（“发送到 → 压缩文件夹”的做法） | {d:.0} ms{s} | {d:.1} MiB | {d} | {d} |\n", .{ ms, if (ok) "" else "（报错）", @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024), tc.files, tc.bytes });
+    }
+    // 资源管理器能不能打开我们的 zip：用 zipfldr 列根目录
+    var ours: PathBuf = .{};
+    _ = ours.set(base);
+    ours.push(L("new-ours.zip"));
+    const listed = shellListZip(ours.z()) catch 0;
+    try out.print("\n检查：源 {d} 个文件 {d} 字节；资源管理器的 zip 文件夹打开 zfe 生成的 zip，根下列出 {d} 项（应为 {d}）。\n", .{ files, bytes, listed, tops.items.len });
     try out.flush();
 }

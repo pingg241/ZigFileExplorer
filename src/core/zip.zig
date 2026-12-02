@@ -221,6 +221,167 @@ pub fn cleanName(name: []const u8) ?[]const u8 {
     return n;
 }
 
+// ---------------------------------------------------------------- 写
+
+/// 新建 zip 时一个条目的信息（写中央目录用）。
+pub const NewEntry = struct {
+    /// UTF-8，`/` 分隔；文件夹以 `/` 结尾
+    name: []const u8,
+    method: u16 = 8,
+    /// MS-DOS 日期（高 16 位）和时间（低 16 位）
+    dos: u32 = 0,
+    crc: u32 = 0,
+    csize: u64 = 0,
+    size: u64 = 0,
+    /// 本地文件头的偏移
+    offset: u64 = 0,
+    /// FILE_ATTRIBUTE_*（只读、隐藏、系统、目录、存档）
+    attrs: u32 = 0,
+    /// FILETIME（UTC）；非 0 时写 NTFS 扩展字段（4.5.5），解压时时间精确到 100 ns
+    mtime: i64 = 0,
+    /// 本地文件头里带 ZIP64 扩展字段（大小事先不知道、写完再回填的大文件）
+    zip64_local: bool = false,
+};
+
+const ver_needed: u16 = 20; // 2.0：deflate、文件夹
+const ver_zip64: u16 = 45; // 4.5：ZIP64
+const max32: u64 = 0xFFFFFFFF;
+
+/// 本地文件头的长度。
+pub fn localHeaderLen(e: NewEntry) usize {
+    return 30 + e.name.len + @as(usize, if (e.zip64_local) 20 else 0);
+}
+
+/// 写本地文件头（4.3.7）。名字总是 UTF-8（标志第 11 位）。`zip64_local` 时大小字段写 0xFFFFFFFF，
+/// 真实大小放在 ZIP64 扩展字段里（4.5.3：本地头里的 ZIP64 字段两个大小都要有）。
+pub fn writeLocalHeader(buf: []u8, e: NewEntry) []u8 {
+    const n = localHeaderLen(e);
+    const b = buf[0..n];
+    std.mem.writeInt(u32, b[0..4], 0x04034b50, .little);
+    std.mem.writeInt(u16, b[4..6], if (e.zip64_local) ver_zip64 else ver_needed, .little);
+    std.mem.writeInt(u16, b[6..8], 1 << 11, .little);
+    std.mem.writeInt(u16, b[8..10], e.method, .little);
+    std.mem.writeInt(u16, b[10..12], @truncate(e.dos), .little);
+    std.mem.writeInt(u16, b[12..14], @truncate(e.dos >> 16), .little);
+    std.mem.writeInt(u32, b[14..18], e.crc, .little);
+    std.mem.writeInt(u32, b[18..22], if (e.zip64_local) 0xFFFFFFFF else @intCast(e.csize), .little);
+    std.mem.writeInt(u32, b[22..26], if (e.zip64_local) 0xFFFFFFFF else @intCast(e.size), .little);
+    std.mem.writeInt(u16, b[26..28], @intCast(e.name.len), .little);
+    std.mem.writeInt(u16, b[28..30], if (e.zip64_local) 20 else 0, .little);
+    @memcpy(b[30..][0..e.name.len], e.name);
+    if (e.zip64_local) {
+        const x = b[30 + e.name.len ..];
+        std.mem.writeInt(u16, x[0..2], 0x0001, .little);
+        std.mem.writeInt(u16, x[2..4], 16, .little);
+        std.mem.writeInt(u64, x[4..12], e.size, .little);
+        std.mem.writeInt(u64, x[12..20], e.csize, .little);
+    }
+    return b;
+}
+
+/// 追加一条中央目录文件头（4.3.12）。超过 32 位的字段写 0xFFFFFFFF 并放进 ZIP64 扩展字段。
+pub fn appendCentral(gpa: std.mem.Allocator, out: *std.ArrayList(u8), e: NewEntry) !void {
+    const big_size = e.size >= max32;
+    const big_csize = e.csize >= max32;
+    const big_off = e.offset >= max32;
+    const z64_len: u16 = 8 * (@as(u16, @intFromBool(big_size)) + @intFromBool(big_csize) + @intFromBool(big_off));
+    const ntfs_len: u16 = if (e.mtime != 0) 36 else 0;
+    const extra_len: u16 = (if (z64_len > 0) 4 + z64_len else 0) + ntfs_len;
+    const zip64 = z64_len > 0 or e.zip64_local;
+    const b = try out.addManyAsSlice(gpa, 46 + e.name.len + extra_len);
+    std.mem.writeInt(u32, b[0..4], 0x02014b50, .little);
+    // 创建者：高字节 0 = MS-DOS/FAT 兼容（外部属性按 FILE_ATTRIBUTE_* 解释）
+    std.mem.writeInt(u16, b[4..6], if (zip64) ver_zip64 else ver_needed, .little);
+    std.mem.writeInt(u16, b[6..8], if (zip64) ver_zip64 else ver_needed, .little);
+    std.mem.writeInt(u16, b[8..10], 1 << 11, .little);
+    std.mem.writeInt(u16, b[10..12], e.method, .little);
+    std.mem.writeInt(u16, b[12..14], @truncate(e.dos), .little);
+    std.mem.writeInt(u16, b[14..16], @truncate(e.dos >> 16), .little);
+    std.mem.writeInt(u32, b[16..20], e.crc, .little);
+    std.mem.writeInt(u32, b[20..24], @intCast(@min(e.csize, max32)), .little);
+    std.mem.writeInt(u32, b[24..28], @intCast(@min(e.size, max32)), .little);
+    std.mem.writeInt(u16, b[28..30], @intCast(e.name.len), .little);
+    std.mem.writeInt(u16, b[30..32], extra_len, .little);
+    std.mem.writeInt(u16, b[32..34], 0, .little); // 注释
+    std.mem.writeInt(u16, b[34..36], 0, .little); // 起始磁盘
+    std.mem.writeInt(u16, b[36..38], 0, .little); // 内部属性
+    std.mem.writeInt(u32, b[38..42], e.attrs & 0x37, .little);
+    std.mem.writeInt(u32, b[42..46], @intCast(@min(e.offset, max32)), .little);
+    @memcpy(b[46..][0..e.name.len], e.name);
+    var x = b[46 + e.name.len ..];
+    if (z64_len > 0) {
+        std.mem.writeInt(u16, x[0..2], 0x0001, .little);
+        std.mem.writeInt(u16, x[2..4], z64_len, .little);
+        var o: usize = 4;
+        if (big_size) {
+            std.mem.writeInt(u64, x[o..][0..8], e.size, .little);
+            o += 8;
+        }
+        if (big_csize) {
+            std.mem.writeInt(u64, x[o..][0..8], e.csize, .little);
+            o += 8;
+        }
+        if (big_off) {
+            std.mem.writeInt(u64, x[o..][0..8], e.offset, .little);
+            o += 8;
+        }
+        x = x[o..];
+    }
+    if (ntfs_len > 0) {
+        // 4.5.5：保留 4 字节，然后属性 1（大小 24）：修改、访问、创建时间
+        std.mem.writeInt(u16, x[0..2], 0x000a, .little);
+        std.mem.writeInt(u16, x[2..4], 32, .little);
+        std.mem.writeInt(u32, x[4..8], 0, .little);
+        std.mem.writeInt(u16, x[8..10], 1, .little);
+        std.mem.writeInt(u16, x[10..12], 24, .little);
+        std.mem.writeInt(i64, x[12..20], e.mtime, .little);
+        std.mem.writeInt(i64, x[20..28], e.mtime, .little);
+        std.mem.writeInt(i64, x[28..36], e.mtime, .little);
+    }
+}
+
+/// 追加中央目录之后的结束记录：需要时先写 ZIP64 结束记录和定位器（4.3.14 / 4.3.15），再写 EOCD（4.3.16）。
+/// `cd_offset` 是中央目录在文件里的偏移，`end_offset` 是这些结束记录开始的偏移（= cd_offset + cd_size）。
+pub fn appendEnd(gpa: std.mem.Allocator, out: *std.ArrayList(u8), count: u64, cd_offset: u64, cd_size: u64) !void {
+    const zip64 = count >= 0xFFFF or cd_offset >= max32 or cd_size >= max32;
+    if (zip64) {
+        const r64 = cd_offset + cd_size;
+        const b = try out.addManyAsSlice(gpa, 56 + 20);
+        std.mem.writeInt(u32, b[0..4], 0x06064b50, .little);
+        std.mem.writeInt(u64, b[4..12], 44, .little); // 记录剩余长度
+        std.mem.writeInt(u16, b[12..14], ver_zip64, .little);
+        std.mem.writeInt(u16, b[14..16], ver_zip64, .little);
+        std.mem.writeInt(u32, b[16..20], 0, .little);
+        std.mem.writeInt(u32, b[20..24], 0, .little);
+        std.mem.writeInt(u64, b[24..32], count, .little);
+        std.mem.writeInt(u64, b[32..40], count, .little);
+        std.mem.writeInt(u64, b[40..48], cd_size, .little);
+        std.mem.writeInt(u64, b[48..56], cd_offset, .little);
+        const l = b[56..];
+        std.mem.writeInt(u32, l[0..4], 0x07064b50, .little);
+        std.mem.writeInt(u32, l[4..8], 0, .little);
+        std.mem.writeInt(u64, l[8..16], r64, .little);
+        std.mem.writeInt(u32, l[16..20], 1, .little);
+    }
+    const b = try out.addManyAsSlice(gpa, 22);
+    std.mem.writeInt(u32, b[0..4], 0x06054b50, .little);
+    std.mem.writeInt(u16, b[4..6], 0, .little);
+    std.mem.writeInt(u16, b[6..8], 0, .little);
+    std.mem.writeInt(u16, b[8..10], @intCast(@min(count, 0xFFFF)), .little);
+    std.mem.writeInt(u16, b[10..12], @intCast(@min(count, 0xFFFF)), .little);
+    std.mem.writeInt(u32, b[12..16], @intCast(@min(cd_size, max32)), .little);
+    std.mem.writeInt(u32, b[16..20], @intCast(@min(cd_offset, max32)), .little);
+    std.mem.writeInt(u16, b[20..22], 0, .little);
+}
+
+/// 压缩一段内存里的数据（raw deflate）。`c` 很大（约 224 KiB），调用方分配一次反复用。
+/// 压缩后不比原数据小时调用方应改用 store（方法 0）。`out` 的缓冲区要大于 8 字节（flate 的要求）。
+pub fn deflate(c: *flate.Compress, window: []u8, src: []const u8, out: *std.Io.Writer, level: flate.Compress.Options) std.Io.Writer.Error!void {
+    c.* = try flate.Compress.init(out, window, .raw, level);
+    try c.writer.writeAll(src);
+    try c.finish();
+}
+
 // ---------------------------------------------------------------- 测试
 
 /// 用 Python 的 zipfile 模块生成：a.txt（deflate）、dir/b.bin（store）、dir/sub/、中文.txt（UTF-8 标志）
@@ -275,4 +436,75 @@ test "cleanName 挡住 zip slip" {
 
 test "不是 zip" {
     try std.testing.expectError(error.NotZip, Archive.open("hello world, definitely not a zip file"));
+}
+
+test "写出的 zip 能读回来（deflate、store、文件夹、ZIP64 字段、NTFS 时间）" {
+    const gpa = std.testing.allocator;
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(gpa);
+    var cd: std.ArrayList(u8) = .empty;
+    defer cd.deinit(gpa);
+    const c = try gpa.create(flate.Compress);
+    defer gpa.destroy(c);
+    const window = try gpa.alloc(u8, flate.max_window_len);
+    defer gpa.free(window);
+
+    var text_buf: [34 * 40]u8 = undefined;
+    for (0..40) |r| @memcpy(text_buf[r * 34 ..][0..34], "hello hello hello hello hello zip ");
+    const text: []const u8 = &text_buf;
+    const items = [_]struct { name: []const u8, data: []const u8, method: u16, z64: bool }{
+        .{ .name = "a.txt", .data = text, .method = 8, .z64 = false },
+        .{ .name = "目录/", .data = "", .method = 0, .z64 = false },
+        .{ .name = "目录/b.bin", .data = &.{ 1, 2, 3 }, .method = 0, .z64 = false },
+        .{ .name = "big.txt", .data = text, .method = 8, .z64 = true },
+    };
+    for (items, 0..) |it, k| {
+        var comp: std.Io.Writer.Allocating = try .initCapacity(gpa, 4096);
+        defer comp.deinit();
+        if (it.method == 8) try deflate(c, window, it.data, &comp.writer, .default) else try comp.writer.writeAll(it.data);
+        const e: NewEntry = .{
+            .name = it.name,
+            .method = it.method,
+            .crc = std.hash.Crc32.hash(it.data),
+            .csize = comp.written().len,
+            .size = it.data.len,
+            .offset = file.items.len,
+            .attrs = if (it.name[it.name.len - 1] == '/') 0x10 else 0x20,
+            .mtime = @intCast(133_000_000_000_000_000 + k),
+            .zip64_local = it.z64,
+        };
+        var hb: [128]u8 = undefined;
+        try file.appendSlice(gpa, writeLocalHeader(&hb, e));
+        try file.appendSlice(gpa, comp.written());
+        try appendCentral(gpa, &cd, e);
+    }
+    const cd_off = file.items.len;
+    try file.appendSlice(gpa, cd.items);
+    try appendEnd(gpa, &file, items.len, cd_off, cd.items.len);
+
+    const a = try Archive.open(file.items);
+    try std.testing.expectEqual(@as(u64, items.len), a.count);
+    var iter = a.iterator();
+    var k: usize = 0;
+    while (try iter.next()) |e| : (k += 1) {
+        try std.testing.expectEqualStrings(items[k].name, e.name);
+        try std.testing.expect(e.utf8);
+        try std.testing.expectEqual(@as(?i64, @intCast(133_000_000_000_000_000 + k)), e.mtime);
+        if (e.isDir()) continue;
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try extract(file.items, e, &out.writer);
+        try std.testing.expectEqualSlices(u8, items[k].data, out.written());
+    }
+    try std.testing.expectEqual(items.len, k);
+    try std.testing.expect(a.iterator().cd.len == cd.items.len);
+}
+
+test "ZIP64 结束记录：条目数超过 65535 时能读回来" {
+    const gpa = std.testing.allocator;
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(gpa);
+    try appendEnd(gpa, &file, 70000, 0, 0);
+    const a = try Archive.open(file.items);
+    try std.testing.expectEqual(@as(u64, 70000), a.count);
 }

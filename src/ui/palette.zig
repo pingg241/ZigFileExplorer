@@ -53,6 +53,7 @@ pub const Cmd = enum {
     copy_to_other,
     move_to_other,
     compare_panes,
+    compress_zip,
 };
 
 const Info = struct { label: []const u16, keys: []const u16, alias: []const u16 };
@@ -100,6 +101,7 @@ pub fn info(c: Cmd) Info {
         .theme_dark => .{ .label = L("主题：深色"), .keys = L(""), .alias = L("theme dark mode") },
         .copy_to_other => .{ .label = L("复制到另一栏"), .keys = L("Shift+F5"), .alias = L("copy to other pane") },
         .move_to_other => .{ .label = L("移动到另一栏"), .keys = L("Shift+F6"), .alias = L("move to other pane") },
+        .compress_zip => .{ .label = L("压缩为 ZIP 文件"), .keys = L(""), .alias = L("compress zip archive send to compressed folder") },
         .compare_panes => .{ .label = L("比较两栏"), .keys = L(""), .alias = L("compare folders diff sync") },
     };
 }

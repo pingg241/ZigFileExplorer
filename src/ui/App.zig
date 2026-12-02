@@ -2402,6 +2402,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .copy_to_other => self.transferToOther(false),
         .move_to_other => self.transferToOther(true),
         .compare_panes => self.comparePanes(),
+        .compress_zip => zipview.compressSelection(self),
     }
 }
 
@@ -2751,6 +2752,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         WM_COPY_DONE => {
             self.onCopyDone(@ptrFromInt(@as(usize, @bitCast(lp))));
+            return 0;
+        },
+        zipview.WM_ZIP_DONE => {
+            zipview.onCompressDone(self, @ptrFromInt(@as(usize, @bitCast(lp))));
             return 0;
         },
         WM_RENAME_END => {
