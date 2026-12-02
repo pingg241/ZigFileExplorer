@@ -9,6 +9,10 @@
 //! 和普通列表一样用“当前文件夹 + 名字”拼出完整路径。
 //!
 //! 结果分批交给界面：每个线程攒够一批（或扫完）就合并进共享的 `Sink`，并投递一条消息（合并投递）。
+//!
+//! 以管理员运行时还有第二条路（`runIndexed`）：本地 NTFS 卷的整卷文件名索引（mft.zig，读 MFT 建立、
+//! 之后跟着 USN 日志更新）。搜索根在索引里，就直接在内存里多线程匹配，不碰磁盘；命中的条目再并行
+//! 查一次大小和修改时间。索引不可用（非管理员、不是本地 NTFS、日志读不了）时退回上面的枚举。
 
 const std = @import("std");
 const windows = std.os.windows;
@@ -16,6 +20,7 @@ const ntdll = windows.ntdll;
 const core = @import("core");
 const win32 = @import("win32.zig");
 const nt = @import("nt.zig");
+const mft = @import("mft.zig");
 
 const HANDLE = windows.HANDLE;
 const scan_buf_size = 64 * 1024;
@@ -34,6 +39,8 @@ pub const Sink = struct {
     posted: bool = false,
     dirs: std.atomic.Value(u64) = .init(0),
     denied: std.atomic.Value(u64) = .init(0),
+    /// 结果来自卷索引（没有逐个文件夹枚举）
+    indexed: std.atomic.Value(bool) = .init(false),
 
     fn merge(s: *Sink, gpa: std.mem.Allocator, local: *core.entries.List) void {
         if (local.len() == 0) return;
@@ -236,4 +243,139 @@ pub fn run(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const core.se
         threads_buf[spawned] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Ctx.worker, .{ &ctx, b }) catch break;
     }
     ctx.worker(bufs[0..scan_buf_size]);
+}
+
+// ---------------------------------------------------------------- 用卷索引搜
+
+/// FILE_NETWORK_OPEN_INFORMATION（wdm.h）
+const NetworkOpenInfo = extern struct {
+    creation: i64,
+    last_access: i64,
+    last_write: i64,
+    change: i64,
+    allocation: i64,
+    end_of_file: i64,
+    attrs: u32,
+};
+comptime {
+    std.debug.assert(@sizeOf(NetworkOpenInfo) == 56);
+}
+/// ZwQueryFullAttributesFile（ntifs.h，learn.microsoft.com 有文档）：按名字查属性、大小、时间，不用打开句柄。
+extern "ntdll" fn NtQueryFullAttributesFile(*const windows.OBJECT.ATTRIBUTES, *NetworkOpenInfo) callconv(.winapi) windows.NTSTATUS;
+
+const Found = struct {
+    /// 相对搜索根的路径，首尾相接
+    paths: std.ArrayList(u16) = .empty,
+    ends: std.ArrayList(u32) = .empty,
+    attrs: std.ArrayList(u32) = .empty,
+
+    fn deinit(f: *Found, gpa: std.mem.Allocator) void {
+        f.paths.deinit(gpa);
+        f.ends.deinit(gpa);
+        f.attrs.deinit(gpa);
+    }
+    fn path(f: *const Found, i: usize) []const u16 {
+        const s: usize = if (i == 0) 0 else f.ends.items[i - 1];
+        return f.paths.items[s..f.ends.items[i]];
+    }
+};
+
+/// 搜索根所在卷有可用的索引就用它搜，返回 true；否则什么都不做返回 false（调用方去枚举）。
+pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const core.search.Matcher, sink: *Sink, cancel: Cancel) bool {
+    // 只处理 \??\X:\...
+    if (root_nt.len < 7 or !std.mem.eql(u16, root_nt[0..4], &[_]u16{ '\\', '?', '?', '\\' }) or root_nt[5] != ':' or root_nt[6] != '\\') return false;
+    const vol = mft.volumeFor(root_nt[4]) orelse return false;
+    {
+        const jbuf = gpa.alignedAlloc(u8, .@"8", 64 * 1024) catch return false;
+        defer gpa.free(jbuf);
+        vol.sync(gpa, jbuf);
+    }
+    if (!vol.live) return false; // 日志读不了：索引会过时，不用
+    // 搜索根的卷序列号和 MFT 记录号（一次调用都拿到）。不比较路径文本：%TEMP% 常带 8.3 短名
+    const h = switch (nt.open(null, root_nt, .{ .SPECIFIC = .{ .FILE = .{ .READ_ATTRIBUTES = true } } }, .OPEN, .{ .dir = true, .backup = true }, .{})) {
+        .ok => |hh| hh,
+        .err => return false,
+    };
+    var bhfi: win32.BY_HANDLE_FILE_INFORMATION = undefined;
+    const got = win32.GetFileInformationByHandle(h, &bhfi).toBool();
+    nt.close(h);
+    // 经过目录联接到了别的卷上
+    if (!got or bhfi.volume_serial != vol.serial) return false;
+    const root_record = core.index.record(@as(u64, bhfi.index_high) << 32 | bhfi.index_low);
+
+    var found: Found = .{};
+    defer found.deinit(gpa);
+    {
+        vol.lockShared();
+        defer vol.unlockShared();
+        const ix = &vol.ix;
+        var buf: [core.path.max_len]u16 = undefined;
+        // 索引里得有这个文件夹（刚建的文件夹上面 sync 过了，一般都在）
+        if (root_record != core.index.root_record) {
+            if (root_record >= ix.by_record.len or ix.by_record[@intCast(root_record)] == core.index.none) return false;
+        }
+
+        const hits = core.index.searchParallel(ix, gpa, matcher, root_record, std.math.maxInt(usize), 0) catch return false;
+        defer gpa.free(hits);
+        found.ends.ensureTotalCapacity(gpa, hits.len) catch return false;
+        found.attrs.ensureTotalCapacity(gpa, hits.len) catch return false;
+        for (hits) |i| {
+            const p = ix.relPathUnder(&buf, i, root_record) orelse continue;
+            found.paths.appendSlice(gpa, p) catch return false;
+            found.ends.appendAssumeCapacity(@intCast(found.paths.items.len));
+            found.attrs.appendAssumeCapacity(ix.attrs.items[i]);
+        }
+    }
+    sink.indexed.store(true, .monotonic);
+    if (cancel.requested()) return true;
+
+    // 大小和修改时间：索引里没有，按相对搜索根的名字并行查
+    const root_h = switch (nt.open(null, root_nt, .{ .SPECIFIC = .{ .FILE_DIRECTORY = .{ .TRAVERSE = true } } }, .OPEN, .{ .dir = true, .backup = true }, .{})) {
+        .ok => |hh| hh,
+        .err => null,
+    };
+    defer if (root_h) |rh| nt.close(rh);
+    const n = found.ends.items.len;
+    const n_threads: usize = @max(1, @min(8, @min(std.Thread.getCpuCount() catch 1, (n + 511) / 512)));
+    const Part = struct {
+        fn run(gpa_: std.mem.Allocator, f: *const Found, root: ?HANDLE, s: *Sink, c: Cancel, from: usize, to: usize) void {
+            var local: core.entries.List = .{};
+            defer {
+                s.merge(gpa_, &local);
+                local.deinit(gpa_);
+            }
+            for (from..to) |i| {
+                if (c.requested()) return;
+                const p = f.path(i);
+                var e: core.entries.List.NewEntry = .{ .attrs = @bitCast(f.attrs.items[i]), .size = 0, .mtime = 0 };
+                if (root) |rh| {
+                    var us = windows.UNICODE_STRING.init(p);
+                    const oa: windows.OBJECT.ATTRIBUTES = .{ .RootDirectory = rh, .ObjectName = &us };
+                    var info: NetworkOpenInfo = undefined;
+                    if (NtQueryFullAttributesFile(&oa, &info) == .SUCCESS) {
+                        e.attrs = @bitCast(info.attrs);
+                        e.size = if (info.attrs & 0x10 != 0) 0 else @bitCast(info.end_of_file);
+                        e.mtime = info.last_write;
+                    } else if (f.attrs.items[i] & 0x10 == 0) {
+                        continue; // 文件已经不在了（索引还没跟上删除）
+                    }
+                }
+                local.append(gpa_, p, e) catch {};
+                if (local.len() >= flush_every) s.merge(gpa_, &local);
+            }
+        }
+    };
+    var threads: [8]?std.Thread = @splat(null);
+    const chunk = (n + n_threads - 1) / @max(1, n_threads);
+    for (1..n_threads) |k| {
+        const from = @min(n, k * chunk);
+        const to = @min(n, (k + 1) * chunk);
+        threads[k] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Part.run, .{ gpa, &found, root_h, sink, cancel, from, to }) catch blk: {
+            Part.run(gpa, &found, root_h, sink, cancel, from, to);
+            break :blk null;
+        };
+    }
+    Part.run(gpa, &found, root_h, sink, cancel, 0, @min(n, chunk));
+    for (threads) |th| if (th) |t| t.join();
+    return true;
 }

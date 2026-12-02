@@ -120,3 +120,196 @@ pub fn build(gpa: std.mem.Allocator, vol: windows.HANDLE, ix: *core.index.Index,
         in.start_frn = next;
     }
 }
+
+// ---------------------------------------------------------------- 跟着 USN 日志更新
+
+/// CTL_CODE(9, 46, METHOD_NEITHER, 0)
+pub const FSCTL_READ_USN_JOURNAL: u32 = (9 << 16) | (46 << 2) | 3;
+comptime {
+    std.debug.assert(FSCTL_READ_USN_JOURNAL == 0x000900BB);
+}
+
+/// READ_USN_JOURNAL_DATA_V0
+const ReadData = extern struct {
+    start_usn: i64,
+    reason_mask: u32,
+    return_only_on_close: u32,
+    timeout: u64,
+    bytes_to_wait_for: u64,
+    journal_id: u64,
+};
+
+const USN_REASON_FILE_CREATE = 0x100;
+const USN_REASON_FILE_DELETE = 0x200;
+const USN_REASON_RENAME_OLD_NAME = 0x1000;
+const USN_REASON_RENAME_NEW_NAME = 0x2000;
+const USN_REASON_BASIC_INFO_CHANGE = 0x8000;
+
+pub const ApplyResult = struct { next_usn: i64, changes: usize, err: u32 = 0 };
+
+/// 读 `from` 之后的日志并更新 `ix`（调用方持有写锁）。
+/// 文档（READ_USN_JOURNAL_DATA_V0）：BytesToWaitFor 为 0 时读到日志末尾直接返回，不阻塞；
+/// 返回的下一个 USN 等于传入的 StartUsn 说明没有新记录。
+pub fn applyJournal(gpa: std.mem.Allocator, vol: windows.HANDLE, journal_id: u64, from: i64, ix: *core.index.Index, buf: []align(8) u8) !ApplyResult {
+    var in: ReadData = .{
+        .start_usn = from,
+        .reason_mask = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME | USN_REASON_BASIC_INFO_CHANGE,
+        .return_only_on_close = 0,
+        .timeout = 0,
+        .bytes_to_wait_for = 0,
+        .journal_id = journal_id,
+    };
+    var res: ApplyResult = .{ .next_usn = from, .changes = 0 };
+    var rounds: usize = 0;
+    while (rounds < 64) : (rounds += 1) {
+        var got: u32 = 0;
+        if (!DeviceIoControl(vol, FSCTL_READ_USN_JOURNAL, &in, @sizeOf(ReadData), buf.ptr, @intCast(buf.len), &got, null).toBool()) {
+            res.err = @backingInt(windows.GetLastError());
+            return res;
+        }
+        if (got < 8) return res;
+        const next = std.mem.readInt(i64, buf[0..8], .little);
+        var off: usize = 8;
+        while (off + 60 <= got) {
+            const rec = buf[off..got];
+            const rlen = std.mem.readInt(u32, rec[0..4], .little);
+            if (rlen < 60 or rlen > rec.len) break;
+            const major = std.mem.readInt(u16, rec[4..6], .little);
+            if (major == 2) {
+                const frn = std.mem.readInt(u64, rec[8..16], .little);
+                const parent = std.mem.readInt(u64, rec[16..24], .little);
+                const reason = std.mem.readInt(u32, rec[40..44], .little);
+                const attrs = std.mem.readInt(u32, rec[52..56], .little);
+                const nlen = std.mem.readInt(u16, rec[56..58], .little);
+                const noff = std.mem.readInt(u16, rec[58..60], .little);
+                if (@as(usize, noff) + nlen <= rlen and nlen % 2 == 0) {
+                    const name: []align(1) const u16 = @ptrCast(rec[noff..][0..nlen]);
+                    if (reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0) {
+                        ix.remove(frn);
+                    } else {
+                        try ix.upsert(gpa, frn, parent, attrs, name);
+                    }
+                    res.changes += 1;
+                }
+            }
+            off += rlen;
+        }
+        res.next_usn = next;
+        if (next == in.start_usn) return res;
+        in.start_usn = next;
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------- 全局：每个本地 NTFS 卷一个索引
+
+pub const Volume = struct {
+    letter: u16,
+    handle: windows.HANDLE,
+    /// 卷序列号：确认搜索根真在这个卷上（路径可能经过目录联接到了别的卷）
+    serial: u32,
+    lock: win32.SRWLOCK = .{},
+    ix: core.index.Index = .{},
+    ready: std.atomic.Value(bool) = .init(false),
+    journal_id: u64 = 0,
+    next_usn: i64 = 0,
+    /// 日志可用，索引会跟着变化更新
+    live: bool = false,
+
+    /// 读完日志里还没处理的变化（拿写锁）。搜索前调用一次，刚建的文件马上就能搜到。
+    pub fn sync(v: *Volume, gpa: std.mem.Allocator, buf: []align(8) u8) void {
+        win32.AcquireSRWLockExclusive(&v.lock);
+        defer win32.ReleaseSRWLockExclusive(&v.lock);
+        if (!v.live) return;
+        const r = applyJournal(gpa, v.handle, v.journal_id, v.next_usn, &v.ix, buf) catch ApplyResult{ .next_usn = v.next_usn, .changes = 0, .err = 1 };
+        v.next_usn = r.next_usn;
+        // 日志被删除 / 重建（ID 变了）或记录已被覆盖：不再更新，搜索退回枚举
+        if (r.err != 0) v.live = false;
+    }
+
+    pub fn lockShared(v: *Volume) void {
+        win32.AcquireSRWLockShared(&v.lock);
+    }
+    pub fn unlockShared(v: *Volume) void {
+        win32.ReleaseSRWLockShared(&v.lock);
+    }
+};
+
+var volumes: [26]std.atomic.Value(?*Volume) = @splat(.init(null));
+var started = std.atomic.Value(bool).init(false);
+
+/// 盘符对应的已建好的索引（还没建好、不是 NTFS、没有管理员权限都返回 null）。
+pub fn volumeFor(letter: u16) ?*Volume {
+    const up = if (letter >= 'a' and letter <= 'z') letter - 32 else letter;
+    if (up < 'A' or up > 'Z') return null;
+    const v = volumes[up - 'A'].load(.acquire) orelse return null;
+    return if (v.ready.load(.acquire)) v else null;
+}
+
+/// 启动后台线程：给每个本地 NTFS 卷建索引，之后每秒读一次 USN 日志。只会启动一次。
+pub fn startIndexing(gpa: std.mem.Allocator) void {
+    if (started.swap(true, .acq_rel)) return;
+    const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, indexThread, .{gpa}) catch return;
+    t.detach();
+}
+
+/// 本地 NTFS 卷返回卷序列号。
+fn localNtfs(letter: u16) ?u32 {
+    var root = [_:0]u16{ letter, ':', '\\' };
+    if (win32.GetDriveTypeW(&root) != win32.DRIVE_FIXED) return null;
+    var fs: [16]u16 = undefined;
+    var serial: u32 = 0;
+    if (!win32.GetVolumeInformationW(&root, null, 0, &serial, null, null, &fs, fs.len).toBool()) return null;
+    const n = std.mem.indexOfScalar(u16, &fs, 0) orelse return null;
+    if (!std.mem.eql(u16, fs[0..n], &[_]u16{ 'N', 'T', 'F', 'S' })) return null;
+    return serial;
+}
+
+fn indexThread(gpa: std.mem.Allocator) void {
+    // 后台活：别和界面线程抢 CPU
+    _ = win32.SetThreadPriority(win32.GetCurrentThread(), -1); // THREAD_PRIORITY_BELOW_NORMAL
+    const mask = win32.GetLogicalDrives();
+    var mine: [26]?*Volume = @splat(null);
+    for (0..26) |k| {
+        if (mask & (@as(u32, 1) << @intCast(k)) == 0) continue;
+        const letter: u16 = @intCast('A' + k);
+        const serial = localNtfs(letter) orelse continue;
+        const h = switch (openVolume(letter)) {
+            .ok => |hh| hh,
+            .err => continue, // 不是管理员：只能用不带索引的搜索
+        };
+        const v = gpa.create(Volume) catch continue;
+        v.* = .{ .letter = letter, .handle = h, .serial = serial };
+        var high: i64 = std.math.maxInt(i64);
+        switch (queryJournal(h)) {
+            .ok => |j| {
+                high = j.next_usn;
+                v.journal_id = j.id;
+                v.next_usn = j.next_usn;
+                v.live = true;
+            },
+            .err => {},
+        }
+        _ = build(gpa, h, &v.ix, high) catch {
+            v.ix.deinit(gpa);
+            gpa.destroy(v);
+            continue;
+        };
+        v.ix.finish(gpa) catch {
+            v.ix.deinit(gpa);
+            gpa.destroy(v);
+            continue;
+        };
+        v.ready.store(true, .release);
+        volumes[k].store(v, .release);
+        mine[k] = v;
+    }
+    const buf = gpa.alignedAlloc(u8, .@"8", 256 * 1024) catch return;
+    while (true) {
+        win32.Sleep(1000);
+        for (mine) |mv| {
+            const v = mv orelse continue;
+            v.sync(gpa, buf);
+        }
+    }
+}

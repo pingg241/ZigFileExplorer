@@ -19,6 +19,12 @@ pub const root_record: u64 = 5;
 const first_user_record: u64 = 16;
 const extend_record: u64 = 11;
 
+fn eqlUnaligned(a: []const u16, b: []align(1) const u16) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
+
 pub fn record(frn: u64) u64 {
     return frn & 0x0000_FFFF_FFFF_FFFF;
 }
@@ -83,6 +89,41 @@ pub const Index = struct {
         for (ix.frn.items, 0..) |f, i| ix.by_record[@intCast(record(f))] = @intCast(i);
     }
 
+    /// 删掉一条（USN 日志里的删除 / 改名前的旧名字）：留下墓碑（名字长度 0），不挪动别的条目。
+    pub fn remove(ix: *Index, frn: u64) void {
+        const r = record(frn);
+        if (r >= ix.by_record.len) return;
+        const i = ix.by_record[@intCast(r)];
+        if (i == none) return;
+        ix.name_len.items[i] = 0;
+        ix.by_record[@intCast(r)] = none;
+    }
+
+    /// 新建 / 改名后的新名字：已有同一个 FRN、名字和位置都没变就什么也不做，否则替换。
+    pub fn upsert(ix: *Index, gpa: Allocator, frn: u64, parent_frn: u64, attrs: u32, nm: []align(1) const u16) !void {
+        const r = record(frn);
+        if (r < ix.by_record.len) {
+            const i = ix.by_record[@intCast(r)];
+            if (i != none) {
+                if (ix.frn.items[i] == frn and ix.parent.items[i] == parent_frn and eqlUnaligned(ix.name(i), nm)) {
+                    ix.attrs.items[i] = attrs;
+                    return;
+                }
+                ix.remove(ix.frn.items[i]);
+            }
+        }
+        const before = ix.len();
+        try ix.addUnaligned(gpa, frn, parent_frn, attrs, nm);
+        if (ix.len() == before) return; // 元数据，没加
+        if (r >= ix.by_record.len) {
+            const old = ix.by_record.len;
+            const grown = @max(@as(usize, @intCast(r)) + 1, old + old / 4 + 1024);
+            ix.by_record = try gpa.realloc(ix.by_record, grown);
+            @memset(ix.by_record[old..], none);
+        }
+        ix.by_record[@intCast(r)] = before;
+    }
+
     pub fn name(ix: *const Index, i: u32) []const u16 {
         return ix.names.items[ix.name_off.items[i]..][0..ix.name_len.items[i]];
     }
@@ -113,6 +154,11 @@ pub const Index = struct {
 
     /// 从根目录起的相对路径（不含盘符和开头的 `\`），写在 `buf` 的末尾，返回那一段。放不下返回 null。
     pub fn relPath(ix: *const Index, buf: []u16, i: u32) ?[]u16 {
+        return ix.relPathUnder(buf, i, root_record);
+    }
+
+    /// 相对记录号为 `ancestor_record` 的文件夹的路径（同样写在 `buf` 末尾）。`i` 不在它里面返回 null。
+    pub fn relPathUnder(ix: *const Index, buf: []u16, i: u32, ancestor_record: u64) ?[]u16 {
         var end = buf.len;
         var cur = i;
         var first = true;
@@ -128,7 +174,9 @@ pub const Index = struct {
             end -= n.len;
             @memcpy(buf[end..][0..n.len], n);
             first = false;
-            if (record(ix.parent.items[cur]) == root_record) return buf[end..];
+            const pr = record(ix.parent.items[cur]);
+            if (pr == ancestor_record) return buf[end..];
+            if (pr == root_record) return null;
             cur = ix.parentOf(cur);
             if (cur == none) return null; // 孤儿（父目录已删）
         }
@@ -142,6 +190,7 @@ pub const Index = struct {
         const lens = ix.name_len.items;
         var i = start;
         while (i < end) : (i += 1) {
+            if (lens[i] == 0) continue; // 墓碑
             if (!m.matches(names[offs[i]..][0..lens[i]])) continue;
             if (!ix.isUnder(i, under)) continue;
             try out.append(gpa, i);
@@ -176,6 +225,8 @@ test "paths, ancestry, search" {
     try t.expect(ix.relPath(&buf, 5) == null);
     try t.expect(ix.relPath(buf[0..5], 3) == null);
 
+    try t.expectEqualSlices(u16, L("me\\notes.txt"), ix.relPathUnder(&buf, 3, 30).?);
+    try t.expect(ix.relPathUnder(&buf, 4, 30) == null);
     try t.expect(ix.isUnder(3, 30));
     try t.expect(!ix.isUnder(3, 32));
     try t.expect(ix.isUnder(4, root_record));
@@ -252,4 +303,31 @@ test "parallel search matches single-threaded" {
     defer t.allocator.free(b);
     try t.expectEqual(@as(usize, 334), a.len);
     try t.expectEqualSlices(u32, a, b);
+}
+
+test "remove and upsert" {
+    var ix: Index = .{};
+    defer ix.deinit(t.allocator);
+    try ix.add(t.allocator, 30, root_record, 0x10, L("dir"));
+    try ix.add(t.allocator, 40, 30, 0x20, L("a.txt"));
+    try ix.finish(t.allocator);
+    var m = (try search.Matcher.init(t.allocator, L("*.txt"))).?;
+    defer m.deinit(t.allocator);
+    var out: std.ArrayList(u32) = .empty;
+    defer out.deinit(t.allocator);
+
+    ix.remove(40);
+    try ix.searchRange(t.allocator, &m, root_record, 0, ix.len(), &out, 100);
+    try t.expectEqual(@as(usize, 0), out.items.len);
+
+    // 新记录号超出原来的反查表：要扩容
+    try ix.upsert(t.allocator, 5000, 30, 0x20, L("b.txt"));
+    try ix.upsert(t.allocator, 5000, 30, 0x20, L("b.txt")); // 重复的不再加
+    try t.expectEqual(@as(u32, 3), ix.len());
+    // 改名：替换
+    try ix.upsert(t.allocator, 5000, 30, 0x20, L("c.txt"));
+    try ix.searchRange(t.allocator, &m, 30, 0, ix.len(), &out, 100);
+    try t.expectEqual(@as(usize, 1), out.items.len);
+    var buf: [32]u16 = undefined;
+    try t.expectEqualSlices(u16, L("dir\\c.txt"), ix.relPath(&buf, out.items[0]).?);
 }

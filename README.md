@@ -35,7 +35,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   Shell 右键菜单、属性；目录变化自动刷新
 - **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级
 - **双栏**：两栏各自独立、都实时刷新，在一栏复制、切到另一栏粘贴
-- **搜索**：当前文件夹里递归搜文件名（多线程，不依赖索引），支持多个词、通配符、引号
+- **搜索**：当前文件夹里递归搜文件名，支持多个词、通配符、引号。以管理员运行时，本地 NTFS 卷在后台读 MFT 建整卷文件名索引，
+  之后跟着 USN 日志更新，搜索直接在内存里多线程匹配（基准第 11 节）；没有管理员权限或不是 NTFS 时多线程 NT 枚举
 - **视图**：详细信息 / 中等图标 / 大图标 / 超大图标；图片、视频等在图标视图里显示缩略图（后台线程取，
   只取屏幕上看得见的，按扩展名记住哪些类型没有缩略图，不再白取）
 - **预览窗格**（Alt+P）：文本自己读、自己判断编码（UTF-8 / UTF-16 / GBK 等），图片视频用缩略图，其余显示图标和文件信息；
@@ -76,9 +77,11 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   natural.zig      UTF-16 自然排序比较
   search.zig       文件名匹配（多词、通配符、大小写折叠）
   textsniff.zig    文本编码判断（预览窗格）
+  index.zig        整卷文件名索引（按列存储、父文件夹链判断范围、多线程搜索、增量更新）
   dirinfo.zig path.zig format.zig filetype.zig
 src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文件核对过）
   dirscan.zig      NtOpenFile + NtQueryDirectoryFile
+  mft.zig          读 MFT 建索引（FSCTL_ENUM_USN_DATA），跟着 USN 日志更新（FSCTL_READ_USN_JOURNAL）
   fastdelete.zig fastcopy.zig search.zig watcher.zig shell.zig prevhost.zig
   com.zig d2d.zig dwrite.zig win32.zig nt.zig
 src/ui/

@@ -3,7 +3,7 @@
 //!   Ctrl+F / Ctrl+E / F3 或点击搜索框开始输入；停顿 150 ms 自动开始搜（回车立即搜）；
 //!   Esc 清除搜索回到文件夹；换文件夹、换标签页时自动结束搜索。
 //!
-//! 搜索本身在 platform/win/search.zig（多线程 NT 枚举，不依赖索引）。结果是相对搜索根的路径，
+//! 搜索本身在 platform/win/search.zig：有卷索引（管理员、本地 NTFS）时在内存里搜，否则多线程 NT 枚举。结果是相对搜索根的路径，
 //! 直接放进列表（entries.List 会把最后一段当作名字排序和显示），所以打开、复制、删除、
 //! 右键菜单都不用改——它们一律用“当前文件夹 + 名字”拼路径。
 
@@ -35,6 +35,7 @@ pub const State = struct {
     elapsed_ns: u64 = 0,
     dirs: u64 = 0,
     denied: u64 = 0,
+    indexed: bool = false,
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
         _ = s.gen.fetchAdd(1, .monotonic); // 让还在跑的搜索尽快停下；Job 由它自己的线程释放
@@ -59,7 +60,9 @@ const Job = struct {
     }
 
     fn run(j: *Job) void {
-        search.run(j.gpa, j.root_nt, &j.matcher, &j.sink, .{ .current = j.current, .mine = j.gen }, 0) catch {};
+        const cancel: search.Cancel = .{ .current = j.current, .mine = j.gen };
+        if (!search.runIndexed(j.gpa, j.root_nt, &j.matcher, &j.sink, cancel))
+            search.run(j.gpa, j.root_nt, &j.matcher, &j.sink, cancel, 0) catch {};
         // UI 收到后释放；窗口已经没了就自己释放
         if (!win32.PostMessageW(j.sink.hwnd.?, WM_SEARCH_DONE, j.gen, @bitCast(@intFromPtr(j))).toBool()) j.destroy();
     }
@@ -173,6 +176,7 @@ fn start(self: *App) void {
     s.running = true;
     s.dirs = 0;
     s.denied = 0;
+    s.indexed = false;
     s.elapsed_ns = 0;
     s.t0 = qpc();
     if (first) self.stopWatcher(); // 结果来自很多文件夹，不监视当前文件夹（结束搜索时 navigate 会重新监视）
@@ -272,6 +276,7 @@ fn take(self: *App, job: *Job) void {
     defer batch.deinit(self.gpa);
     self.search.dirs = job.sink.dirs.load(.monotonic);
     self.search.denied = job.sink.denied.load(.monotonic);
+    self.search.indexed = job.sink.indexed.load(.monotonic);
     if (batch.len() == 0) return;
     const s = batch.items.slice();
     const before = self.list.len();
@@ -360,6 +365,14 @@ fn placeholder(self: *const App, buf: *[300]u16) []const u16 {
 /// 搜索时状态栏左边的那一段。
 pub fn statusText(self: *const App, w: *std.Io.Writer) void {
     const s = &self.search;
+    if (s.indexed) {
+        if (s.running) {
+            w.print("正在搜索… 已找到 {d} 个项目（索引）", .{self.list.len()}) catch {};
+        } else {
+            w.print("找到 {d} 个项目（索引，用时 {d:.0} ms）", .{ self.list.len(), @as(f64, @floatFromInt(s.elapsed_ns)) / std.time.ns_per_ms }) catch {};
+        }
+        return;
+    }
     if (s.running) {
         w.print("正在搜索… 已找到 {d} 个项目（已查看 {d} 个文件夹）", .{ self.list.len(), s.dirs }) catch {};
     } else {

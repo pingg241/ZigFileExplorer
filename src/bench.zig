@@ -82,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
     try benchSearch(gpa);
     try benchThumbs(gpa, base_z, scale);
     try benchPreview(gpa, base_z);
-    try benchIndex(gpa);
+    try benchIndex(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -1622,7 +1622,52 @@ fn indexBytes(ix: *const core.index.Index) usize {
         ix.name_len.capacity * 2 + ix.names.capacity * 2 + ix.by_record.len * 4;
 }
 
-fn benchIndex(gpa: std.mem.Allocator) !void {
+/// 建好索引以后新建、删除一个文件，读 USN 日志把变化应用到索引，量“从文件出现到能搜到”的时间。
+/// 搜索框每次搜索前都会做一次这样的读取，所以刚建的文件马上就能搜到。
+fn benchIndexLive(gpa: std.mem.Allocator, vol: nt.HANDLE, j: mft.Journal, ix: *core.index.Index, base: [:0]const u16) !void {
+    const buf = try gpa.alignedAlloc(u8, .@"8", 64 * 1024);
+    defer gpa.free(buf);
+    var next = j.next_usn;
+    // 建索引以来的变化先读掉
+    next = (try mft.applyJournal(gpa, vol, j.id, next, ix, buf)).next_usn;
+
+    var ntb: [4200]u16 = undefined;
+    const dir = ntCreateDir(null, toNt(&ntb, base)) catch return;
+    defer nt.close(dir);
+    const probe = L("zfe-usn-probe-7f3a.txt");
+    var m = (try core.search.Matcher.init(gpa, L("zfe-usn-probe-7f3a"))).?;
+    defer m.deinit(gpa);
+
+    try out.print("\n| 实时更新 | 读日志耗时 | 读到的变化 | 之后能搜到 |\n|---|---:|---:|---|\n", .{});
+    try writeBytes(dir, probe, "probe");
+    var t0 = qpc();
+    var r = try mft.applyJournal(gpa, vol, j.id, next, ix, buf);
+    var ms = msSince(t0);
+    next = r.next_usn;
+    var found = try core.index.searchParallel(ix, gpa, &m, core.index.root_record, 10, 0);
+    try out.print("| 新建一个文件后 | {d:.2} ms | {d} | {s} |\n", .{ ms, r.changes, if (found.len == 1) "是" else if (r.err != 0) "否（读日志出错）" else "否（搜索目录不在 C: 上？）" });
+    gpa.free(found);
+
+    switch (nt.open(dir, probe, .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true } } }, .OPEN, .{ .non_dir = true }, .{})) {
+        .ok => |h| {
+            _ = nt.markDelete(h, .posix);
+            nt.close(h);
+        },
+        .err => {},
+    }
+    t0 = qpc();
+    r = try mft.applyJournal(gpa, vol, j.id, next, ix, buf);
+    ms = msSince(t0);
+    found = try core.index.searchParallel(ix, gpa, &m, core.index.root_record, 10, 0);
+    try out.print("| 删除它之后 | {d:.2} ms | {d} | {s} |\n", .{ ms, r.changes, if (found.len == 0) "否（已从索引去掉）" else "还在" });
+    gpa.free(found);
+    t0 = qpc();
+    r = try mft.applyJournal(gpa, vol, j.id, r.next_usn, ix, buf);
+    try out.print("| 没有变化时 | {d:.3} ms | {d} | |\n", .{ msSince(t0), r.changes });
+    try out.flush();
+}
+
+fn benchIndex(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     try out.print("\n### 11. 整卷文件名索引（从 MFT 读，FSCTL_ENUM_USN_DATA）和用它搜索\n\n", .{});
     const vol = switch (mft.openVolume('C')) {
         .ok => |h| h,
@@ -1633,8 +1678,10 @@ fn benchIndex(gpa: std.mem.Allocator) !void {
     };
     defer nt.close(vol);
     var high: i64 = std.math.maxInt(i64);
+    var journal: ?mft.Journal = null;
     switch (mft.queryJournal(vol)) {
         .ok => |j| {
+            journal = j;
             high = j.next_usn;
             try out.print("USN 日志：已启用（NextUsn {d}）。\n\n", .{j.next_usn});
         },
@@ -1703,6 +1750,7 @@ fn benchIndex(gpa: std.mem.Allocator) !void {
         try out.print("| `{f}` | C: 整卷 | 不用索引：NT 枚举 + 多线程（一轮） | {d:.0} ms | {d} |\n", .{ std.unicode.fmtUtf16Le(q), msSince(t2), hits2 });
         try out.flush();
     }
+    if (journal) |j| try benchIndexLive(gpa, vol, j, &ix, base);
     try out.print("\n索引里一个文件只有一条（MFT 记录），硬链接只算一个名字；不用索引的枚举按目录项计数、不进入目录联接，" ++
         "所以两边命中数会有差别（WinSxS 里大量硬链接）。索引搜索 C:\\Windows 时按父文件夹链判断范围，不拼字符串。\n", .{});
 }

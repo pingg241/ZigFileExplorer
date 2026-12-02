@@ -9,6 +9,7 @@ const core = @import("core");
 const win32 = @import("platform/win/win32.zig");
 const App = @import("ui/App.zig");
 const benchmode = @import("benchmode.zig");
+const mft = @import("platform/win/mft.zig");
 
 comptime {
     if (builtin.target.os.tag != .windows) @compileError("zfe 只支持 Windows 目标");
@@ -40,6 +41,9 @@ pub fn main(init: std.process.Init) !void {
     if (bench) |b| {
         startup = .{ .io = init.io, .out = b.out };
         app.bench = &startup;
+    } else {
+        // 以管理员运行时给本地 NTFS 卷建文件名索引（搜索用）；不是管理员什么也不做。启动计时时不建，免得干扰。
+        mft.startIndexing(gpa);
     }
 
     var msg: win32.MSG = undefined;

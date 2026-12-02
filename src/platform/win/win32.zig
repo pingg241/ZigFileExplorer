@@ -287,6 +287,27 @@ pub const SRWLOCK = extern struct { ptr: ?*anyopaque = null };
 pub const CONDITION_VARIABLE = extern struct { ptr: ?*anyopaque = null };
 pub const INFINITE: u32 = 0xFFFFFFFF;
 pub extern "kernel32" fn AcquireSRWLockExclusive(*SRWLOCK) callconv(.winapi) void;
+/// fileapi.h；FILETIME 是两个 DWORD，所以整个结构 4 字节对齐、52 字节
+pub const BY_HANDLE_FILE_INFORMATION = extern struct {
+    attrs: u32,
+    creation: [2]u32,
+    last_access: [2]u32,
+    last_write: [2]u32,
+    volume_serial: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    index_high: u32,
+    index_low: u32,
+};
+comptime {
+    std.debug.assert(@sizeOf(BY_HANDLE_FILE_INFORMATION) == 52);
+}
+pub extern "kernel32" fn GetFileInformationByHandle(windows.HANDLE, *BY_HANDLE_FILE_INFORMATION) callconv(.winapi) BOOL;
+pub extern "kernel32" fn SetThreadPriority(windows.HANDLE, i32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetCurrentThread() callconv(.winapi) windows.HANDLE;
+pub extern "kernel32" fn AcquireSRWLockShared(*SRWLOCK) callconv(.winapi) void;
+pub extern "kernel32" fn ReleaseSRWLockShared(*SRWLOCK) callconv(.winapi) void;
 pub extern "kernel32" fn ReleaseSRWLockExclusive(*SRWLOCK) callconv(.winapi) void;
 pub extern "kernel32" fn SleepConditionVariableSRW(*CONDITION_VARIABLE, *SRWLOCK, u32, u32) callconv(.winapi) BOOL;
 pub extern "kernel32" fn WakeConditionVariable(*CONDITION_VARIABLE) callconv(.winapi) void;
