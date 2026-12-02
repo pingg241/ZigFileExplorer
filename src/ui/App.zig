@@ -1412,7 +1412,7 @@ const CopyJob = struct {
                 const is_dir = attrs != win32.INVALID_FILE_ATTRIBUTES and attrs & win32.FILE_ATTRIBUTE_DIRECTORY != 0;
                 _ = (if (is_dir) &j.stats.dirs else &j.stats.files).fetchAdd(1, .monotonic);
             } else {
-                j.stats.fail(@intFromEnum(std.os.windows.GetLastError()));
+                j.stats.fail(@backingInt(std.os.windows.GetLastError()));
             }
         }
     }
@@ -1738,17 +1738,17 @@ fn editProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) call
         win32.WM_GETDLGCODE => return win32.DLGC_WANTALLKEYS,
         win32.WM_KEYDOWN => switch (wp) {
             win32.VK_RETURN => {
-                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @intFromEnum(EditEnd.enter), 0);
+                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.enter), 0);
                 return 0;
             },
             win32.VK_ESCAPE => {
-                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @intFromEnum(EditEnd.cancel), 0);
+                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.cancel), 0);
                 return 0;
             },
             else => {},
         },
         win32.WM_CHAR => if (wp == '\r' or wp == 0x1B) return 0, // 不要“叮”一声
-        win32.WM_KILLFOCUS => _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @intFromEnum(EditEnd.leave), 0),
+        win32.WM_KILLFOCUS => _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.leave), 0),
         else => {},
     }
     const old: win32.WNDPROC = @ptrFromInt(@as(usize, @bitCast(self.edit_old_proc)));

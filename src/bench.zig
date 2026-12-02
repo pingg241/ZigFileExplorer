@@ -1106,7 +1106,7 @@ fn iconsZfe(gpa: std.mem.Allocator, files: []const IconFile) !usize {
             .ext => |e| .{ .kind = .ext, .id = e },
         };
         kb.clearRetainingCapacity();
-        try kb.append(gpa, @intFromEnum(ask.kind));
+        try kb.append(gpa, @backingInt(ask.kind));
         if (ask.kind == .file) try kb.appendSlice(gpa, std.mem.sliceAsBytes(f.path)) else try kb.appendSlice(gpa, std.mem.sliceAsBytes(ask.id));
         const gop = try seen.getOrPut(gpa, kb.items);
         if (gop.found_existing) continue;

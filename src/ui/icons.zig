@@ -247,7 +247,7 @@ pub const Cache = struct {
     /// 键 = 类别字节 + UTF-16 内容（按文件时是“文件夹\文件名”）。放在 scratch 里，查表不分配。
     fn makeKey(c: *Cache, ask: Ask) ![]const u8 {
         c.scratch.clearRetainingCapacity();
-        try c.scratch.append(c.gpa, @intFromEnum(ask.kind));
+        try c.scratch.append(c.gpa, @backingInt(ask.kind));
         if (ask.kind == .file or ask.kind == .thumb) {
             try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(ask.dir));
             try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(&[_]u16{0}));
@@ -311,7 +311,7 @@ pub const Cache = struct {
         var it = c.keys.iterator();
         while (it.next()) |e| {
             const k = e.key_ptr.*[0];
-            if ((k == @intFromEnum(Kind.file) or k == @intFromEnum(Kind.thumb)) and e.value_ptr.* != .pending)
+            if ((k == @backingInt(Kind.file) or k == @backingInt(Kind.thumb)) and e.value_ptr.* != .pending)
                 doomed.append(c.gpa, e.key_ptr.*) catch break;
         }
         for (doomed.items) |k| {
@@ -327,7 +327,7 @@ pub const Cache = struct {
         defer doomed.deinit(c.gpa);
         var it = c.keys.iterator();
         while (it.next()) |e| {
-            if (e.key_ptr.*[0] == @intFromEnum(Kind.thumb) and e.value_ptr.* != .pending)
+            if (e.key_ptr.*[0] == @backingInt(Kind.thumb) and e.value_ptr.* != .pending)
                 doomed.append(c.gpa, e.key_ptr.*) catch break;
         }
         for (doomed.items) |k| {
