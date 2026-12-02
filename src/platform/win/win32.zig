@@ -596,6 +596,8 @@ pub extern "kernel32" fn GetVolumeInformationW(
 ) callconv(.winapi) BOOL;
 pub extern "shell32" fn SHGetKnownFolderPath(*const windows.GUID, u32, ?windows.HANDLE, *?[*:0]u16) callconv(.winapi) HRESULT;
 /// knownfolders.h
+/// knownfolders.h：FOLDERID_Profile = {5E6C858F-0E22-4760-9AFE-EA3317B67173}（用户文件夹，C:\Users\名字）
+pub const FOLDERID_Profile: windows.GUID = .{ .Data1 = 0x5e6c858f, .Data2 = 0x0e22, .Data3 = 0x4760, .Data4 = .{ 0x9a, 0xfe, 0xea, 0x33, 0x17, 0xb6, 0x71, 0x73 } };
 pub const FOLDERID_Desktop: windows.GUID = .{ .Data1 = 0xb4bfcc3a, .Data2 = 0xdb2c, .Data3 = 0x424c, .Data4 = .{ 0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41 } };
 pub const FOLDERID_Downloads: windows.GUID = .{ .Data1 = 0x374de290, .Data2 = 0x123f, .Data3 = 0x4565, .Data4 = .{ 0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b } };
 pub const FOLDERID_Documents: windows.GUID = .{ .Data1 = 0xfdd39ad0, .Data2 = 0x238f, .Data3 = 0x46af, .Data4 = .{ 0xad, 0xb4, 0x6c, 0x85, 0x48, 0x03, 0x69, 0xc7 } };

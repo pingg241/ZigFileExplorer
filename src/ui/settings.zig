@@ -66,6 +66,9 @@ pub const Shell = struct {
     /// 导航窗格“展开到打开的文件夹”：HKCU\…\Explorer\Advanced 的 NavPaneExpandToCurrentFolder（DWORD，默认 0）。
     /// 不在 SHELLSTATE 里，资源管理器在“文件夹选项 → 查看 → 导航窗格”里改的就是这个值。
     nav_expand: bool = false,
+    /// 导航窗格“显示所有文件夹”：同一个键下的 NavPaneShowAllFolders（DWORD，默认 0）。
+    /// 打开后多出用户文件夹、控制面板，文件夹树里也列隐藏文件夹（按“隐藏的项目”设置）。
+    nav_all: bool = false,
 
     pub fn visibility(s: Shell) core.entries.Visibility {
         return .{ .hide_hidden = !s.show_hidden, .hide_protected = !s.show_protected };
@@ -83,6 +86,7 @@ pub fn readShell() Shell {
         .comp_color = ss.flags & bit_comp_color != 0,
         .info_tip = ss.flags & bit_info_tip != 0,
         .nav_expand = (win32.readUserDword(adv_key, L("NavPaneExpandToCurrentFolder")) orelse 0) != 0,
+        .nav_all = (win32.readUserDword(adv_key, L("NavPaneShowAllFolders")) orelse 0) != 0,
     };
 }
 
@@ -92,6 +96,12 @@ const adv_key = L("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advan
 pub fn writeNavExpand(on: bool) void {
     const v: u32 = @intFromBool(on);
     _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, adv_key, L("NavPaneExpandToCurrentFolder"), win32.REG_DWORD, &v, @sizeOf(u32));
+}
+
+/// 改“显示所有文件夹”（和资源管理器同一个值）。
+pub fn writeNavAll(on: bool) void {
+    const v: u32 = @intFromBool(on);
+    _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, adv_key, L("NavPaneShowAllFolders"), win32.REG_DWORD, &v, @sizeOf(u32));
 }
 
 pub const Which = enum { hidden, protected, ext, check_boxes, comp_color };

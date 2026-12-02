@@ -41,7 +41,7 @@ pub const default_w: f32 = 230;
 /// 拖动调整宽度的热区（右边缘两侧各几 DIP）
 pub const grip: f32 = 4;
 
-pub const Kind = enum { recent, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library, network };
+pub const Kind = enum { recent, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library, network, profile, control };
 
 pub const Node = struct {
     kind: Kind,
@@ -56,6 +56,8 @@ pub const Node = struct {
     shell_id: []const u16 = &.{},
     /// “最近使用的文件”节点：拿哪个文件夹的系统图标（自己分配的）
     icon_path: []const u16 = &.{},
+    /// “显示所有文件夹”加出来的顶层节点（关掉时连同子树删掉）
+    extra: bool = false,
 };
 
 pub const Pane = struct {
@@ -66,6 +68,8 @@ pub const Pane = struct {
     drag: ?f32 = null,
     /// App 里的库列表（“库”节点展开时用）
     libs: ?*const libraries.Libs = null,
+    /// “显示所有文件夹”：多出用户文件夹、控制面板，树里列隐藏文件夹
+    show_all: bool = false,
 
     pub fn deinit(pane: *Pane, gpa: Allocator) void {
         for (pane.nodes.items) |n| freeNode(gpa, n);
@@ -128,7 +132,7 @@ pub const Pane = struct {
     /// 展开第 i 个节点：列出它下面的子文件夹（“此电脑”列出驱动器），插在它后面。
     pub fn expand(pane: *Pane, gpa: Allocator, i: usize) !void {
         const node = pane.nodes.items[i];
-        if (node.expanded or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .library or node.kind == .network) return;
+        if (node.expanded or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .library or node.kind == .network or node.kind == .control) return;
         const depth = node.depth + 1;
         var at = i + 1;
         if (node.kind == .libraries) {
@@ -168,7 +172,8 @@ pub const Pane = struct {
             defer gpa.free(out);
             for (list.order.items) |idx| {
                 const a = attrs[idx];
-                if (!a.DIRECTORY or a.HIDDEN or a.SYSTEM) continue;
+                // 默认和资源管理器一样不列隐藏、系统文件夹；“显示所有文件夹”时按列表的隐藏设置来（排序已经筛过）
+                if (!a.DIRECTORY or (!pane.show_all and (a.HIDDEN or a.SYSTEM))) continue;
                 const name = list.name(idx);
                 const child = core.path.join(out, node.path, name) catch continue;
                 try pane.add(gpa, at, .folder, depth, child, name);
@@ -233,6 +238,52 @@ pub const Pane = struct {
             at += 1;
         }
         pane.add(gpa, at, .separator, 0, &.{}, &.{}) catch {};
+    }
+
+    /// 打开 / 关掉“显示所有文件夹”：在回收站后面加上用户文件夹和控制面板（关掉时删掉），
+    /// 已经展开的文件夹收起重展（隐藏文件夹列不列变了）。
+    pub fn setShowAll(pane: *Pane, gpa: Allocator, on: bool) void {
+        if (pane.show_all == on) return;
+        pane.show_all = on;
+        // 先删掉之前加的（连同展开的子树）
+        var i: usize = 0;
+        while (i < pane.nodes.items.len) {
+            if (pane.nodes.items[i].extra) {
+                pane.collapse(gpa, i);
+                freeNode(gpa, pane.nodes.orderedRemove(i));
+            } else i += 1;
+        }
+        // 已展开的普通文件夹：收起再展开，按新规则重列
+        i = pane.nodes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const n = pane.nodes.items[i];
+            if (n.expanded and (n.kind == .folder or n.kind == .drive or n.kind == .known or n.kind == .pinned or n.kind == .profile)) {
+                pane.collapse(gpa, i);
+                pane.expand(gpa, i) catch {};
+            }
+        }
+        if (!on) return;
+        var at: usize = blk: {
+            for (pane.nodes.items, 0..) |n, k| if (n.kind == .bin) break :blk k + 1;
+            break :blk pane.nodes.items.len;
+        };
+        var raw: ?[*:0]u16 = null;
+        if (win32.SHGetKnownFolderPath(&win32.FOLDERID_Profile, 0, null, &raw) >= 0) {
+            defer win32.CoTaskMemFree(raw);
+            if (raw) |r| {
+                const p = std.mem.span(r);
+                const name = if (std.mem.lastIndexOfScalar(u16, p, '\\')) |c| p[c + 1 ..] else p;
+                if (core.path.kind(p) != null) {
+                    pane.add(gpa, at, .profile, 0, p, name) catch return;
+                    pane.nodes.items[at].extra = true;
+                    at += 1;
+                }
+            }
+        }
+        pane.add(gpa, at, .control, 0, &.{}, L("控制面板")) catch return;
+        pane.nodes.items[at].extra = true;
+        pane.nodes.items[at].has_children = false;
     }
 
     /// 最下面加“库”（资源管理器里库在“此电脑”后面）。不展开，点箭头才列出各个库。
@@ -398,6 +449,11 @@ pub fn onMouseDown(self: *App, hit: App.Hit) void {
         },
         .nav_row => |i| {
             const n = self.nav.nodes.items[i];
+            if (n.kind == .control) {
+                // 控制面板不是文件夹，交给系统打开（和资源管理器里点它一样开控制面板窗口）
+                _ = win32.ShellExecuteW(self.hwnd, null, L("control.exe"), null, null, win32.SW_SHOWNORMAL);
+                return;
+            }
             if (self.path.items.len == n.path.len and eqlIgnoreCase(self.path.items, n.path)) return;
             // 先复制：节点数组之后可能变化
             const target = self.gpa.dupe(u16, n.path) catch return;
@@ -481,6 +537,8 @@ fn iconAsk(n: Node) @import("icons.zig").Ask {
         .drive => .{ .kind = .drive, .id = n.path[0..@min(2, n.path.len)] },
         .computer => .{ .kind = .shell, .id = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") },
         .bin => .{ .kind = .shell, .id = L("::{645FF040-5081-101B-9F08-00AA002F954E}") },
+        // shlguid.h：CLSID_ControlPanel
+        .control => .{ .kind = .shell, .id = L("::{21EC2020-3AEA-1069-A2DD-08002B30309D}") },
         .cloud => .{ .kind = .shell, .id = n.shell_id },
         // CLSID_NetworkExplorerFolder（shobjidl.h）
         .network => .{ .kind = .shell, .id = L("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}") },
@@ -496,7 +554,7 @@ fn iconAsk(n: Node) @import("icons.zig").Ask {
             const cut = std.mem.lastIndexOfScalar(u16, n.icon_path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.icon_path[0..cut], .id = n.icon_path[cut + 1 ..] };
         },
-        .known, .pinned => blk: {
+        .known, .pinned, .profile => blk: {
             const cut = std.mem.lastIndexOfScalar(u16, n.path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.path[0..cut], .id = n.path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
         },

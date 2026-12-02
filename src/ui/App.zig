@@ -347,6 +347,7 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.libs = libraries.list(gpa, true) catch .{ .arena = .init(gpa) };
     self.nav.setLibraries(gpa, &self.libs);
     self.nav.addNetwork(gpa);
+    self.nav.setShowAll(gpa, self.view_opts.nav_all);
     try self.tabs.init(gpa);
 
     const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null) orelse return error.NoModule);
@@ -2915,10 +2916,10 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
         .nav_row => |i| {
             const n = self.nav.nodes.items[i];
             const p: []const u16 = switch (n.kind) {
-                .cloud, .known, .pinned, .drive, .folder => n.path,
+                .cloud, .known, .pinned, .drive, .folder, .profile => n.path,
                 .recent, .libraries, .library, .network => return null,
                 .bin => L("::{645FF040-5081-101B-9F08-00AA002F954E}"),
-                .separator, .computer => return null,
+                .separator, .computer, .control => return null,
             };
             if (p.len >= buf.len) return null;
             @memcpy(buf[0..p.len], p);
@@ -3183,6 +3184,14 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .map_drive => netview.mapDrive(self),
         .disconnect_drive => netview.disconnectDrive(self),
         .expand_nav => self.expandNavToCurrent(),
+        .toggle_nav_all => {
+            self.view_opts.nav_all = !self.view_opts.nav_all;
+            settings_mod.writeNavAll(self.view_opts.nav_all);
+            self.nav.setShowAll(self.gpa, self.view_opts.nav_all);
+            navpane.clampScroll(self);
+            self.setNotice("{s}", .{if (self.view_opts.nav_all) "导航窗格显示所有文件夹：加上了用户文件夹、控制面板，树里也列隐藏文件夹（和资源管理器共用这个设置）" else "导航窗格不再显示所有文件夹"}, false);
+            self.invalidate();
+        },
         .toggle_nav_expand => {
             self.view_opts.nav_expand = !self.view_opts.nav_expand;
             settings_mod.writeNavExpand(self.view_opts.nav_expand);
@@ -3266,6 +3275,11 @@ fn onShellMaybeChanged(self: *App) void {
     const s = settings_mod.readShell();
     const old = self.view_opts;
     self.view_opts = s;
+    if (s.nav_all != old.nav_all) {
+        self.nav.setShowAll(self.gpa, s.nav_all);
+        navpane.clampScroll(self);
+        self.invalidate();
+    }
     if (s.show_ext != old.show_ext or s.check_boxes != old.check_boxes or s.comp_color != old.comp_color) self.invalidate();
     if (s.show_hidden == old.show_hidden and s.show_protected == old.show_protected) return;
     entries.setVisibility(s.visibility());

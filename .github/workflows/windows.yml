@@ -1216,6 +1216,24 @@ jobs:
           Snap "e2e-nav-expand"
           if ($p.HasExited) { throw "zfe.exe 展开导航窗格后退出，代码 $($p.ExitCode)" }
           "✓ 导航窗格展开到当前文件夹"
+          # 显示所有文件夹：导航窗格回收站后面多出用户文件夹和控制面板；写的是资源管理器同一个注册表值
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('show all folders')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 800
+          Snap "e2e-nav-all"
+          $navAll = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Name NavPaneShowAllFolders -ErrorAction SilentlyContinue).NavPaneShowAllFolders
+          if ($navAll -ne 1) { Snap "e2e-fail"; throw "显示所有文件夹没写进 NavPaneShowAllFolders（$navAll）" }
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('show all folders')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 500
+          if ($p.HasExited) { throw "zfe.exe 切换显示所有文件夹后退出，代码 $($p.ExitCode)" }
+          "✓ 导航窗格显示所有文件夹（开、关）"
           # 按尺寸分组：每个不同的尺寸一组，从小到大，没有尺寸的（文件夹 sub、文本……）归最后的“未指定”，
           # 所以第一项是 tiny.png；再按时长分组看一眼（wav 一组一组），最后取消分组
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
