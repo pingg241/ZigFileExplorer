@@ -21,6 +21,7 @@ const loader_mod = @import("loader.zig");
 const theme = @import("theme.zig");
 const shell = @import("../platform/win/shell.zig");
 const fastdelete = @import("../platform/win/fastdelete.zig");
+const fastcopy = @import("../platform/win/fastcopy.zig");
 const watcher_mod = @import("../platform/win/watcher.zig");
 
 const entries = core.entries;
@@ -137,6 +138,7 @@ edit_brush_color: u32 = 0,
 edit_name: std.ArrayList(u16) = .empty,
 /// 正在后台进行的永久删除。
 del_job: ?*DeleteJob = null,
+copy_job: ?*CopyJob = null,
 /// 操作结果提示（显示在状态栏，换目录时清除）。
 notice: std.ArrayList(u16) = .empty,
 notice_is_error: bool = false,
@@ -979,6 +981,7 @@ fn invalidate(self: *App) void {
 pub const WM_DIR_CHANGED = win32.WM_APP + 2;
 const WM_DELETE_DONE = win32.WM_APP + 3;
 const WM_RENAME_END = win32.WM_APP + 4;
+const WM_COPY_DONE = win32.WM_APP + 5;
 const timer_refresh: usize = 1;
 const timer_progress: usize = 2;
 /// 目录变化通知合并窗口：批量复制时一秒钟可能有几千条通知，合并成一次重扫。
@@ -1048,9 +1051,159 @@ fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
     shell.invokeVerb(cm, self.hwnd, verb, 0) catch |e| self.shellFailed(verb, e);
 }
 
-/// 粘贴到当前文件夹：对“当前文件夹这个条目”执行 paste 动词，和资源管理器里在文件夹上右键粘贴是同一条路径。
-/// 冲突对话框、进度窗口、撤销记录都由系统提供；完成后目录监视会自动刷新列表。
+/// 粘贴（Ctrl+V）。按 CI 实测（src/bench.zig 第 4、5 节）分两条路：
+///   * 复制、没有同名冲突、来源都在同一个文件夹：自己的并行复制（5000 个小文件比资源管理器快约 5.7 倍；
+///     单个大文件各做法差不多，单文件本来就交给系统的 CopyFile2）。后台线程执行，状态栏显示进度。
+///   * 其余情况（剪切 / 移动、有冲突需要询问、粘贴到来源文件夹生成“副本”、剪贴板里不是文件、
+///     复制进自己的子文件夹）：交给 Shell 的 paste 动词，冲突对话框、进度窗口、撤销都由系统处理。
 fn pasteHere(self: *App) void {
+    if (self.path.items.len == 0) return;
+    self.endRename(true);
+    if (self.copy_job != null) return self.setNotice("上一次复制还没完成，请稍候", .{}, true);
+    if (self.tryFastPaste()) return;
+    self.shellPaste();
+}
+
+/// 自己复制成功启动返回 true；不满足条件返回 false（由 Shell 处理）。
+fn tryFastPaste(self: *App) bool {
+    const job = self.gpa.create(CopyJob) catch return false;
+    job.* = .{ .gpa = self.gpa, .hwnd = self.hwnd };
+    if (!self.readClipboardCopy(job)) {
+        job.destroy();
+        return false;
+    }
+    const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, CopyJob.run, .{job}) catch {
+        job.destroy();
+        return false;
+    };
+    t.detach();
+    self.copy_job = job;
+    _ = win32.SetTimer(self.hwnd, timer_progress, 100, null);
+    self.invalidate();
+    return true;
+}
+
+/// 从剪贴板读要复制的文件。只要有一条不满足自己复制的条件就返回 false。
+fn readClipboardCopy(self: *App, job: *CopyJob) bool {
+    if (!win32.OpenClipboard(self.hwnd).toBool()) return false;
+    defer _ = win32.CloseClipboard();
+
+    // "Preferred DropEffect"：资源管理器剪切时是 DROPEFFECT_MOVE，复制时是 COPY|LINK
+    const fmt = win32.RegisterClipboardFormatW(L("Preferred DropEffect"));
+    if (fmt != 0) if (win32.GetClipboardData(fmt)) |h| {
+        if (win32.GlobalLock(h)) |ptr| {
+            const effect = @as(*align(1) const u32, @ptrCast(ptr)).*;
+            _ = win32.GlobalUnlock(h);
+            if (effect & win32.DROPEFFECT_MOVE != 0) return false;
+        }
+    };
+    const hdrop = win32.GetClipboardData(win32.CF_HDROP) orelse return false;
+    const count = win32.DragQueryFileW(hdrop, 0xFFFFFFFF, null, 0);
+    if (count == 0) return false;
+
+    const names = self.gpa.alloc([]u16, count) catch return false;
+    job.names_buf = names;
+    job.names = names[0..0];
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    var dst_buf: [core.path.max_len + 1]u16 = undefined;
+    const cur = self.path.items;
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const n = win32.DragQueryFileW(hdrop, i, &buf, buf.len);
+        if (n == 0 or n >= buf.len) return false;
+        const full = buf[0..n];
+        const dir = core.path.parent(full) orelse return false; // 整个盘
+        const name = full[dir.len + @intFromBool(dir[dir.len - 1] != '\\') ..];
+        if (name.len == 0) return false;
+        if (job.src_dir.len == 0) {
+            job.src_dir = self.gpa.dupe(u16, dir) catch return false;
+        } else if (!eqlIgnoreCase(job.src_dir, dir)) return false; // 来源不在同一个文件夹
+        // 粘贴回来源文件夹（要生成“- 副本”）
+        if (eqlIgnoreCase(dir, cur)) return false;
+        // 复制进自己或自己的子文件夹
+        if (cur.len >= full.len and startsWithIgnoreCase(cur, full) and (cur.len == full.len or cur[full.len] == '\\')) return false;
+        // 目标已存在：需要问用户（替换 / 跳过 / 合并），交给系统对话框
+        const dst = core.path.join(dst_buf[0..core.path.max_len], cur, name) catch return false;
+        dst_buf[dst.len] = 0;
+        if (win32.GetFileAttributesW(dst_buf[0..dst.len :0]) != win32.INVALID_FILE_ATTRIBUTES) return false;
+        names[i] = self.gpa.dupe(u16, name) catch return false;
+        job.names = names[0 .. i + 1];
+    }
+    job.dst_dir = self.gpa.dupe(u16, cur) catch return false;
+    return true;
+}
+
+const CopyJob = struct {
+    gpa: Allocator,
+    hwnd: win32.HWND,
+    src_dir: []u16 = &.{},
+    dst_dir: []u16 = &.{},
+    /// 已填好的名字（names_buf 的前缀；读剪贴板中途放弃时可能没填满）
+    names: [][]u16 = &.{},
+    names_buf: [][]u16 = &.{},
+    stats: fastcopy.Stats = .{},
+    elapsed_ms: f64 = 0,
+    err: ?fastcopy.Error = null,
+
+    fn destroy(j: *CopyJob) void {
+        for (j.names) |n| j.gpa.free(n);
+        if (j.names_buf.len > 0) j.gpa.free(j.names_buf);
+        j.gpa.free(j.src_dir);
+        j.gpa.free(j.dst_dir);
+        j.gpa.destroy(j);
+    }
+
+    fn run(j: *CopyJob) void {
+        const t0 = qpc();
+        fastcopy.copyItems(j.gpa, j.src_dir, j.dst_dir, j.names, .{}, &j.stats) catch |e| {
+            j.err = e;
+        };
+        var freq: i64 = 1;
+        _ = ntdll.RtlQueryPerformanceFrequency(&freq);
+        j.elapsed_ms = @as(f64, @floatFromInt(qpc() - t0)) * 1000 / @as(f64, @floatFromInt(freq));
+        if (!win32.PostMessageW(j.hwnd, WM_COPY_DONE, 0, @bitCast(@intFromPtr(j))).toBool()) j.destroy();
+    }
+};
+
+fn onCopyDone(self: *App, job: *CopyJob) void {
+    defer job.destroy();
+    if (self.copy_job == job) self.copy_job = null;
+    if (self.del_job == null) _ = win32.KillTimer(self.hwnd, timer_progress);
+    const files = job.stats.files.load(.monotonic) + job.stats.links.load(.monotonic);
+    const dirs = job.stats.dirs.load(.monotonic);
+    const failed = job.stats.failed.load(.monotonic);
+    if (job.err) |e| {
+        self.setNotice("复制失败：{t}", .{e}, true);
+    } else if (failed > 0) {
+        const code = job.stats.firstError() orelse 0;
+        const name: []const u8 = if (std.enums.tagName(std.os.windows.Win32Error, @fromBackingInt(@intCast(@as(u16, @truncate(code)))))) |n| n else "?";
+        self.setNotice("已复制 {d} 个文件、{d} 个文件夹，用时 {d:.0} ms；{d} 个项目复制失败（{s}）", .{ files, dirs, job.elapsed_ms, failed, name }, true);
+    } else {
+        self.setNotice("已复制 {d} 个文件、{d} 个文件夹，用时 {d:.0} ms", .{ files, dirs, job.elapsed_ms }, false);
+    }
+    // 仍在同一个文件夹：刷新并选中刚粘贴的项目（和资源管理器一样）
+    if (eqlIgnoreCase(self.path.items, job.dst_dir)) {
+        self.clearKeep();
+        for (job.names) |n| {
+            const d = self.gpa.dupe(u16, n) catch break;
+            self.keep_selected.append(self.gpa, d) catch {
+                self.gpa.free(d);
+                break;
+            };
+        }
+        self.select_after_load.clearRetainingCapacity();
+        if (job.names.len > 0) self.select_after_load.appendSlice(self.gpa, job.names[0]) catch {};
+        self.keep_scroll = self.scroll;
+        self.reloadSilent();
+    }
+}
+
+fn eqlIgnoreCase(a: []const u16, b: []const u16) bool {
+    return a.len == b.len and startsWithIgnoreCase(a, b);
+}
+
+/// Shell 的 paste 动词：对“当前文件夹这个条目”执行，和资源管理器里在文件夹上右键粘贴是同一条路径。
+fn shellPaste(self: *App) void {
     var buf: [core.path.max_len + 1]u16 = undefined;
     const p = self.currentPathZ(&buf) orelse return;
     var set: shell.ItemSet = .{};
@@ -1094,6 +1247,8 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     if (cm.verb(id - first, &vb)) |v| {
         // “重命名”自己做（原地编辑框），Shell 的重命名需要它自己的视图窗口
         if (std.mem.eql(u16, v, L("rename"))) return self.beginRename();
+        // 空白处菜单的“粘贴”走和 Ctrl+V 一样的路径（能自己并行复制时就不交给 Shell）
+        if (!on_selection and std.mem.eql(u16, v, L("paste"))) return self.pasteHere();
     }
     var mods: u32 = 0;
     if (keyDown(win32.VK_SHIFT)) mods |= shell.CMIC_MASK_SHIFT_DOWN;
@@ -1212,7 +1367,7 @@ fn makeDeleteJob(self: *App, count: usize) !*DeleteJob {
 fn onDeleteDone(self: *App, job: *DeleteJob) void {
     defer job.destroy();
     if (self.del_job == job) self.del_job = null;
-    _ = win32.KillTimer(self.hwnd, timer_progress);
+    if (self.copy_job == null) _ = win32.KillTimer(self.hwnd, timer_progress);
     const files = job.stats.files.load(.monotonic);
     const dirs = job.stats.dirs.load(.monotonic);
     const failed = job.stats.failed.load(.monotonic);
@@ -1482,6 +1637,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         WM_DELETE_DONE => {
             self.onDeleteDone(@ptrFromInt(@as(usize, @bitCast(lp))));
+            return 0;
+        },
+        WM_COPY_DONE => {
+            self.onCopyDone(@ptrFromInt(@as(usize, @bitCast(lp))));
             return 0;
         },
         WM_RENAME_END => {
@@ -1988,6 +2147,9 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
     }
     if (self.del_job) |job| {
         w.print("   正在永久删除… 已删除 {d} 个文件、{d} 个文件夹", .{ job.stats.files.load(.monotonic), job.stats.dirs.load(.monotonic) }) catch {};
+    }
+    if (self.copy_job) |job| {
+        w.print("   正在复制… 已复制 {d} 个文件、{d} 个文件夹", .{ job.stats.files.load(.monotonic) + job.stats.links.load(.monotonic), job.stats.dirs.load(.monotonic) }) catch {};
     }
     var n = std.unicode.utf8ToUtf16Le(buf, w.buffered()) catch 0;
     if (self.notice.items.len > 0) {

@@ -328,6 +328,17 @@ pub extern "kernel32" fn WriteFile(windows.HANDLE, [*]const u8, u32, ?*u32, ?*an
 pub extern "kernel32" fn GetTempPathW(u32, [*]u16) callconv(.winapi) u32;
 pub extern "kernel32" fn ReadFile(windows.HANDLE, [*]u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
 pub extern "ntdll" fn RtlNtStatusToDosError(windows.NTSTATUS) callconv(.winapi) u32;
+// ---- 剪贴板（粘贴时读 CF_HDROP 和 "Preferred DropEffect"）
+pub const CF_HDROP = 15;
+pub const DROPEFFECT_MOVE = 2;
+pub extern "user32" fn OpenClipboard(?HWND) callconv(.winapi) BOOL;
+pub extern "user32" fn CloseClipboard() callconv(.winapi) BOOL;
+pub extern "user32" fn GetClipboardData(u32) callconv(.winapi) ?windows.HANDLE;
+pub extern "user32" fn IsClipboardFormatAvailable(u32) callconv(.winapi) BOOL;
+pub extern "user32" fn RegisterClipboardFormatW([*:0]const u16) callconv(.winapi) u32;
+pub extern "kernel32" fn GlobalLock(windows.HANDLE) callconv(.winapi) ?*anyopaque;
+pub extern "kernel32" fn GlobalUnlock(windows.HANDLE) callconv(.winapi) BOOL;
+pub extern "shell32" fn DragQueryFileW(windows.HANDLE, u32, ?[*]u16, u32) callconv(.winapi) u32;
 pub extern "kernel32" fn CreateDirectoryExW([*:0]const u16, [*:0]const u16, ?*anyopaque) callconv(.winapi) BOOL;
 pub const GENERIC_READ: u32 = 0x80000000;
 pub const CREATE_ALWAYS = 2;

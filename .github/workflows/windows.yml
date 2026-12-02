@@ -49,7 +49,66 @@ jobs:
           Stop-Process -Id $p.Id
           "zfe.exe 运行正常"
 
+      # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
+      - name: 端到端：Ctrl+V 粘贴、Ctrl+Shift+N 新建并重命名、Ctrl+A + Shift+Delete 永久删除
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
+          New-Item -ItemType Directory -Force shots | Out-Null
+          function Snap([string]$name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("shots\$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          }
+          function WaitFor([scriptblock]$cond, [string]$what) {
+            for ($i = 0; $i -lt 100; $i++) { if (& $cond) { "✓ $what"; return }; Start-Sleep -Milliseconds 100 }
+            Snap "e2e-fail"
+            throw "超时：$what"
+          }
+          $root = Join-Path $env:TEMP 'zfe-e2e'
+          $src = Join-Path $root 'src'
+          $dst = Join-Path $root 'dst'
+          New-Item -ItemType Directory -Force $dst | Out-Null
+          foreach ($d in 0..2) {
+            $dir = New-Item -ItemType Directory -Force (Join-Path $src "tree\d$d")
+            foreach ($f in 0..199) { Set-Content -Path (Join-Path $dir "f$f.txt") -Value "zfe $d $f" }
+          }
+          Set-Clipboard -Path (Join-Path $src 'tree')
+
+          $p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList $dst -PassThru
+          Start-Sleep -Seconds 2
+          [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+          Start-Sleep -Milliseconds 300
+
+          [System.Windows.Forms.SendKeys]::SendWait('^v')
+          WaitFor { Test-Path (Join-Path $dst 'tree\d2\f199.txt') } 'Ctrl+V 粘贴了整棵树'
+          $n = (Get-ChildItem -Recurse -File (Join-Path $dst 'tree')).Count
+          if ($n -ne 600) { Snap "e2e-fail"; throw "粘贴后有 $n 个文件，应为 600" }
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-paste"
+
+          [System.Windows.Forms.SendKeys]::SendWait('^+n')
+          WaitFor { Test-Path (Join-Path $dst '新建文件夹') } 'Ctrl+Shift+N 新建了文件夹'
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-newfolder"
+          [System.Windows.Forms.SendKeys]::SendWait('renamed{ENTER}')
+          WaitFor { Test-Path (Join-Path $dst 'renamed') } '原地编辑框把它重命名为 renamed'
+
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('^a')
+          [System.Windows.Forms.SendKeys]::SendWait('+{DEL}')
+          Start-Sleep -Milliseconds 800
+          Snap "e2e-confirm"
+          [System.Windows.Forms.SendKeys]::SendWait('y')
+          WaitFor { (Get-ChildItem -Force $dst).Count -eq 0 } 'Shift+Delete 确认后全部永久删除'
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-deleted"
+          if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }
+          Stop-Process -Id $p.Id
+
       - name: 截图：浅色和深色主题各一张
+        if: always()
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
