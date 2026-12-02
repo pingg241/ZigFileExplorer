@@ -65,7 +65,7 @@ fn viewMenus(self: *App, menu: win32.HMENU) void {
     const sort = win32.CreatePopupMenu() orelse return;
     append(sort, check(self.sort_key == .name), id_sort, L("名称"));
     for (self.columns.slice(), 0..) |c, i| {
-        const k = columns_mod.sortKey(c.kind) orelse continue; // 属性列还不能排序
+        const k = columns_mod.sortKey(c.kind) orelse continue;
         append(sort, check(self.sort_key == k), id_sort + 1 + @as(u32, @intCast(i)), columns_mod.label(c.kind, false));
     }
     _ = win32.AppendMenuW(sort, win32.MF_SEPARATOR, 0, null);

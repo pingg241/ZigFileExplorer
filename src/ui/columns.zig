@@ -134,7 +134,11 @@ pub fn sortKey(k: Kind) ?core.entries.SortKey {
         .accessed => .accessed,
         .attributes => .attributes,
         .status => .status,
-        .dimensions, .duration, .authors, .title, .tags => null,
+        .dimensions => .dimensions,
+        .duration => .duration,
+        .authors => .authors,
+        .title => .title,
+        .tags => .tags,
     };
 }
 

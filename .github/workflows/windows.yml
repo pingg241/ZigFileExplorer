@@ -1143,6 +1143,29 @@ jobs:
           $kinds = for ($i = 0; $i -lt $cols.Length; $i += 2) { $cols[$i] }
           if (-not (($kinds -contains 7) -and ($kinds -contains 8))) { Snap "e2e-fail"; throw "列菜单没有加上「尺寸」「时长」列（$($kinds -join ',')）" }
           if ($p.HasExited) { throw "zfe.exe 加上属性列后退出，代码 $($p.ExitCode)" }
+          # 按尺寸排序：放一张小图、一张大图；升序时文件夹 sub 之后第一个是 tiny.png，降序时是 big.png
+          foreach ($sz in @(@('tiny', 16, 12), @('big', 1280, 960))) {
+            $bmp = New-Object System.Drawing.Bitmap $sz[1], $sz[2]
+            $bmp.Save((Join-Path $pics "$($sz[0]).png"), [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+          }
+          Start-Sleep -Milliseconds 1500
+          foreach ($want in 'tiny.png', 'big.png') {
+            [System.Windows.Forms.SendKeys]::SendWait('^+p')
+            Start-Sleep -Milliseconds 500
+            [System.Windows.Forms.SendKeys]::SendWait('sort by dimensions')
+            Start-Sleep -Milliseconds 300
+            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+            $wantPath = '"' + (Join-Path $pics.FullName $want) + '"'
+            WaitFor { [System.Windows.Forms.SendKeys]::SendWait('{HOME}{DOWN}^+c'); Start-Sleep -Milliseconds 200; (Get-Clipboard -Raw) -eq $wantPath } "按尺寸排序后第一个文件是 $want"
+          }
+          Snap "e2e-sort-dimensions"
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('sort by name')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 300
           # 恢复默认的列（菜单最后一项）
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
           Start-Sleep -Milliseconds 500

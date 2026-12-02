@@ -31,7 +31,21 @@ pub const Entry = struct {
 };
 
 /// 排序 / 列。前四个是资源管理器详细信息视图的默认列，后面是可以在列标题右键菜单里加上的列。
-pub const SortKey = enum { name, size, modified, type, created, accessed, attributes, status };
+/// dimensions 以后是 Shell 属性列：值不在列表里，排序时由调用方通过 `Ext` 传进来。
+pub const SortKey = enum { name, size, modified, type, created, accessed, attributes, status, dimensions, duration, authors, title, tags };
+
+/// 按 Shell 属性列排序（值要另外读）。
+pub fn isExt(key: SortKey) bool {
+    return @backingInt(key) >= @backingInt(SortKey.dimensions);
+}
+
+/// 属性列排序用的值，按条目下标对应。数字列用 `num`（`ext_missing` 表示没有值），文字列用 `text`（空表示没有）。
+/// 切片比列表短（或为空）时缺的都算没有值。没有值的不管升序降序都排在最后。
+pub const Ext = struct {
+    num: []const u64 = &.{},
+    text: []const []const u16 = &.{},
+};
+pub const ext_missing = std.math.maxInt(u64);
 
 /// 和资源管理器“显示隐藏的项目 / 隐藏受保护的操作系统文件”一样的过滤规则（进程内全局，UI 线程写，
 /// 扫描线程在排序时读一次）。`show_hidden` 关时不显示带 HIDDEN 属性的项；`show_protected` 关时不显示
@@ -175,6 +189,11 @@ pub const List = struct {
     /// 重建 `order` 并排序。文件夹总是排在文件前面（和资源管理器一致），方向只影响组内顺序。
     /// 被隐藏过滤掉的条目不进 `order`（也就不会被显示、选中或操作）。
     pub fn sort(self: *List, gpa: Allocator, key: SortKey, dir: Direction) Allocator.Error!void {
+        return self.sortWith(gpa, key, dir, .{});
+    }
+
+    /// 同 `sort`，属性列的值从 `ext` 取。
+    pub fn sortWith(self: *List, gpa: Allocator, key: SortKey, dir: Direction, ext: Ext) Allocator.Error!void {
         const s = self.items.slice();
         const vis: Visibility = if (self.show_all) .{} else getVisibility();
         try self.order.ensureTotalCapacity(gpa, self.items.len);
@@ -206,6 +225,7 @@ pub const List = struct {
             .mtime = s.items(.mtime),
             .ctime = s.items(.ctime),
             .atime = s.items(.atime),
+            .ext = ext,
         };
         // 运行时的 (key, dir) 只在这里分派一次，之后进入 8 个 comptime 特化版本之一。
         switch (key) {
@@ -226,6 +246,14 @@ const Columns = struct {
     mtime: []const i64,
     ctime: []const i64,
     atime: []const i64,
+    ext: Ext,
+
+    inline fn num(c: Columns, i: u32) u64 {
+        return if (i < c.ext.num.len) c.ext.num[i] else ext_missing;
+    }
+    inline fn text(c: Columns, i: u32) []const u16 {
+        return if (i < c.ext.text.len) c.ext.text[i] else &.{};
+    }
 
     /// 排序用最后一段；同名时再比完整路径（见 Comparator）
     inline fn nameOf(c: Columns, i: u32) []const u16 {
@@ -297,6 +325,19 @@ fn Comparator(comptime key: SortKey, comptime dir: Direction) type {
             const db = c.attrs[b].DIRECTORY;
             if (da != db) return da;
 
+            // 属性列：没有值的总在最后（不随方向反过来）
+            switch (key) {
+                .dimensions, .duration => {
+                    const ma = c.num(a) == ext_missing;
+                    if (ma != (c.num(b) == ext_missing)) return !ma;
+                },
+                .authors, .title, .tags => {
+                    const ma = c.text(a).len == 0;
+                    if (ma != (c.text(b).len == 0)) return !ma;
+                },
+                else => {},
+            }
+
             var o: std.math.Order = switch (key) {
                 .name => natural.compare(c.nameOf(a), c.nameOf(b)),
                 // 文件夹的 size 是算好的文件夹大小（没算的是 0，于是按名字排）
@@ -307,6 +348,8 @@ fn Comparator(comptime key: SortKey, comptime dir: Direction) type {
                 .accessed => std.math.order(c.atime[a], c.atime[b]),
                 .attributes => std.math.order(attrKey(c.attrs[a]), attrKey(c.attrs[b])),
                 .status => std.math.order(@backingInt(cloudState(c.attrs[a])), @backingInt(cloudState(c.attrs[b]))),
+                .dimensions, .duration => std.math.order(c.num(a), c.num(b)),
+                .authors, .title, .tags => natural.compare(c.text(a), c.text(b)),
             };
             if (key != .name and o == .eq) o = natural.compare(c.nameOf(a), c.nameOf(b));
             if (o == .eq) o = natural.compare(c.fullName(a), c.fullName(b));
@@ -382,6 +425,23 @@ test "按创建日期、访问日期、属性排序" {
     try expectOrder(&list, &.{ L("x"), L("z"), L("y") }); // "A" < "H" < "RA"
     var buf: [8]u16 = undefined;
     try t.expectEqualSlices(u16, L("RA"), attrLetters(.{ .READONLY = true, .ARCHIVE = true }, &buf));
+}
+
+test "按属性列排序：值从 Ext 来，没有值的总在最后" {
+    var list = try testList(t.allocator);
+    defer list.deinit(t.allocator);
+    // 下标：0 b10.txt, 1 B2.log, 2 src, 3 a.txt, 4 Docs
+    const nums = [_]u64{ 500, ext_missing, ext_missing, 20 };
+    try list.sortWith(t.allocator, .duration, .asc, .{ .num = &nums });
+    try expectOrder(&list, &.{ L("Docs"), L("src"), L("a.txt"), L("b10.txt"), L("B2.log") });
+    try list.sortWith(t.allocator, .duration, .desc, .{ .num = &nums });
+    try expectOrder(&list, &.{ L("src"), L("Docs"), L("b10.txt"), L("a.txt"), L("B2.log") });
+    const texts = [_][]const u16{ L("Zoe"), L("adam"), &.{}, &.{} };
+    try list.sortWith(t.allocator, .authors, .asc, .{ .text = &texts });
+    try expectOrder(&list, &.{ L("Docs"), L("src"), L("B2.log"), L("b10.txt"), L("a.txt") });
+    // 扫描线程排的时候没有值：按名字
+    try list.sort(t.allocator, .title, .asc);
+    try expectOrder(&list, &.{ L("Docs"), L("src"), L("a.txt"), L("B2.log"), L("b10.txt") });
 }
 
 test "搜索结果：按最后一段排序，文件夹部分单独取" {

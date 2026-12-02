@@ -20,6 +20,9 @@ const Entry = struct {
     mtime: i64,
     size: u64,
     want: Want,
+    /// 有一次读取还没回来
+    queued: bool = true,
+    /// props 是读出来的（可能是文件改之前的，queued 时正在重读）
     done: bool = false,
     props: mediaprops.Props = .{},
 };
@@ -55,6 +58,11 @@ pub const State = struct {
     results: std.ArrayList(Res) = .empty,
     posted: bool = false,
     stop: bool = false,
+    /// 后台线程正在读的个数（取出来还没放进结果）
+    inflight: u32 = 0,
+    // ---- 只在界面线程用
+    /// 按属性列排着、还有值没读到：全部读完后重排一次（边读边排会让行跳来跳去）
+    sort_wait: bool = false,
     thread: ?std.Thread = null,
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
@@ -104,11 +112,27 @@ fn wantOf(k: columns.Kind) Want {
     };
 }
 
-/// 现在打开的属性列一共要哪些。
+fn orWant(a: Want, b: Want) Want {
+    return @bitCast(@as(u8, @bitCast(a)) | @as(u8, @bitCast(b)));
+}
+
+/// 现在打开的属性列（加上正在按它排序的属性列）一共要哪些。
 fn wanted(self: *const App) Want {
     var w: Want = .{};
-    for (self.columns.slice()) |c| w = @bitCast(@as(u8, @bitCast(w)) | @as(u8, @bitCast(wantOf(c.kind))));
+    for (self.columns.slice()) |c| w = orWant(w, wantOf(c.kind));
+    if (kindOfSort(self.sort_key)) |k| w = orWant(w, wantOf(k));
     return w;
+}
+
+fn kindOfSort(key: core.entries.SortKey) ?columns.Kind {
+    return switch (key) {
+        .dimensions => .dimensions,
+        .duration => .duration,
+        .authors => .authors,
+        .title => .title,
+        .tags => .tags,
+        else => null,
+    };
 }
 
 fn covers(have: Want, need: Want) bool {
@@ -122,37 +146,91 @@ pub fn onNavigate(self: *App) void {
     if (self.props.map.count() > 20_000) clearMap(&self.props, self.gpa);
 }
 
-/// 第 `idx` 项在属性列 `kind` 里显示什么；还没读到就排队，先返回空。
-pub fn cellText(self: *App, kind: columns.Kind, idx: u32, buf: *[40]u16) []const u16 {
-    const a = self.list.items.items(.attrs)[idx];
-    if (a.DIRECTORY) return &.{};
-    var pb: [core.path.max_len + 1]u16 = undefined;
-    const full = self.fullPathZ(&pb, idx) orelse return &.{};
+/// 第 `idx` 项的缓存项；没有、过期（文件改过）或要的列变多了就排队去读。文件夹返回 null。
+fn ensure(self: *App, idx: u32, need: Want) ?*Entry {
     const s = self.list.items.slice();
+    if (s.items(.attrs)[idx].DIRECTORY) return null;
+    var pb: [core.path.max_len + 1]u16 = undefined;
+    const full = self.fullPathZ(&pb, idx) orelse return null;
     const mtime = s.items(.mtime)[idx];
     const size = s.items(.size)[idx];
-    const need = wanted(self);
-    if (self.props.map.getPtr(full)) |e| {
-        if (e.mtime == mtime and e.size == size and covers(e.want, need)) {
-            if (!e.done) return &.{};
-            return format(e.props, kind, buf);
-        }
-        // 文件改过或者要的列变多了：重读（结果回来前先显示旧的）
-        const old_done = e.done;
+    const gop = self.props.map.getOrPut(self.gpa, full) catch return null;
+    if (!gop.found_existing) {
+        gop.key_ptr.* = self.gpa.dupe(u16, full) catch {
+            self.props.map.removeByPtr(gop.key_ptr);
+            return null;
+        };
+        gop.value_ptr.* = .{ .mtime = mtime, .size = size, .want = need };
+        enqueue(self, full, need);
+        return gop.value_ptr;
+    }
+    const e = gop.value_ptr;
+    if (e.mtime != mtime or e.size != size or !covers(e.want, need)) {
+        // 结果回来前先显示旧的
         e.mtime = mtime;
         e.size = size;
         e.want = need;
-        e.done = false;
+        e.queued = true;
         enqueue(self, full, need);
-        return if (old_done) format(e.props, kind, buf) else &.{};
     }
-    const key = self.gpa.dupe(u16, full) catch return &.{};
-    self.props.map.put(self.gpa, key, .{ .mtime = mtime, .size = size, .want = need }) catch {
-        self.gpa.free(key);
-        return &.{};
-    };
-    enqueue(self, full, need);
-    return &.{};
+    return e;
+}
+
+/// 第 `idx` 项在属性列 `kind` 里显示什么；还没读到就排队，先返回空。
+pub fn cellText(self: *App, kind: columns.Kind, idx: u32, buf: *[40]u16) []const u16 {
+    const e = ensure(self, idx, wanted(self)) orelse return &.{};
+    return if (e.done) format(e.props, kind, buf) else &.{};
+}
+
+/// 按属性列排序要的值（和条目下标对应）。用完调 `free`。
+pub const SortVals = struct {
+    ext: core.entries.Ext = .{},
+    num: []u64 = &.{},
+    text: [][]const u16 = &.{},
+
+    pub fn free(v: SortVals, gpa: std.mem.Allocator) void {
+        gpa.free(v.num);
+        gpa.free(v.text);
+    }
+};
+
+/// 取所有条目的属性值（文字值借用缓存里的，排完之前别动缓存）。还没读到的排队去读，
+/// 记下 sort_wait，全部读完后 `onResults` 再重排一次。
+pub fn sortVals(self: *App) SortVals {
+    const kind = kindOfSort(self.sort_key) orelse return .{};
+    const n = self.list.len();
+    const need = wanted(self);
+    var v: SortVals = .{};
+    const numeric = kind == .dimensions or kind == .duration;
+    if (numeric) {
+        v.num = self.gpa.alloc(u64, n) catch return .{};
+        v.ext.num = v.num;
+    } else {
+        v.text = self.gpa.alloc([]const u16, n) catch return .{};
+        v.ext.text = v.text;
+    }
+    var missing = false;
+    for (0..n) |i| {
+        const idx: u32 = @intCast(i);
+        const e = ensure(self, idx, need);
+        const ready = if (e) |x| x.done and !x.queued else true; // 文件夹：没有值
+        if (!ready) missing = true;
+        const p: mediaprops.Props = if (e != null and ready) e.?.props else .{};
+        if (numeric) {
+            v.num[i] = switch (kind) {
+                .dimensions => if (p.size) |sz| std.math.mul(u64, sz.w, sz.h) catch core.entries.ext_missing - 1 else core.entries.ext_missing,
+                else => p.duration_ms orelse core.entries.ext_missing,
+            };
+        } else {
+            v.text[i] = (switch (kind) {
+                .authors => p.authors,
+                .title => p.title,
+                else => p.tags,
+            }) orelse &.{};
+        }
+    }
+    self.props.sort_wait = missing;
+    return v;
 }
 
 fn format(p: mediaprops.Props, kind: columns.Kind, buf: *[40]u16) []const u16 {
@@ -194,12 +272,14 @@ fn worker(s: *State, gpa: std.mem.Allocator, hwnd: win32.HWND) void {
             return;
         }
         const r = s.queue.pop().?; // 后进先出：先读刚露出来的行
+        s.inflight += 1;
         win32.ReleaseSRWLockExclusive(&s.lock);
 
         var props: mediaprops.Props = .{};
         mediaprops.read(gpa, r.path.ptr, r.path[r.name_off..], r.want, &props);
 
         win32.AcquireSRWLockExclusive(&s.lock);
+        s.inflight -= 1;
         s.results.append(gpa, .{ .path = r.path, .want = r.want, .props = props }) catch {
             gpa.free(r.path);
             props.deinit(gpa);
@@ -222,6 +302,7 @@ pub fn onResults(self: *App) void {
     var res = s.results;
     s.results = .empty;
     s.posted = false;
+    const idle = s.queue.items.len == 0 and s.inflight == 0;
     win32.ReleaseSRWLockExclusive(&s.lock);
     defer res.deinit(self.gpa);
     for (res.items) |*r| {
@@ -237,6 +318,8 @@ pub fn onResults(self: *App) void {
         e.props.deinit(self.gpa);
         e.props = r.props;
         e.done = true;
+        e.queued = false;
     }
+    if (idle and s.sort_wait and kindOfSort(self.sort_key) != null) return self.resort();
     self.invalidate();
 }

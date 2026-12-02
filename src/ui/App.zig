@@ -824,9 +824,11 @@ fn onScanDone(self: *App, r: *loader_mod.Result) void {
         r.dir_known = .{};
         self.status = .{ .ok = .{ .elapsed_ns = r.elapsed_ns, .sort_ns = r.sort_ns } };
         // 扫描期间用户可能改了排序方式
-        if (r.sort_key != self.sort_key or r.sort_dir != self.sort_dir)
-            self.list.sort(self.gpa, self.sort_key, self.sort_dir) catch {};
-        groupview.compute(self);
+        // 按属性列排的话扫描线程没有值，这里再排（顺带把没读过的排队去读）
+        if (r.sort_key != self.sort_key or r.sort_dir != self.sort_dir or entries.isExt(self.sort_key)) {
+            if (entries.isExt(self.sort_key)) propcols.onNavigate(self);
+            self.sortList() catch {};
+        } else groupview.compute(self);
     }
     self.resetSelection() catch {};
     propcols.onNavigate(self);
@@ -920,7 +922,11 @@ pub fn rememberView(self: *const App) void {
 
 /// 按当前排序方式排序，再按分组依据分组。
 pub fn sortList(self: *App) Allocator.Error!void {
-    try self.list.sort(self.gpa, self.sort_key, self.sort_dir);
+    if (entries.isExt(self.sort_key)) {
+        const v = propcols.sortVals(self);
+        defer v.free(self.gpa);
+        try self.list.sortWith(self.gpa, self.sort_key, self.sort_dir, v.ext);
+    } else try self.list.sort(self.gpa, self.sort_key, self.sort_dir);
     groupview.compute(self);
 }
 
@@ -3120,6 +3126,8 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .sort_created => self.setSort(.created),
         .sort_accessed => self.setSort(.accessed),
         .sort_attributes => self.setSort(.attributes),
+        .sort_dimensions => self.setSort(.dimensions),
+        .sort_duration => self.setSort(.duration),
         .group_none => self.setGroup(.none),
         .group_name => self.setGroup(.name),
         .group_modified => self.setGroup(.modified),
