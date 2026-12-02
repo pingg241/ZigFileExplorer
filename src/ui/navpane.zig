@@ -21,6 +21,7 @@ const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const dirscan = @import("../platform/win/dirscan.zig");
 const App = @import("App.zig");
+const drivesview = @import("drivesview.zig");
 const binview = @import("binview.zig");
 const quickaccess = @import("../platform/win/quickaccess.zig");
 const cloudroots = @import("../platform/win/cloudroots.zig");
@@ -71,6 +72,8 @@ pub const Pane = struct {
     libs: ?*const libraries.Libs = null,
     /// “显示所有文件夹”：多出用户文件夹、控制面板，树里列隐藏文件夹
     show_all: bool = false,
+    /// “隐藏空的驱动器”（文件夹选项）
+    hide_empty: bool = true,
 
     pub fn deinit(pane: *Pane, gpa: Allocator) void {
         for (pane.nodes.items) |n| freeNode(gpa, n);
@@ -149,6 +152,7 @@ pub const Pane = struct {
             const mask = win32.GetLogicalDrives();
             for (0..26) |l| {
                 if (mask & (@as(u32, 1) << @intCast(l)) == 0) continue;
+                if (drivesview.hiddenInNav(pane.hide_empty, @intCast(l))) continue;
                 const root = [_]u16{ 'A' + @as(u16, @intCast(l)), ':', '\\' };
                 var lbuf: [80]u16 = undefined;
                 try pane.add(gpa, at, .drive, depth, &root, driveLabel(&lbuf, root[0]));
@@ -403,7 +407,7 @@ pub fn top() f32 {
 }
 
 pub fn bottom(self: *const App) f32 {
-    return self.height - App.status_h;
+    return self.height - self.statusH();
 }
 
 fn maxScroll(self: *const App) f32 {

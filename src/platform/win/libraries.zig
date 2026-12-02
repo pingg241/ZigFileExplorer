@@ -68,7 +68,7 @@ pub fn picturesLibrary(libs: *const Libs) ?*const Lib {
     return null;
 }
 
-fn knownFolder(id: *const std.os.windows.GUID, buf: *[core.path.max_len]u16) ?[]const u16 {
+pub fn knownFolder(id: *const std.os.windows.GUID, buf: *[core.path.max_len]u16) ?[]const u16 {
     var raw: ?[*:0]u16 = null;
     if (win32.SHGetKnownFolderPath(id, 0, null, &raw) < 0) return null;
     defer win32.CoTaskMemFree(raw);

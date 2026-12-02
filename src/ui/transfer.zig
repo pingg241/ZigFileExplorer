@@ -280,7 +280,7 @@ fn visibleJob(self: *const App, job: *const App.CopyJob) bool {
 /// 卡片从下往上叠；`below` 是这张下面那些卡片（含间距）一共多高。
 fn cardRect(self: *const App, job: *const App.CopyJob, below: f32) d2d.RectF {
     const right = self.filesRight() - 16;
-    const bottom = self.height - App.status_h - 12 - below;
+    const bottom = self.height - self.statusH() - 12 - below;
     return .{ .left = right - card_w, .top = bottom - cardHeight(job), .right = right, .bottom = bottom };
 }
 

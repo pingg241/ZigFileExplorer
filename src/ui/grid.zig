@@ -276,7 +276,7 @@ const Cells = struct {
 
         defer if (self.view_opts.check_boxes and (selected or hovered)) App.drawCheck(p, pal, checkRect(self, r), selected);
         if (c.horiz) {
-            paintHoriz(self, p, c, r, idx, name, a, drives_view, ebuf, scale);
+            paintHoriz(self, p, c, r, idx, name, a, drives_view, ebuf, scale, hovered and self.view_opts.single_click);
             return;
         }
 
@@ -285,7 +285,7 @@ const Cells = struct {
         const iy = r.top + top_pad;
         const opacity: f32 = if (a.HIDDEN) 0.5 else 1;
         var drawn = false;
-        if (!drives_view and !a.DIRECTORY and self.icons_big.thumbWorth(name)) {
+        if (!drives_view and !a.DIRECTORY and !self.view_opts.icons_only and self.icons_big.thumbWorth(name)) {
             const folder = self.list.folder(idx);
             var dir_buf: [core.path.max_len]u16 = undefined;
             if (dirOf(&dir_buf, self.path.items, folder)) |dir| {
@@ -303,11 +303,13 @@ const Cells = struct {
         // ---- 文件名：居中，最多两行，放不下末尾省略号
         const t = iy + c.icon + text_gap;
         p.text(self.displayName(name, a), self.gfx.grid_text, .{ .left = r.left + 4, .top = t, .right = r.right - 4, .bottom = t + text_h }, self.nameColor(a));
+        // 单击打开：悬停时第一行文字下面画下划线（两行的名字只划第一行那么宽）
+        if (hovered and self.view_opts.single_click) self.underlineName(p, self.displayName(name, a), self.gfx.grid_text, r.left + 4, r.right - 4, t + 18, self.nameColor(a), true);
     }
 };
 
 /// 小图标 / 平铺：图标在左，文字在右。
-fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16, scale: f32) void {
+fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16, scale: f32, underline: bool) void {
     const pal = self.pal;
     const opacity: f32 = if (a.HIDDEN) 0.5 else 1;
     const ix = r.left + 8;
@@ -318,7 +320,7 @@ fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name:
         drawn = self.drawSystemIcon(p, self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf), ix - 2, cy, opacity);
     } else {
         const iy = cy - c.icon / 2;
-        if (!drives_view and !a.DIRECTORY and self.icons_big.thumbWorth(name)) {
+        if (!drives_view and !a.DIRECTORY and !self.view_opts.icons_only and self.icons_big.thumbWorth(name)) {
             var dir_buf: [core.path.max_len]u16 = undefined;
             if (dirOf(&dir_buf, self.path.items, self.list.folder(idx))) |dir| {
                 drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, .{ .kind = .thumb, .id = name, .dir = dir }, ix, iy, opacity);
@@ -336,11 +338,13 @@ fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name:
     if (self.view == .content) return paintContent(self, p, c, r, tx, idx, name, a, drives_view);
     if (self.view != .tiles) {
         p.text(self.displayName(name, a), self.gfx.text, .{ .left = tx, .top = r.top, .right = r.right - 6, .bottom = r.bottom }, color);
+        if (underline) self.underlineName(p, self.displayName(name, a), self.gfx.text, tx, r.right - 6, (r.top + r.bottom) / 2 + 8.5, color, false);
         return;
     }
     // 平铺：名称 / 类型 / 大小（文件夹和驱动器没有大小这一行）
     var t = r.top + (c.h - 3 * tile_line) / 2;
     p.text(self.displayName(name, a), self.gfx.text, .{ .left = tx, .top = t, .right = r.right - 6, .bottom = t + tile_line }, color);
+    if (underline) self.underlineName(p, self.displayName(name, a), self.gfx.text, tx, r.right - 6, t + tile_line / 2 + 8.5, color, false);
     t += tile_line;
     if (drives_view) {
         // 此电脑：容量条和“120 GB 可用，共 476 GB”（还没取到时只写类型）

@@ -29,6 +29,9 @@ const Slot = struct {
 
 var slots: [26]Slot = @splat(.{});
 var gen: u32 = 0;
+/// 没放介质的可移动盘 / 光驱（读卡器没插卡这类）：第 i 位是盘符 'A' + i。
+/// 开着“隐藏空的驱动器”（资源管理器默认开）时不列出来。
+var empty_mask: u32 = 0;
 
 const Msg = struct { gen: u32, letter: u8, info: ?volinfo.Info };
 
@@ -74,6 +77,14 @@ pub fn onMessage(self: *App, lp: win32.LPARAM) void {
         s.known = true;
     }
     setName(m.letter);
+    const bit = @as(u32, 1) << @intCast(m.letter);
+    const was_empty = empty_mask & bit != 0;
+    const now_empty = m.info == null and isRemovable(m.letter);
+    if (now_empty) empty_mask |= bit else empty_mask &= ~bit;
+    if (was_empty != now_empty and active(self) and self.view_opts.hide_empty_drives) {
+        self.resort();
+        return;
+    }
     if (active(self)) {
         const sz = self.list.items.items(.size);
         const mt = self.list.items.items(.mtime);
@@ -85,6 +96,30 @@ pub fn onMessage(self: *App, lp: win32.LPARAM) void {
         if (self.sort_key == .size or self.sort_key == .modified) self.resort();
     }
     self.invalidate();
+}
+
+/// 导航窗格“此电脑”下面也不列已知是空的盘（看过“此电脑”或展开时查过才知道）。
+pub fn hiddenInNav(hide_setting: bool, l: u8) bool {
+    return hide_setting and empty_mask & (@as(u32, 1) << @intCast(l)) != 0;
+}
+
+fn isRemovable(l: u8) bool {
+    const root = [_:0]u16{ 'A' + @as(u16, l), ':', '\\' };
+    const t = win32.GetDriveTypeW(&root);
+    return t == win32.DRIVE_REMOVABLE or t == win32.DRIVE_CDROM;
+}
+
+/// 排序之后调：开着“隐藏空的驱动器”时从显示顺序里去掉没放介质的盘。
+pub fn filterEmpty(self: *App) void {
+    if (!active(self) or !self.view_opts.hide_empty_drives or empty_mask == 0) return;
+    var w: usize = 0;
+    for (self.list.order.items) |idx| {
+        const l = letterOf(self.list.name(idx)) orelse continue;
+        if (empty_mask & (@as(u32, 1) << @intCast(l)) != 0) continue;
+        self.list.order.items[w] = idx;
+        w += 1;
+    }
+    self.list.order.shrinkRetainingCapacity(w);
 }
 
 /// “卷标 (C:)”；没有卷标（或还没取到）时用驱动器类型。

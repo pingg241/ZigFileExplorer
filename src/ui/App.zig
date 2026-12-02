@@ -40,6 +40,7 @@ const preview_mod = @import("preview.zig");
 const detailspane = @import("detailspane.zig");
 const undo_mod = @import("undo.zig");
 const palette_mod = @import("palette.zig");
+const folderopts_mod = @import("folderopts.zig");
 const recycle = @import("../platform/win/recycle.zig");
 const dragdrop = @import("../platform/win/dragdrop.zig");
 const binview = @import("binview.zig");
@@ -84,6 +85,19 @@ const header_h: f32 = 32;
 const row_h: f32 = 28;
 pub const row_height = row_h;
 pub const status_h: f32 = 28;
+
+/// 状态栏的高度：“显示状态栏”关掉时是 0（提示改成列表底部浮起的一条）。
+pub fn statusH(self: *const App) f32 {
+    return if (self.view_opts.status_bar) status_h else 0;
+}
+
+/// 状态栏开关这类改变布局的设置：滚动位置重新夹一下再重画。
+fn onLayoutChanged(self: *App) void {
+    self.clampScroll();
+    navpane.clampScroll(self);
+    preview_mod.sync(self);
+    self.invalidate();
+}
 const pad: f32 = 12;
 const icon_slot: f32 = 28;
 /// “项目复选框”打开时名称列前面多出来的一格
@@ -238,6 +252,7 @@ edit_kind: EditKind = .rename,
 prop_editing: ?detailspane.Editing = null,
 dp_hits: detailspane.Hits = .{},
 palette: palette_mod.State = .{},
+folderopts: folderopts_mod.State = .{},
 /// 搜索框下面的历史 / 建议
 suggest: searchsuggest.State = .{},
 /// 图库（后台在找图片和视频）
@@ -301,6 +316,8 @@ band: marquee.State = .{},
 type_names: typename.Cache = .{},
 /// 按下的是已选中的行（不带 Ctrl/Shift）：可能要拖动整组，松开时才改成只选它（资源管理器的行为）
 click_pending: ?u32 = null,
+/// 单击打开模式：在这一行按下了，松开时还在这一行（没拖出去）就打开它
+open_pending: ?u32 = null,
 /// 正在把自己的选中项拖出去（拖回自己身上时不能放到这些项和当前文件夹里）
 dragging_out: bool = false,
 /// 窗口的放置目标（拖入）
@@ -342,7 +359,8 @@ typeahead: [64]u16 = undefined,
 typeahead_len: usize = 0,
 typeahead_time: u32 = 0,
 
-pub fn create(gpa: Allocator, start_path: []const u16) !*App {
+/// `start_path` 为 null（没给命令行参数）时按 LaunchTo 打开主文件夹 / 此电脑 / 下载。
+pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
     const self = try gpa.create(App);
     errdefer gpa.destroy(self);
     self.* = .{ .gpa = gpa, .pal = theme.current() };
@@ -352,6 +370,13 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.pal = self.wantPalette();
     self.view_opts = settings_mod.readShell();
     entries.setVisibility(self.view_opts.visibility());
+    preview_mod.use_handlers.store(self.view_opts.preview_handlers, .monotonic);
+    var dl_buf: [core.path.max_len]u16 = undefined;
+    const start_path: []const u16 = start_path_in orelse switch (self.view_opts.launch_to) {
+        .this_pc => &.{},
+        .downloads => libraries.knownFolder(&win32.FOLDERID_Downloads, &dl_buf) orelse recentview.home_path,
+        .home, .onedrive => recentview.home_path,
+    };
     self.gfx = try Gfx.init();
     errdefer self.gfx.deinit();
     try self.nav.init(gpa);
@@ -365,6 +390,7 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.nav.setLibraries(gpa, &self.libs);
     self.nav.addNetwork(gpa);
     self.nav.setShowAll(gpa, self.view_opts.nav_all);
+    self.nav.hide_empty = self.view_opts.hide_empty_drives;
     try self.tabs.init(gpa);
 
     const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null) orelse return error.NoModule);
@@ -805,8 +831,7 @@ fn openSelected(self: *App) !void {
         buf[0] = name[0];
         buf[1] = ':';
         buf[2] = '\\';
-        try self.navigate(buf[0..3], .push);
-        return;
+        return self.openFolder(buf[0..3]);
     }
     if (zipview.active(self) and !attrs.DIRECTORY) return zipview.openEntry(self, idx);
     // 最近使用的文件：名字就是完整路径
@@ -816,7 +841,9 @@ fn openSelected(self: *App) !void {
         break :blk buf[0..name.len];
     } else try core.path.join(buf[0..core.path.max_len], self.path.items, name);
     // 文件夹，以及 .zip（和资源管理器一样当文件夹打开）
-    if (attrs.DIRECTORY or (core.filetype.isArchive(name) and !self.search.active)) {
+    if (attrs.DIRECTORY and !zipview.active(self)) {
+        try self.openFolder(full);
+    } else if (attrs.DIRECTORY or (core.filetype.isArchive(name) and !self.search.active)) {
         try self.navigate(full, .push);
     } else {
         buf[full.len] = 0;
@@ -824,6 +851,12 @@ fn openSelected(self: *App) !void {
         // 返回值 > 32 表示成功（shellapi.h 文档约定）
         _ = win32.ShellExecuteW(self.hwnd, null, z, null, null, win32.SW_SHOWNORMAL);
     }
+}
+
+/// 打开一个文件夹：平常在当前窗口进去；文件夹选项选了“在不同窗口中打开不同的文件夹”时开一个新窗口。
+fn openFolder(self: *App, full: []const u16) !void {
+    if (self.view_opts.new_window and !isVirtualPath(full)) return self.newWindowAt(full);
+    try self.navigate(full, .push);
 }
 
 pub fn openFocused(self: *App) void {
@@ -1003,6 +1036,7 @@ pub fn sortList(self: *App) Allocator.Error!void {
         defer v.free(self.gpa);
         try self.list.sortWith(self.gpa, self.sort_key, self.sort_dir, v.ext);
     } else try self.list.sort(self.gpa, self.sort_key, self.sort_dir);
+    drivesview.filterEmpty(self);
     colfilter.apply(self);
     groupview.compute(self);
 }
@@ -1023,7 +1057,8 @@ pub fn updateTitle(self: *App) void {
     var buf: [core.path.max_len + 16]u16 = undefined;
     const prefix = L("zfe — ");
     @memcpy(buf[0..prefix.len], prefix);
-    const p: []const u16 = if (self.path.items.len == 0) L("此电脑") else self.path.items;
+    // “在标题栏中显示完整路径”关着时和资源管理器一样只显示文件夹名
+    const p: []const u16 = if (self.path.items.len == 0) L("此电脑") else if (self.view_opts.full_path) self.path.items else history.label(self.path.items);
     const n = @min(p.len, buf.len - prefix.len - 1);
     @memcpy(buf[prefix.len..][0..n], p[0..n]);
     buf[prefix.len + n] = 0;
@@ -1096,7 +1131,7 @@ fn lineOf(self: *const App, row: u32) u32 {
 }
 
 pub fn listHeight(self: *const App) f32 {
-    return @max(0, self.height - self.listTop() - status_h);
+    return @max(0, self.height - self.listTop() - self.statusH());
 }
 
 pub fn contentRight(self: *const App) f32 {
@@ -1142,6 +1177,14 @@ fn onCheckBox(self: *const App, row: u32, x: f32, y: f32) bool {
     if (self.view == .details) return x >= self.listLeft() and x < self.listLeft() + pad + check_slot - 4;
     const r = grid.checkRect(self, grid.cellRect(self, row));
     return x >= r.left - 4 and x < r.right + 4 and y >= r.top - 4 and y < r.bottom + 4;
+}
+
+/// 单击打开模式下悬停的名字加下划线（资源管理器“通过单击打开项目（指向时加下划线）”）。
+pub fn underlineName(self: *App, p: Painter, s: []const u16, f: *dwrite.TextFormat, left: f32, right: f32, y: f32, color: d2d.ColorF, center: bool) void {
+    const w = @min(self.gfx.dw.measure(s, f), right - left);
+    if (w <= 0) return;
+    const x0 = if (center) (left + right - w) / 2 else left;
+    p.hline(x0, x0 + w, y, color);
 }
 
 /// 复选框：没勾是空心圆角框，勾上是强调色底加白勾（Win11 的样式）。
@@ -1271,7 +1314,7 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
         if (x >= pb.left and x < pb.right and y >= pb.top and y < pb.bottom) return .preview_toggle;
         return .none;
     }
-    if (y < self.height - status_h) {
+    if (y < self.height - self.statusH()) {
         const nw = self.nav.width;
         if (x >= nw - navpane.grip and x < nw + navpane.grip) return .splitter;
         if (x < nw) return navpane.hitTest(self, x, y);
@@ -1602,6 +1645,7 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
         if (@abs(x - a.x) * self.dpi / 96 > cx or @abs(y - a.y) * self.dpi / 96 > cy) {
             self.drag_arm = null;
             self.click_pending = null;
+            self.open_pending = null;
             _ = win32.ReleaseCapture();
             self.startDragOut(a.right);
         }
@@ -1691,6 +1735,10 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
             if (!shift and self.onCheckBox(row, x, y)) {
                 // 点复选框 = Ctrl+单击：只切换这一项，别的选择不动
                 self.clickRow(row, true, false);
+            } else if (!ctrl and !shift and self.view_opts.single_click) {
+                // 单击打开：按下时选中，松开时打开（中间拖出去了就是拖放，不打开）
+                self.clickRow(row, false, false);
+                self.open_pending = row;
             } else if (!ctrl and !shift and self.selected.isSet(self.rowIdx(row))) {
                 self.focus = row;
                 self.click_pending = row;
@@ -1764,6 +1812,15 @@ fn onMouseUp(self: *App, x: f32, y: f32) void {
     if (self.click_pending) |row| {
         self.click_pending = null;
         if (row < self.rowCount()) self.clickRow(row, false, false);
+    }
+    if (self.open_pending) |row| {
+        self.open_pending = null;
+        const now = self.hitTest(x, y);
+        if (now == .row and now.row == row and row < self.rowCount()) {
+            _ = win32.ReleaseCapture();
+            self.openSelected() catch |e| self.report(e);
+            return;
+        }
     }
     _ = tabs_mod.dropOut(self, y);
     defer {
@@ -1864,6 +1921,8 @@ const WM_RENAME_END = win32.WM_APP + 4;
 const WM_COPY_DONE = win32.WM_APP + 5;
 pub const timer_refresh: usize = 1;
 const timer_progress: usize = 2;
+/// 没有状态栏时浮起来的提示几秒后消失
+const timer_notice: usize = 12;
 /// 目录变化通知合并窗口：批量复制时一秒钟可能有几千条通知，合并成一次重扫。
 pub const refresh_debounce_ms = 150;
 
@@ -1875,6 +1934,7 @@ pub fn setNotice(self: *App, comptime fmt: []const u8, args: anytype, is_error: 
     const n = std.unicode.utf8ToUtf16Le(w, s) catch 0;
     self.notice.shrinkRetainingCapacity(n);
     self.notice_is_error = is_error;
+    if (!self.view_opts.status_bar) _ = win32.SetTimer(self.hwnd, timer_notice, if (is_error) 8000 else 4000, null);
     self.invalidate();
 }
 
@@ -3343,6 +3403,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .compress_tar_gz => zipview.compressSelection(self, .tar_gz),
         .compress_7z => zipview.compressSelection(self, .sevenz),
         .gallery => try self.navigate(galleryview.path, .push),
+        .folder_options => folderopts_mod.open(self),
         .clear_search_history => searchsuggest.clearAll(self),
         .new_library => {
             if (!libview.active(self) or libview.inLibrary(self)) try self.navigate(libview.root, .push);
@@ -3368,25 +3429,66 @@ fn setTheme(self: *App, m: settings_mod.ThemeMode) void {
 }
 
 fn setShell(self: *App, which: settings_mod.Which, on: bool) void {
-    settings_mod.writeShell(which, on);
-    self.onShellMaybeChanged();
-    // 读回来确认（组策略可能不让改）
-    const now = switch (which) {
-        .hidden => self.view_opts.show_hidden,
-        .protected => self.view_opts.show_protected,
-        .ext => self.view_opts.show_ext,
-        .check_boxes => self.view_opts.check_boxes,
-        .comp_color => self.view_opts.comp_color,
-    };
-    const what = switch (which) {
+    self.setOption(which, on);
+}
+
+fn optionLabel(which: settings_mod.Which) []const u8 {
+    return switch (which) {
         .hidden => "隐藏的项目",
         .protected => "受保护的操作系统文件",
         .ext => "文件扩展名",
         .check_boxes => "项目复选框",
         .comp_color => "彩色的压缩 / 加密文件名",
+        .info_tip => "提示信息",
+        .single_click => "单击打开项目",
+        .icons_only => "只显示图标、不显示缩略图",
+        .status_bar => "状态栏",
+        .confirm_delete => "删除确认",
+        .new_window => "在不同窗口中打开文件夹",
+        .full_path => "标题栏里的完整路径",
+        .nav_expand => "导航窗格展开到打开的文件夹",
+        .nav_all => "导航窗格里的所有文件夹",
+        .hide_empty_drives => "隐藏空的驱动器",
+        .preview_handlers => "预览窗格里的预览处理程序",
+        .show_recent => "最近使用的文件",
+        .show_frequent => "常用文件夹",
     };
-    if (now != on) return self.setNotice("没能更改“{s}”的设置（可能被组策略锁定）", .{what}, true);
-    self.setNotice("{s}{s}（资源管理器里也一样）", .{ if (on) "显示" else "不显示", what }, false);
+}
+
+/// 改一项文件夹选项（同时改了资源管理器的这项设置），读回来确认，再让界面跟上。
+pub fn setOption(self: *App, which: settings_mod.Which, on: bool) void {
+    settings_mod.writeShell(which, on);
+    self.onShellMaybeChanged();
+    // 读回来确认（组策略可能不让改）
+    if (settings_mod.get(self.view_opts, which) != on) return self.setNotice("没能更改“{s}”的设置（可能被组策略锁定）", .{optionLabel(which)}, true);
+    const what = optionLabel(which);
+    switch (which) {
+        .nav_expand => if (on) self.revealInNav(),
+        else => {},
+    }
+    self.setNotice("{s}：{s}（资源管理器里也一样）", .{ what, if (on) "开" else "关" }, false);
+}
+
+pub fn setLaunchTo(self: *App, v: settings_mod.LaunchTo) void {
+    settings_mod.writeLaunchTo(v);
+    self.onShellMaybeChanged();
+    self.setNotice("打开 zfe 时打开：{s}", .{switch (v) {
+        .home, .onedrive => "主文件夹",
+        .this_pc => "此电脑",
+        .downloads => "下载",
+    }}, false);
+}
+
+/// “还原为默认值”：资源管理器装好时的样子。
+pub fn restoreFolderOptions(self: *App) void {
+    const d: settings_mod.Shell = settings_mod.defaults;
+    inline for (comptime std.enums.values(settings_mod.Which)) |w| {
+        const want = settings_mod.get(d, w);
+        if (settings_mod.get(self.view_opts, w) != want) settings_mod.writeShell(w, want);
+    }
+    if (self.view_opts.launch_to != d.launch_to) settings_mod.writeLaunchTo(d.launch_to);
+    self.onShellMaybeChanged();
+    self.setNotice("文件夹选项已还原为默认值", .{}, false);
 }
 
 /// 导航窗格展开到当前文件夹并滚到它（Ctrl+Shift+E；开了“展开到打开的文件夹”时每次换文件夹都做）。
@@ -3411,7 +3513,17 @@ fn onShellMaybeChanged(self: *App) void {
         navpane.clampScroll(self);
         self.invalidate();
     }
-    if (s.show_ext != old.show_ext or s.check_boxes != old.check_boxes or s.comp_color != old.comp_color) self.invalidate();
+    if (s.show_ext != old.show_ext or s.check_boxes != old.check_boxes or s.comp_color != old.comp_color or s.single_click != old.single_click) self.invalidate();
+    if (s.full_path != old.full_path) self.updateTitle();
+    self.nav.hide_empty = s.hide_empty_drives;
+    if (s.status_bar != old.status_bar) self.onLayoutChanged();
+    if (s.icons_only != old.icons_only) self.invalidate();
+    if (s.preview_handlers != old.preview_handlers) preview_mod.reload(self);
+    // 这几项决定列出哪些东西：当前正好在相关的地方就重新列一遍
+    if (s.hide_empty_drives != old.hide_empty_drives and self.path.items.len == 0) self.resort();
+    if (s.show_recent != old.show_recent and recentview.isHomePath(self.path.items)) self.refresh() catch |e| self.report(e);
+    // 常用文件夹在不在快速访问文件夹里由系统按这个设置决定：重读一遍快速访问（读完会刷新主文件夹）
+    if (s.show_frequent != old.show_frequent) quickpins.refresh(self, true);
     if (s.show_hidden == old.show_hidden and s.show_protected == old.show_protected) return;
     entries.setVisibility(s.visibility());
     self.refilter();
@@ -3623,6 +3735,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
     if (ptr == 0) return win32.DefWindowProcW(hwnd, msg, wp, lp);
     const self: *App = @ptrFromInt(@as(usize, @bitCast(ptr)));
     if (transfer.onMessage(self, msg, wp, lp)) return 0;
+    if (folderopts_mod.onMessage(self, msg, wp, lp)) return 0;
 
     switch (msg) {
         win32.WM_PAINT => {
@@ -3743,6 +3856,12 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
                 self.invalidate();
             } else if (wp == searchbox.timer_debounce) {
                 searchbox.onDebounce(self);
+            } else if (wp == timer_notice) {
+                _ = win32.KillTimer(hwnd, timer_notice);
+                if (!self.view_opts.status_bar) {
+                    self.notice.clearRetainingCapacity();
+                    self.invalidate();
+                }
             }
             return 0;
         },
@@ -3829,7 +3948,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         win32.WM_LBUTTONDBLCLK => {
             const hit = self.hitTest(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
             switch (hit) {
-                .row => |row| {
+                // 单击打开模式下按下那一下已经打开了，双击的第二下不再打开一次
+                .row => |row| if (!self.view_opts.single_click) {
                     self.selectOnly(row);
                     self.openSelected() catch |e| self.report(e);
                 },
@@ -3908,6 +4028,11 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         win32.WM_SETCURSOR => {
             if (win32.loword(lp) == win32.HTCLIENT and (self.nav.drag != null or self.split.drag != null or self.preview.drag != null or self.col_drag != null or self.currentHit() == .header_split or self.currentHit() == .splitter or self.currentHit() == .pane_split or self.currentHit() == .preview_split)) {
                 _ = win32.SetCursor(win32.LoadCursorW(null, win32.IDC_SIZEWE));
+                return 1;
+            }
+            // 单击打开：指向项目时是手形（和链接一样）
+            if (win32.loword(lp) == win32.HTCLIENT and self.view_opts.single_click and self.currentHit() == .row and !self.folderopts.open) {
+                _ = win32.SetCursor(win32.LoadCursorW(null, win32.IDC_HAND));
                 return 1;
             }
         },
@@ -4172,6 +4297,7 @@ fn paint(self: *App) void {
     palette_mod.paint(self, p);
     searchsuggest.paint(self, p);
     transfer.paint(self, p);
+    folderopts_mod.paint(self, p);
     infotip.paint(self, p);
     tabs_mod.paintTear(self, p);
 
@@ -4428,6 +4554,7 @@ const DetailRows = struct {
         } else {
             p.text(self.displayName(name, a), self.gfx.text, .{ .left = name_left, .top = y, .right = nr - 8, .bottom = y + row_h }, text_color);
         }
+        if (hovered and self.view_opts.single_click) self.underlineName(p, self.displayName(name, a), self.gfx.text, name_left, if (self.splitNameColumn()) name_left + (nr - name_left) * 0.55 - 8 else nr - 8, y + row_h / 2 + 8.5, text_color, false);
         for (self.columns.slice(), 0..) |col, ci| {
             const r = self.colRect(ci);
             if (r.left >= cr) break;
@@ -4561,6 +4688,19 @@ pub fn paintScrollbar(self: *App, p: Painter, hit: Hit) void {
 
 fn paintStatus(self: *App, p: Painter) void {
     const pal = self.pal;
+    if (!self.view_opts.status_bar) {
+        // 没有状态栏：有提示（出错、操作结果）时在列表底部中间浮起一条，像系统的“吐司”
+        if (self.notice.items.len == 0 and self.status != .failed) return;
+        var nb: [512]u16 = undefined;
+        const msg = if (self.notice.items.len > 0) self.notice.items else self.statusText(&nb);
+        const w = @min(self.width - 48, 640);
+        const r: d2d.RectF = .{ .left = (self.width - w) / 2, .top = self.height - 48, .right = (self.width + w) / 2, .bottom = self.height - 16 };
+        p.fillRound(r, 6, pal.toolbar);
+        p.strokeRound(insetRect(r, 0.5), 6, pal.line, 1);
+        const is_err = self.status == .failed or self.notice_is_error;
+        p.text(msg, self.gfx.text, .{ .left = r.left + 12, .top = r.top, .right = r.right - 12, .bottom = r.bottom }, if (is_err) pal.err else pal.text);
+        return;
+    }
     const sy = self.height - status_h;
     p.fill(.{ .left = 0, .top = sy, .right = self.width, .bottom = self.height }, pal.content);
     p.hline(0, self.width, sy + 0.5, pal.line);

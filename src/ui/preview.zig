@@ -149,7 +149,7 @@ pub fn paneWidth(self: *const App) f32 {
 }
 
 pub fn rect(self: *const App) d2d.RectF {
-    return .{ .left = self.width - paneWidth(self), .top = App.chrome_h, .right = self.width, .bottom = self.height - App.status_h };
+    return .{ .left = self.width - paneWidth(self), .top = App.chrome_h, .right = self.width, .bottom = self.height - self.statusH() };
 }
 
 pub fn hitTest(self: *const App, x: f32) ?App.Hit {
@@ -327,6 +327,18 @@ fn load(job: *const Job) Content {
     return loadPath(job.gpa, job.path, job.dir, job.px);
 }
 
+/// “在预览窗格中显示预览处理程序”（文件夹选项）：关掉时 PDF、Office 这些只显示缩略图或图标。
+/// 后台线程读，界面线程改。
+pub var use_handlers: std.atomic.Value(bool) = .init(true);
+
+/// 设置变了：丢掉当前预览，按新设置重取。
+pub fn reload(self: *App) void {
+    use_handlers.store(self.view_opts.preview_handlers, .monotonic);
+    self.preview.reset(self.gpa);
+    sync(self);
+    self.invalidate();
+}
+
 /// 预览一个文件（后台线程，需要已初始化 COM）。基准里也直接调用它。
 pub fn loadPath(gpa: std.mem.Allocator, path: [:0]const u16, dir: bool, px: i32) Content {
     var dc: ?win32.HDC = null;
@@ -340,7 +352,7 @@ pub fn loadPath(gpa: std.mem.Allocator, path: [:0]const u16, dir: bool, px: i32)
     const media = kind == .image or kind == .video or kind == .audio;
     if (media) if (thumbOf(gpa, &dc, path, px)) |c| return c;
     if (!media) if (textOf(gpa, path)) |c| return c;
-    if (prevhost.clsidFor(path)) |clsid| return .{ .handler = clsid };
+    if (use_handlers.load(.monotonic)) if (prevhost.clsidFor(path)) |clsid| return .{ .handler = clsid };
     if (!media) if (thumbOf(gpa, &dc, path, px)) |c| return c;
     return iconOf(gpa, &dc, path);
 }

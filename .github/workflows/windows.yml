@@ -127,7 +127,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络
+      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络、文件夹选项
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -142,8 +142,10 @@ jobs:
               $small = New-Object System.Drawing.Bitmap $bmp, ([int]($b.Width / 2)), ([int]($b.Height / 2))
               $ms = New-Object System.IO.MemoryStream
               $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+              # 日志里一行太长会被丢掉：切成 2000 字一行
+              $b64 = [Convert]::ToBase64String($ms.ToArray())
               "----- e2e-fail.jpg base64 -----"
-              [Convert]::ToBase64String($ms.ToArray())
+              for ($o = 0; $o -lt $b64.Length; $o += 2000) { $b64.Substring($o, [Math]::Min(2000, $b64.Length - $o)) }
               "----- end -----"
             }
           }
@@ -1552,9 +1554,15 @@ jobs:
           # 分级在标题、作者、标记下面；第 4 颗星 = 75
           $yStar = [int]($origin.Y + ($rowsTop + 22 * ($titleRow + 3) + 11) * $scale)
           $xStar = [int]($origin.X + ($paneL + 16 + 84 + 3 * 20 + 10) * $scale)
-          MoveTo $xStar $yStar
-          [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
-          [Zfe.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+          Snap "e2e-props-before-star"
+          # 写完标题后窗格会重读属性，读回来之前那几行（连同星星）暂时不在：点了没反应就过一会儿再点；
+          # 已经是 4 星了就不再点（再点同一颗是清掉分级）
+          for ($try = 0; $try -lt 4 -and [int](PhotoProp 'System.Rating') -ne 75; $try++) {
+            MoveTo $xStar $yStar
+            [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+            [Zfe.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+            for ($w = 0; $w -lt 20 -and [int](PhotoProp 'System.Rating') -ne 75; $w++) { Start-Sleep -Milliseconds 150 }
+          }
           WaitFor { [int](PhotoProp 'System.Rating') -eq 75 } '详细信息窗格里点第 4 颗星（System.Rating = 75）'
           Start-Sleep -Milliseconds 800
           Snap "e2e-props-edited"
@@ -1714,6 +1722,56 @@ jobs:
           Snap "e2e-network"
           if ($p.HasExited) { throw "zfe.exe 打开「网络」后退出，代码 $($p.ExitCode)" }
           "✓ 网络视图"
+
+          # 文件夹选项：命令面板打开面板，用键盘改“打开 zfe 时打开”“单击打开”“标题栏完整路径”“状态栏”，
+          # 从资源管理器那边读回来（LaunchTo 注册表值、Shell.Application.GetSetting），最后改回去
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait("$root{ENTER}")
+          Start-Sleep -Milliseconds 1000
+          $advKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+          $shellOpt = New-Object -ComObject Shell.Application
+          $p.Refresh(); $titleBefore = $p.MainWindowTitle
+          "文件夹选项之前：标题 $titleBefore，LaunchTo = $((Get-ItemProperty $advKey -ErrorAction SilentlyContinue).LaunchTo)，双击打开 = $($shellOpt.GetSetting(0x80))"
+          function OpenFolderOptions {
+            [System.Windows.Forms.SendKeys]::SendWait('^+p')
+            Start-Sleep -Milliseconds 500
+            [System.Windows.Forms.SendKeys]::SendWait('folder options')
+            Start-Sleep -Milliseconds 300
+            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+            Start-Sleep -Milliseconds 600
+          }
+          OpenFolderOptions
+          Snap "e2e-folder-options"
+          # 第 2 项：此电脑
+          [System.Windows.Forms.SendKeys]::SendWait('{DOWN} ')
+          WaitFor { (Get-ItemProperty $advKey -ErrorAction SilentlyContinue).LaunchTo -eq 1 } '文件夹选项：打开时打开“此电脑”（资源管理器的 LaunchTo 读回来是 1）'
+          # 第 6 项：通过单击打开项目
+          [System.Windows.Forms.SendKeys]::SendWait('{DOWN 4} ')
+          WaitFor { -not $shellOpt.GetSetting(0x80) } '文件夹选项：通过单击打开项目（Shell 读回来不再是双击打开）'
+          # 第 11 项：在标题栏中显示完整路径（切换后标题变了）
+          [System.Windows.Forms.SendKeys]::SendWait('{DOWN 5} ')
+          WaitFor { $p.Refresh(); $p.MainWindowTitle -ne $titleBefore } '文件夹选项：切换“在标题栏中显示完整路径”后标题跟着变'
+          $p.Refresh(); "标题：$titleBefore → $($p.MainWindowTitle)"
+          # 第 12 项：显示状态栏（关掉截一张，再打开）
+          [System.Windows.Forms.SendKeys]::SendWait('{DOWN} ')
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-folder-options-no-statusbar"
+          [System.Windows.Forms.SendKeys]::SendWait(' ')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 300
+          Snap "e2e-single-click"
+          if ($p.HasExited) { throw "zfe.exe 改文件夹选项后退出，代码 $($p.ExitCode)" }
+          # 改回去：主文件夹、双击打开、标题栏完整路径
+          OpenFolderOptions
+          [System.Windows.Forms.SendKeys]::SendWait(' ')
+          [System.Windows.Forms.SendKeys]::SendWait('{DOWN 6} ')
+          [System.Windows.Forms.SendKeys]::SendWait('{DOWN 4} ')
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          WaitFor { (Get-ItemProperty $advKey -ErrorAction SilentlyContinue).LaunchTo -eq 2 -and $shellOpt.GetSetting(0x80) } '文件夹选项改回：打开主文件夹、双击打开'
+          WaitFor { $p.Refresh(); $p.MainWindowTitle -eq $titleBefore } '文件夹选项改回：标题和原来一样'
+          "✓ 文件夹选项（和资源管理器共用设置）"
           if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }
           Stop-Process -Id $p.Id
 

@@ -36,22 +36,59 @@ const SHELLSTATEW = extern struct {
 comptime {
     std.debug.assert(@sizeOf(SHELLSTATEW) == 32);
 }
-// 位域顺序（shlobj.h）：fShowAllObjects 第 0 位，fShowExtensions 第 1 位，…，fShowSuperHidden 第 15 位
+// 位域顺序（shlobj.h）：fShowAllObjects 0, fShowExtensions 1, fNoConfirmRecycle 2, fShowSysFiles 3,
+// fShowCompColor 4, fDoubleClickInWebView 5, …, fShowInfoTip 11, …, fShowSuperHidden 15
 const bit_all_objects: u32 = 1 << 0;
 const bit_extensions: u32 = 1 << 1;
+const bit_no_confirm_recycle: u32 = 1 << 2;
 const bit_comp_color: u32 = 1 << 4; // fShowCompColor
+const bit_double_click: u32 = 1 << 5; // fDoubleClickInWebView：TRUE 双击打开，FALSE 单击打开
 const bit_info_tip: u32 = 1 << 11; // fShowInfoTip
 const bit_super_hidden: u32 = 1 << 15;
-// 第二个位域：fSepProcess、fStartPanelOn、fShowStartPage 之后第 3 位是 fAutoCheckSelect
+// 第二个位域：fSepProcess 0, fStartPanelOn 1, fShowStartPage 2, fAutoCheckSelect 3, fIconsOnly 4,
+// fShowTypeOverlay 5, fShowStatusBar 6
 const bit2_auto_check_select: u32 = 1 << 3;
+const bit2_icons_only: u32 = 1 << 4;
+const bit2_status_bar: u32 = 1 << 6;
 const SSF_SHOWALLOBJECTS: u32 = 0x00000001;
 const SSF_SHOWEXTENSIONS: u32 = 0x00000002;
 const SSF_SHOWCOMPCOLOR: u32 = 0x00000008;
+const SSF_DOUBLECLICKINWEBVIEW: u32 = 0x00000080;
 const SSF_SHOWINFOTIP: u32 = 0x00002000;
+const SSF_NOCONFIRMRECYCLE: u32 = 0x00008000;
 const SSF_SHOWSUPERHIDDEN: u32 = 0x00040000;
 const SSF_AUTOCHECKSELECT: u32 = 0x00800000;
+const SSF_ICONSONLY: u32 = 0x01000000;
+const SSF_SHOWSTATUSBAR: u32 = 0x04000000;
 
 extern "shell32" fn SHGetSetSettings(*SHELLSTATEW, u32, i32) callconv(.winapi) void;
+
+/// CABINETSTATE（shlobj.h）：两个 WORD，然后一个 32 位位域（fFullPathTitle 第 0 位 … fNewWindowMode 第 5 位），
+/// 最后 fMenuEnumFilter。ReadCabinetState / WriteCabinetState 读写，资源管理器“文件夹选项”改的就是它。
+/// https://learn.microsoft.com/windows/win32/api/shlobj_core/ns-shlobj_core-cabinetstate
+const CABINETSTATE = extern struct {
+    cLength: u16 = @sizeOf(CABINETSTATE),
+    nVersion: u16 = 2, // CABINETSTATE_VERSION
+    flags: u32 = 0,
+    fMenuEnumFilter: u32 = 0,
+};
+comptime {
+    std.debug.assert(@sizeOf(CABINETSTATE) == 12);
+}
+const cab_full_path: u32 = 1 << 0; // fFullPathTitle
+const cab_new_window: u32 = 1 << 5; // fNewWindowMode
+extern "shell32" fn ReadCabinetState(*CABINETSTATE, c_int) callconv(.winapi) win32.BOOL;
+extern "shell32" fn WriteCabinetState(*CABINETSTATE) callconv(.winapi) win32.BOOL;
+
+fn readCabinet() CABINETSTATE {
+    var cs: CABINETSTATE = .{};
+    _ = ReadCabinetState(&cs, @sizeOf(CABINETSTATE));
+    return cs;
+}
+
+/// “打开文件资源管理器时打开”：Explorer\Advanced 的 LaunchTo（DWORD）。
+/// 2 = 主文件夹（快速访问，默认），1 = 此电脑，3 = 下载，4 = OneDrive（Windows 11 22593 起）。
+pub const LaunchTo = enum(u32) { this_pc = 1, home = 2, downloads = 3, onedrive = 4 };
 
 pub const Shell = struct {
     show_hidden: bool = true,
@@ -69,15 +106,65 @@ pub const Shell = struct {
     /// 导航窗格“显示所有文件夹”：同一个键下的 NavPaneShowAllFolders（DWORD，默认 0）。
     /// 打开后多出用户文件夹、控制面板，文件夹树里也列隐藏文件夹（按“隐藏的项目”设置）。
     nav_all: bool = false,
+    /// “通过单击打开项目（指向时选定）”：fDoubleClickInWebView 为假
+    single_click: bool = false,
+    /// “在不同窗口中打开不同的文件夹”（CABINETSTATE.fNewWindowMode）
+    new_window: bool = false,
+    /// “在标题栏中显示完整路径”（CABINETSTATE.fFullPathTitle）
+    full_path: bool = true,
+    /// “始终显示图标，从不显示缩略图”（fIconsOnly）
+    icons_only: bool = false,
+    /// “显示状态栏”（fShowStatusBar）
+    status_bar: bool = true,
+    /// 移到回收站前确认（回收站属性里的“显示删除确认对话框”，fNoConfirmRecycle 为假）
+    confirm_delete: bool = false,
+    /// “隐藏空的驱动器”：Advanced\HideDrivesWithNoMedia（读卡器没插卡这类；资源管理器默认隐藏）
+    hide_empty_drives: bool = true,
+    /// “在预览窗格中显示预览处理程序”：Advanced\ShowPreviewHandlers（默认 1）
+    preview_handlers: bool = true,
+    /// 隐私：“显示最近使用的文件”：Explorer\ShowRecent（默认 1）
+    show_recent: bool = true,
+    /// 隐私：“显示常用文件夹”：Explorer\ShowFrequent（默认 1）
+    show_frequent: bool = true,
+    launch_to: LaunchTo = .home,
 
     pub fn visibility(s: Shell) core.entries.Visibility {
         return .{ .hide_hidden = !s.show_hidden, .hide_protected = !s.show_protected };
     }
 };
 
+/// 资源管理器装好时的样子（“还原为默认值”）：隐藏的项目、扩展名、受保护的系统文件都不显示，
+/// 双击打开、同一窗口、标题栏不显示完整路径、显示状态栏和提示信息、隐藏空驱动器、隐私两项都显示、启动到主文件夹。
+pub const defaults: Shell = .{
+    .show_hidden = false,
+    .show_protected = false,
+    .show_ext = false,
+    .check_boxes = false,
+    .comp_color = false,
+    .info_tip = true,
+    .nav_expand = false,
+    .nav_all = false,
+    .single_click = false,
+    .new_window = false,
+    .full_path = false,
+    .icons_only = false,
+    .status_bar = true,
+    .confirm_delete = false,
+    .hide_empty_drives = true,
+    .preview_handlers = true,
+    .show_recent = true,
+    .show_frequent = true,
+    .launch_to = .home,
+};
+
+const all_ssf = SSF_SHOWALLOBJECTS | SSF_SHOWEXTENSIONS | SSF_SHOWSUPERHIDDEN | SSF_AUTOCHECKSELECT | SSF_SHOWCOMPCOLOR | SSF_SHOWINFOTIP |
+    SSF_DOUBLECLICKINWEBVIEW | SSF_ICONSONLY | SSF_SHOWSTATUSBAR | SSF_NOCONFIRMRECYCLE;
+
 pub fn readShell() Shell {
     var ss: SHELLSTATEW = .{};
-    SHGetSetSettings(&ss, SSF_SHOWALLOBJECTS | SSF_SHOWEXTENSIONS | SSF_SHOWSUPERHIDDEN | SSF_AUTOCHECKSELECT | SSF_SHOWCOMPCOLOR | SSF_SHOWINFOTIP, 0);
+    SHGetSetSettings(&ss, all_ssf, 0);
+    const cs = readCabinet();
+    const lt = win32.readUserDword(adv_key, L("LaunchTo")) orelse 2;
     return .{
         .show_hidden = ss.flags & bit_all_objects != 0,
         .show_protected = ss.flags & bit_super_hidden != 0,
@@ -85,42 +172,116 @@ pub fn readShell() Shell {
         .check_boxes = ss.flags2 & bit2_auto_check_select != 0,
         .comp_color = ss.flags & bit_comp_color != 0,
         .info_tip = ss.flags & bit_info_tip != 0,
+        .single_click = ss.flags & bit_double_click == 0,
+        .icons_only = ss.flags2 & bit2_icons_only != 0,
+        .status_bar = ss.flags2 & bit2_status_bar != 0,
+        .confirm_delete = ss.flags & bit_no_confirm_recycle == 0,
+        .new_window = cs.flags & cab_new_window != 0,
+        .full_path = cs.flags & cab_full_path != 0,
         .nav_expand = (win32.readUserDword(adv_key, L("NavPaneExpandToCurrentFolder")) orelse 0) != 0,
         .nav_all = (win32.readUserDword(adv_key, L("NavPaneShowAllFolders")) orelse 0) != 0,
+        .hide_empty_drives = (win32.readUserDword(adv_key, L("HideDrivesWithNoMedia")) orelse 1) != 0,
+        .preview_handlers = (win32.readUserDword(adv_key, L("ShowPreviewHandlers")) orelse 1) != 0,
+        .show_recent = (win32.readUserDword(explorer_key, L("ShowRecent")) orelse 1) != 0,
+        .show_frequent = (win32.readUserDword(explorer_key, L("ShowFrequent")) orelse 1) != 0,
+        .launch_to = std.enums.fromInt(LaunchTo, lt) orelse .home,
     };
 }
 
 const adv_key = L("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+const explorer_key = L("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer");
+
+fn writeDword(key: [*:0]const u16, name: [*:0]const u16, v: u32) void {
+    _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, key, name, win32.REG_DWORD, &v, @sizeOf(u32));
+}
 
 /// 改“展开到打开的文件夹”（和资源管理器同一个值）。
 pub fn writeNavExpand(on: bool) void {
-    const v: u32 = @intFromBool(on);
-    _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, adv_key, L("NavPaneExpandToCurrentFolder"), win32.REG_DWORD, &v, @sizeOf(u32));
+    writeDword(adv_key, L("NavPaneExpandToCurrentFolder"), @intFromBool(on));
 }
 
 /// 改“显示所有文件夹”（和资源管理器同一个值）。
 pub fn writeNavAll(on: bool) void {
-    const v: u32 = @intFromBool(on);
-    _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, adv_key, L("NavPaneShowAllFolders"), win32.REG_DWORD, &v, @sizeOf(u32));
+    writeDword(adv_key, L("NavPaneShowAllFolders"), @intFromBool(on));
 }
 
-pub const Which = enum { hidden, protected, ext, check_boxes, comp_color };
+pub fn writeLaunchTo(v: LaunchTo) void {
+    writeDword(adv_key, L("LaunchTo"), @backingInt(v));
+}
+
+pub const Which = enum {
+    hidden,
+    protected,
+    ext,
+    check_boxes,
+    comp_color,
+    info_tip,
+    single_click,
+    icons_only,
+    status_bar,
+    confirm_delete,
+    new_window,
+    full_path,
+    nav_expand,
+    nav_all,
+    hide_empty_drives,
+    preview_handlers,
+    show_recent,
+    show_frequent,
+};
+
+pub fn get(s: Shell, which: Which) bool {
+    return switch (which) {
+        .hidden => s.show_hidden,
+        .protected => s.show_protected,
+        .ext => s.show_ext,
+        inline else => |w| @field(s, @tagName(w)),
+    };
+}
 
 /// 改一项（同时改了资源管理器的这项设置）。
 pub fn writeShell(which: Which, on: bool) void {
-    var ss: SHELLSTATEW = .{};
-    if (which == .check_boxes) {
-        if (on) ss.flags2 |= bit2_auto_check_select;
-        return SHGetSetSettings(&ss, SSF_AUTOCHECKSELECT, 1);
+    switch (which) {
+        .nav_expand => return writeNavExpand(on),
+        .nav_all => return writeNavAll(on),
+        .hide_empty_drives => return writeDword(adv_key, L("HideDrivesWithNoMedia"), @intFromBool(on)),
+        .preview_handlers => return writeDword(adv_key, L("ShowPreviewHandlers"), @intFromBool(on)),
+        .show_recent => return writeDword(explorer_key, L("ShowRecent"), @intFromBool(on)),
+        .show_frequent => return writeDword(explorer_key, L("ShowFrequent"), @intFromBool(on)),
+        .new_window, .full_path => {
+            var cs = readCabinet();
+            const bit = if (which == .new_window) cab_new_window else cab_full_path;
+            if (on) cs.flags |= bit else cs.flags &= ~bit;
+            cs.cLength = @sizeOf(CABINETSTATE);
+            _ = WriteCabinetState(&cs);
+            return;
+        },
+        else => {},
     }
-    const mask, const bit = switch (which) {
-        .hidden => .{ SSF_SHOWALLOBJECTS, bit_all_objects },
-        .protected => .{ SSF_SHOWSUPERHIDDEN, bit_super_hidden },
-        .ext => .{ SSF_SHOWEXTENSIONS, bit_extensions },
-        .comp_color => .{ SSF_SHOWCOMPCOLOR, bit_comp_color },
-        .check_boxes => unreachable,
+    var ss: SHELLSTATEW = .{};
+    // 第二个位域里的
+    const second: ?struct { u32, u32 } = switch (which) {
+        .check_boxes => .{ SSF_AUTOCHECKSELECT, bit2_auto_check_select },
+        .icons_only => .{ SSF_ICONSONLY, bit2_icons_only },
+        .status_bar => .{ SSF_SHOWSTATUSBAR, bit2_status_bar },
+        else => null,
     };
-    if (on) ss.flags |= bit;
+    if (second) |m| {
+        if (on) ss.flags2 |= m[1];
+        return SHGetSetSettings(&ss, m[0], 1);
+    }
+    // 第一个；单击打开、删除确认的位是反的
+    const mask, const bit, const inverted = switch (which) {
+        .hidden => .{ SSF_SHOWALLOBJECTS, bit_all_objects, false },
+        .protected => .{ SSF_SHOWSUPERHIDDEN, bit_super_hidden, false },
+        .ext => .{ SSF_SHOWEXTENSIONS, bit_extensions, false },
+        .comp_color => .{ SSF_SHOWCOMPCOLOR, bit_comp_color, false },
+        .info_tip => .{ SSF_SHOWINFOTIP, bit_info_tip, false },
+        .single_click => .{ SSF_DOUBLECLICKINWEBVIEW, bit_double_click, true },
+        .confirm_delete => .{ SSF_NOCONFIRMRECYCLE, bit_no_confirm_recycle, true },
+        else => unreachable,
+    };
+    if (on != inverted) ss.flags |= bit;
     SHGetSetSettings(&ss, mask, 1);
 }
 

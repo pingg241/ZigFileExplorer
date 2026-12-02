@@ -273,7 +273,7 @@ pub fn paint(self: *App, p: App.Painter) void {
 
     const d = divider(self);
     const active = self.currentHit() == .pane_split or self.split.drag != null;
-    if (active) p.fill(.{ .left = d - 1.5, .top = App.chrome_h, .right = d + 1.5, .bottom = self.height - App.status_h }, pal.accent) else p.vline(d, App.chrome_h, self.height - App.status_h, pal.line);
+    if (active) p.fill(.{ .left = d - 1.5, .top = App.chrome_h, .right = d + 1.5, .bottom = self.height - self.statusH() }, pal.accent) else p.vline(d, App.chrome_h, self.height - self.statusH(), pal.line);
     const b = bounds(self);
     p.fill(.{ .left = b.l, .top = App.chrome_h, .right = b.r, .bottom = App.chrome_h + 2 }, if (self.focused) pal.accent else pal.text3);
 }

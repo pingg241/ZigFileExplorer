@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
     const start = try startPath(arena, init);
     const args = try init.minimal.args.toSlice(arena);
     const bench = benchmode.parse(args);
-    if (bench) |b| if (b.mode == .list) return benchmode.runList(init.io, gpa, start, b.out);
+    if (bench) |b| if (b.mode == .list) return benchmode.runList(init.io, gpa, start orelse &.{}, b.out);
 
     var startup: benchmode.Startup = undefined;
     const app = App.create(gpa, start) catch |e| {
@@ -53,12 +53,11 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-/// 起始目录：命令行参数 > %USERPROFILE% > 空（此电脑）。
-fn startPath(arena: std.mem.Allocator, init: std.process.Init) ![]u16 {
+/// 起始目录：命令行参数；没有参数时为 null，按“文件夹选项”里的“打开 zfe 时打开”（资源管理器的 LaunchTo）。
+fn startPath(arena: std.mem.Allocator, init: std.process.Init) !?[]u16 {
     const args = try init.minimal.args.toSlice(arena);
-    const raw: ?[]const u8 = if (args.len > 1) args[1] else init.environ_map.get("USERPROFILE");
-    const utf8 = raw orelse return &.{};
-    const wide = std.unicode.wtf8ToWtf16LeAlloc(arena, utf8) catch return &.{};
+    if (args.len <= 1) return null;
+    const wide = std.unicode.wtf8ToWtf16LeAlloc(arena, args[1]) catch return &.{};
     return core.path.normalize(wide) catch &.{};
 }
 
@@ -88,4 +87,5 @@ test {
     _ = @import("ui/conflicteach.zig");
     _ = @import("ui/infotip.zig");
     _ = @import("ui/colfilter.zig");
+    _ = @import("ui/folderopts.zig");
 }

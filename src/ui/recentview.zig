@@ -71,9 +71,12 @@ pub fn load(self: *App) !void {
             self.home_quick += 1;
         }
     }
-    self.recent = try recent.list(self.gpa, true);
-    for (self.recent.?.items) |it| {
-        try self.list.append(self.gpa, it.target, .{ .attrs = @bitCast(it.attrs), .size = it.size, .mtime = it.used });
+    // 文件夹选项“隐私 → 显示最近使用的文件”关掉时，主文件夹里不列最近使用的文件（资源管理器也是）
+    if (!home(self) or self.view_opts.show_recent) {
+        self.recent = try recent.list(self.gpa, true);
+        for (self.recent.?.items) |it| {
+            try self.list.append(self.gpa, it.target, .{ .attrs = @bitCast(it.attrs), .size = it.size, .mtime = it.used });
+        }
     }
     try self.sortList();
     self.status = .{ .ok = .{ .elapsed_ns = 0 } };

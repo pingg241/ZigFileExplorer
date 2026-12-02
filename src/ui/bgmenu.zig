@@ -30,6 +30,7 @@ const id_desc: u32 = 0x8181;
 const id_group: u32 = 0x8200; // + groups.Key
 const id_refresh: u32 = 0x8300;
 const id_show: u32 = 0x8400; // + Show
+const id_folder_options: u32 = 0x8501;
 const id_manage_lib: u32 = 0x8500;
 /// “查看 → 显示”里的开关（Win11 资源管理器命令栏“查看 → 显示”那几项）
 const Show = enum(u32) { check_boxes, ext, hidden };
@@ -63,6 +64,8 @@ fn viewMenus(self: *App, menu: win32.HMENU) void {
     append(view, tick(self.view_opts.check_boxes), id_show + @backingInt(Show.check_boxes), L("项目复选框"));
     append(view, tick(self.view_opts.show_ext), id_show + @backingInt(Show.ext), L("文件扩展名"));
     append(view, tick(self.view_opts.show_hidden), id_show + @backingInt(Show.hidden), L("隐藏的项目"));
+    _ = win32.AppendMenuW(view, win32.MF_SEPARATOR, 0, null);
+    append(view, 0, id_folder_options, L("选项(&O)..."));
     append(menu, win32.MF_POPUP, @intFromPtr(view), L("查看"));
 
     const sort = win32.CreatePopupMenu() orelse return;
@@ -181,6 +184,7 @@ fn own(self: *App, id: u32) void {
     switch (id) {
         id_refresh => self.refresh() catch |e| self.report(e),
         id_manage_lib => libview.manageFocused(self),
+        id_folder_options => self.runCommand(.folder_options),
         id_show...id_show + 0xFF => {
             const sh = std.enums.fromInt(Show, id - id_show) orelse return;
             self.runCommand(switch (sh) {
