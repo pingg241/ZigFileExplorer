@@ -122,14 +122,15 @@ const Overlay = extern struct {
     fn getOverlayInfo(_: *Overlay, file: ?[*]u16, cch: i32, index: ?*i32, flags: ?*u32) callconv(.winapi) HRESULT {
         log("GetOverlayInfo", null);
         const f = file orelse return E_POINTER;
-        // shell32.dll 的图标（完整路径）；哪一个无所谓，测试只看有没有叠上
+        // shell32.dll 的第 3 个图标（文件夹，和 txt 图标差别大）。不能用第 0 个：它就是系统图像列表的 0 号图像
+        // （默认文档图标），上次 CI 里管理器认领了却给不出覆盖序号，图像序号正是 0
         const name = std.unicode.utf8ToUtf16LeStringLiteral("\\shell32.dll");
         const cap: u32 = @intCast(@max(cch, 0));
         const n = GetSystemDirectoryW(f, cap);
         if (n == 0 or n + name.len + 1 > cap) return E_FAIL;
         @memcpy(f[n..][0..name.len], name);
         f[n + name.len] = 0;
-        if (index) |i| i.* = 0;
+        if (index) |i| i.* = 3;
         if (flags) |fl| fl.* = ISIOI_ICONFILE | ISIOI_ICONINDEX;
         return S_OK;
     }

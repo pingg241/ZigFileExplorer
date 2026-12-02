@@ -387,6 +387,30 @@ pub fn invokeVerb(cm: *IContextMenu, hwnd: HWND, comptime verb_name: [:0]const u
     };
 }
 
+/// 执行菜单里第一个规范动词名满足 `pred` 的命令（不知道确切动词名、只知道它的样子时用）。没有就是 error.NoSuchVerb。
+pub fn invokeVerbWhere(cm: *IContextMenu, hwnd: HWND, pred: *const fn ([]const u16) bool, flags: u32) !void {
+    const menu = win32.CreatePopupMenu() orelse return error.ComCallFailed;
+    defer _ = win32.DestroyMenu(menu);
+    try cm.queryContextMenu(menu, 1, 0x7FFF, CMF_NORMAL | CMF_CANRENAME);
+    const n = win32.GetMenuItemCount(menu);
+    var i: i32 = 0;
+    while (i < n) : (i += 1) {
+        const id = win32.GetMenuItemID(menu, i);
+        if (id == 0xFFFFFFFF or id < 1 or id > 0x7FFF) continue;
+        var vb: [64]u16 = undefined;
+        const v = cm.verb(id - 1, &vb) orelse continue;
+        if (!pred(v)) continue;
+        var by_id: CMINVOKECOMMANDINFOEX = .{
+            .fMask = CMIC_MASK_UNICODE | flags,
+            .hwnd = hwnd,
+            .lpVerb = @ptrFromInt(id - 1),
+            .lpVerbW = @ptrFromInt(id - 1),
+        };
+        return cm.invoke(&by_id);
+    }
+    return error.NoSuchVerb;
+}
+
 /// 按命令号执行（用户在弹出菜单里点了第 `id` 项，`first` 是 QueryContextMenu 时的起始号）。
 pub fn invokeId(cm: *IContextMenu, hwnd: HWND, id: u32, first: u32, pt: win32.POINT, flags: u32) !void {
     const offset = id - first;

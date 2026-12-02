@@ -102,13 +102,33 @@ pub fn unpin(gpa: std.mem.Allocator, hwnd: win32.HWND, paths: []const []const u1
         const cm: *shell.IContextMenu = @ptrCast(cm_raw.?);
         defer cm.release();
         shell.invokeVerb(cm, hwnd, "unpinfromhome", 0) catch |e| {
-            last_err = e;
-            continue;
+            // 收藏的文件上按名字调 unpinfromhome 会得到 ERROR_NO_ASSOCIATION（CI 实测）：退而在那一项自己的菜单里找
+            // 名字像“从主文件夹取消 / 移除”的动词（添加用的是 pintohomefile）
+            shell.invokeVerbWhere(cm, hwnd, &looksLikeUnpin, 0) catch {
+                last_err = e;
+                continue;
+            };
         };
         n += 1;
     }
     if (n == 0) return last_err orelse error.NotPinned;
     return n;
+}
+
+fn looksLikeUnpin(v: []const u16) bool {
+    var buf: [64]u8 = undefined;
+    if (v.len > buf.len) return false;
+    for (v, 0..) |c, i| buf[i] = if (c < 0x80) std.ascii.toLower(@intCast(c)) else '?';
+    const s = buf[0..v.len];
+    return std.mem.indexOf(u8, s, "home") != null and
+        (std.mem.indexOf(u8, s, "unpin") != null or std.mem.indexOf(u8, s, "remove") != null);
+}
+
+test looksLikeUnpin {
+    try std.testing.expect(looksLikeUnpin(L("unpinfromhome")));
+    try std.testing.expect(looksLikeUnpin(L("RemoveFromHomeFile")));
+    try std.testing.expect(!looksLikeUnpin(L("pintohomefile")));
+    try std.testing.expect(!looksLikeUnpin(L("delete")));
 }
 
 fn eqlPath(a: []const u16, b: []const u16) bool {

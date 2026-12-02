@@ -1015,7 +1015,7 @@ jobs:
             for ($i = 0; $i -lt 20; $i++) { if ((FavPinned) -gt 0) { break }; Start-Sleep -Milliseconds 250 }
             "诊断：收藏后 fav-probe.txt 的动词：" + (FavVerbs)
             foreach ($it in @($qaShell.Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items())) {
-              if (-not $it.IsFolder -and $it.Name -like 'fav-probe*') { "诊断：快速访问里：Path=$($it.Path) Home.IsPinned=$($it.ExtendedProperty('System.Home.IsPinned'))" }
+              if (-not $it.IsFolder -and $it.Name -like 'fav-probe*') { "诊断：快速访问里：Path=$($it.Path) Home.IsPinned=$($it.ExtendedProperty('System.Home.IsPinned')) 动词：" + ((@($it.Verbs()) | ForEach-Object { $_.Name }) -join ' | ') }
             }
             if ((FavPinned) -gt 0) {
               Start-Sleep -Milliseconds 2500
