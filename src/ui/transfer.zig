@@ -31,6 +31,12 @@ const dlg_w: f32 = 460;
 const opt_h: f32 = 58;
 const card_w: f32 = 360;
 const card_h: f32 = 92;
+/// 展开后多出来的曲线区域
+const graph_h: f32 = 76;
+
+fn cardHeight(job: *const App.CopyJob) f32 {
+    return if (job.expanded) card_h + graph_h else card_h;
+}
 const show_after_ms = 400;
 
 pub fn modal(self: *const App) bool {
@@ -200,31 +206,38 @@ fn visibleJob(self: *const App, job: *const App.CopyJob) bool {
     return msSince(job.t0) >= show_after_ms;
 }
 
-fn cardRect(self: *const App, slot: usize) d2d.RectF {
+/// 卡片从下往上叠；`below` 是这张下面那些卡片（含间距）一共多高。
+fn cardRect(self: *const App, job: *const App.CopyJob, below: f32) d2d.RectF {
     const right = self.filesRight() - 16;
-    const bottom = self.height - App.status_h - 12 - @as(f32, @floatFromInt(slot)) * (card_h + 8);
-    return .{ .left = right - card_w, .top = bottom - card_h, .right = right, .bottom = bottom };
+    const bottom = self.height - App.status_h - 12 - below;
+    return .{ .left = right - card_w, .top = bottom - cardHeight(job), .right = right, .bottom = bottom };
 }
 
-const CardButton = enum { pause, cancel };
+const CardButton = enum { more, pause, cancel };
 
 fn cardButton(card: d2d.RectF, b: CardButton) d2d.RectF {
-    const right = if (b == .cancel) card.right - 10 else card.right - 10 - 56;
-    return .{ .left = right - 52, .top = card.top + 8, .right = right, .bottom = card.top + 32 };
+    const right = switch (b) {
+        .cancel => card.right - 10,
+        .pause => card.right - 10 - 56,
+        .more => card.right - 10 - 56 - 56,
+    };
+    const w: f32 = if (b == .more) 28 else 52;
+    return .{ .left = right - w, .top = card.top + 8, .right = right, .bottom = card.top + 32 };
 }
 
 /// 点在进度卡片上：暂停 / 继续 / 取消，或者只是点在卡片上（吃掉，不让下面的列表收到）。
 pub fn onMouseDown(self: *App, x: f32, y: f32) bool {
-    var slot: usize = 0;
+    var below: f32 = 0;
     for (self.copy_jobs.items) |job| {
         if (!visibleJob(self, job)) continue;
-        const card = cardRect(self, slot);
-        slot += 1;
+        const card = cardRect(self, job, below);
+        below += cardHeight(job) + 8;
         if (x < card.left or x >= card.right or y < card.top or y >= card.bottom) continue;
-        inline for (.{ CardButton.pause, CardButton.cancel }) |b| {
+        inline for (.{ CardButton.more, CardButton.pause, CardButton.cancel }) |b| {
             const r = cardButton(card, b);
             if (x >= r.left and x < r.right and y >= r.top and y < r.bottom) {
                 switch (b) {
+                    .more => job.expanded = !job.expanded,
                     .pause => _ = job.pause.fetchXor(1, .monotonic),
                     .cancel => {
                         job.cancel.store(1, .monotonic);
@@ -252,6 +265,12 @@ pub fn tick(self: *App) void {
             }
         }
         if (job.pause.load(.monotonic) != 0) job.speed = 0;
+        // 记进曲线：总量统计完了才知道百分比
+        const total = job.total_bytes.load(.monotonic);
+        if (job.counted.load(.acquire) and total > 0 and job.speed > 0) {
+            const i: usize = @min(99, bytes * 100 / total);
+            job.curve[i] = @floatCast(job.speed);
+        }
         job.last_t = now;
         job.last_bytes = bytes;
     }
@@ -259,11 +278,11 @@ pub fn tick(self: *App) void {
 
 fn paintProgress(self: *App, p: App.Painter) void {
     const pal = self.pal;
-    var slot: usize = 0;
+    var below: f32 = 0;
     for (self.copy_jobs.items) |job| {
         if (!visibleJob(self, job)) continue;
-        const card = cardRect(self, slot);
-        slot += 1;
+        const card = cardRect(self, job, below);
+        below += cardHeight(job) + 8;
         if (card.top < App.chrome_h) break;
         shadow(p, pal.dark, card, 8);
         p.fillRound(card, 8, pal.toolbar);
@@ -281,11 +300,15 @@ fn paintProgress(self: *App, p: App.Painter) void {
 
         const hx = self.mouse_x;
         const hy = self.mouse_y;
-        inline for (.{ CardButton.pause, CardButton.cancel }) |b| {
+        inline for (.{ CardButton.more, CardButton.pause, CardButton.cancel }) |b| {
             const r = cardButton(card, b);
             const hot = hx >= r.left and hx < r.right and hy >= r.top and hy < r.bottom;
             if (hot) p.fillRound(r, 4, pal.hover);
-            const label = if (b == .cancel) L("取消") else if (paused) L("继续") else L("暂停");
+            const label = switch (b) {
+                .cancel => L("取消"),
+                .pause => if (paused) L("继续") else L("暂停"),
+                .more => if (job.expanded) L("▴") else L("▾"),
+            };
             p.text(label, self.gfx.hint, r, if (canceling) pal.text3 else pal.accent);
         }
 
@@ -338,8 +361,43 @@ fn paintProgress(self: *App, p: App.Painter) void {
             }
             p.text(s2.items, self.gfx.text, .{ .left = card.left + 14, .top = card.top + 70, .right = card.right - 14, .bottom = card.top + 90 }, pal.text3);
         }
+        if (job.expanded) paintCurve(self, p, job, .{ .left = card.left + 14, .top = card.top + card_h, .right = card.right - 14, .bottom = card.bottom - 12 }, counted and total > 0, done, total);
     }
     // 卡片在动（来回走的条、速度）：进度定时器每 100 ms 重画一次，不用这里再要求重画
+}
+
+/// 速度曲线：横轴是完成的百分比，每 1% 一根柱子，高度按到目前为止最快的那一格；
+/// 当前速度画一条横线（和资源管理器“详细信息”里的图一样）。
+fn paintCurve(self: *App, p: App.Painter, job: *const App.CopyJob, r: d2d.RectF, known: bool, done: u64, total: u64) void {
+    const pal = self.pal;
+    p.fillRound(r, 4, pal.content);
+    if (!known) {
+        p.text(L("统计完总量后显示速度曲线"), self.gfx.hint, r, pal.text3);
+        return;
+    }
+    const upto: usize = @min(100, done * 100 / total + 1);
+    const peak = peakOf(job.curve[0..upto]);
+    if (peak <= 0) return;
+    const w = (r.right - r.left) / 100;
+    const h = r.bottom - r.top - 4;
+    var fill = pal.accent;
+    fill.a = 0.35;
+    for (job.curve[0..upto], 0..) |v, i| {
+        if (v <= 0) continue;
+        const x = r.left + @as(f32, @floatFromInt(i)) * w;
+        const top = r.bottom - h * (v / peak);
+        p.fill(.{ .left = x, .top = top, .right = x + @max(1, w), .bottom = r.bottom }, fill);
+    }
+    if (job.speed > 0) {
+        const y = r.bottom - h * @min(1, @as(f32, @floatCast(job.speed)) / peak);
+        p.fill(.{ .left = r.left, .top = y - 0.5, .right = r.right, .bottom = y + 0.5 }, pal.accent);
+    }
+}
+
+fn peakOf(v: []const f32) f32 {
+    var m: f32 = 0;
+    for (v) |x| m = @max(m, x);
+    return m;
 }
 
 /// “ · 剩余约 3 分钟”。

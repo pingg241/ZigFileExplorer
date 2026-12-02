@@ -2177,6 +2177,10 @@ pub const CopyJob = struct {
     speed: f64 = 0,
     last_bytes: u64 = 0,
     last_t: i64 = 0,
+    /// 速度曲线（和资源管理器“详细信息”里那张图一样，横轴是完成的百分比）：每 1% 一格，记那时的速度
+    curve: [100]f32 = @splat(0),
+    /// 进度卡片展开成带曲线的大卡片
+    expanded: bool = false,
 
     pub const Flags = packed struct(u8) { dir: bool = false, conflict: bool = false, renamed: bool = false, _: u5 = 0 };
 
