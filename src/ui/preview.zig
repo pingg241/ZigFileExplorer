@@ -93,6 +93,10 @@ pub const Preview = struct {
     layout_w: f32 = 0,
     layout_h: f32 = 0,
     scroll: f32 = 0,
+    /// 详细信息窗格放不下时往下滚了多少、最多能滚多少、是对哪一项滚的（换了项目就回到顶上）
+    dp_scroll: f32 = 0,
+    dp_max: f32 = 0,
+    dp_for: ?u32 = null,
     host: Host = .{},
 
     pub fn deinit(pv: *Preview, gpa: std.mem.Allocator) void {
@@ -175,6 +179,7 @@ pub fn dragTo(self: *App, x: f32) void {
 
 pub fn onWheel(self: *App, notches: f32) void {
     const pv = &self.preview;
+    if (pv.mode == .details) return detailspane.onWheel(self, notches);
     if (pv.content != .text) return;
     const r = rect(self);
     const view_h = r.bottom - r.top - 2 * pad - info_h;

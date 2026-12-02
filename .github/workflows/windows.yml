@@ -1560,8 +1560,21 @@ jobs:
           function PhotoProp([string]$name) { $shellApp.Namespace($propDir.FullName).ParseName('photo.jpg').ExtendedProperty($name) }
           WaitFor { (PhotoProp 'System.Title') -eq 'ZfeTitle' } '详细信息窗格里改标题（Shell 读回来是 ZfeTitle）'
           Start-Sleep -Milliseconds 800
-          # 分级在标题、作者、标记下面；第 4 颗星 = 75
-          $yStar = [int]($origin.Y + ($rowsTop + 22 * ($titleRow + 3) + 11) * $scale)
+          # 分级在标题、作者、标记下面；第 4 颗星 = 75。窗口矮的时候分级那一行在窗格底边下面：
+          # 在窗格上往下滚到底，分级就是最后一行（不是搜索结果，没有“位置”），贴着窗格内容的底边
+          $yStarD = $rowsTop + 22 * ($titleRow + 3) + 11
+          $paneBottom = $hD - 28 - 16
+          if ($yStarD + 11 -gt $paneBottom) {
+            MoveTo $xVal ([int]($origin.Y + ($paneBottom - 40) * $scale))
+            for ($n = 0; $n -lt 8; $n++) {
+              [Zfe.Mouse]::mouse_event(0x0800, 0, 0, ([uint32]::MaxValue - 119), [System.UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 60
+            }
+            Start-Sleep -Milliseconds 300
+            $yStarD = $paneBottom - 11
+            "详细信息窗格放不下，滚到底再点星"
+          }
+          $yStar = [int]($origin.Y + $yStarD * $scale)
           $xStar = [int]($origin.X + ($paneL + 16 + 84 + 3 * 20 + 10) * $scale)
           Snap "e2e-props-before-star"
           # 写完标题后窗格会重读属性，读回来之前那几行（连同星星）暂时不在：点了没反应就过一会儿再点；

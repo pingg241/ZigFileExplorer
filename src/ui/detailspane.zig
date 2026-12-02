@@ -74,11 +74,24 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
     const sizes = self.list.items.items(.size);
     const mtimes = self.list.items.items(.mtime);
     var tb: [40]u16 = undefined;
+    const pv = &self.preview;
 
     self.dp_hits = .{};
-    if (target(self)) |idx| {
-        draw_image(self, p, image_box);
-        var y = image_box.bottom + 12;
+    // 窗格太矮放不下（图片 + 十来行属性）时可以用滚轮往下滚，和资源管理器一样；所以这里不按底边截掉行，
+    // 只裁到窗格里
+    p.rt.pushClip(r);
+    defer p.rt.popClip();
+    const tgt = target(self);
+    if (tgt != pv.dp_for) {
+        pv.dp_for = tgt;
+        pv.dp_scroll = 0;
+    }
+    if (tgt) |idx| {
+        // 不改 dp_scroll 本身：后台重读属性那一会儿几行暂时不在，内容变矮，读回来后还要回到原来滚到的地方
+        const off = @min(pv.dp_scroll, pv.dp_max);
+        const shifted: d2d.RectF = .{ .left = image_box.left, .top = image_box.top - off, .right = image_box.right, .bottom = image_box.bottom - off };
+        draw_image(self, p, shifted);
+        var y = shifted.bottom + 12;
         const a = attrs[idx];
         title(self, p, inner, &y, self.displayName(self.list.baseName(idx), a), self.nameColor(a));
         p.text(self.type_names.get(self.list.baseName(idx), a.DIRECTORY), self.gfx.text, .{ .left = inner.left, .top = y, .right = inner.right, .bottom = y + line_h }, pal.text2);
@@ -135,8 +148,12 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
         }
         const folder = self.list.folder(idx);
         if (folder.len > 0) row(self, p, inner, &y, L("位置"), folder);
+        // 内容（没滚时）的底边超出窗格多少，就最多能滚多少
+        pv.dp_max = @max(0, y + off - inner.bottom);
         return;
     }
+    pv.dp_scroll = 0;
+    pv.dp_max = 0;
 
     var y = inner.top;
     const n_sel = self.selected.count();
@@ -188,7 +205,6 @@ fn text8(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, s: []const u8, c
 
 /// 一行“标签  值”；窗格太窄放不下两栏时值换到下一行。
 fn row(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, label: []const u16, value: []const u16) void {
-    if (y.* + line_h > inner.bottom) return;
     const pal = self.pal;
     const two = inner.right - inner.left >= label_w + 120;
     if (label.len > 0) p.text(label, self.gfx.text, .{ .left = inner.left, .top = y.*, .right = if (two) inner.left + label_w - 8 else inner.right, .bottom = y.* + line_h }, pal.text2);
@@ -200,7 +216,6 @@ fn row(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, label: []const u16
 
 /// 可以改的一行：值的位置返回给调用方记下（没有值时显示灰色的“添加…”，提示能点）。
 fn editRow(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, label: []const u16, value: []const u16, placeholder: bool) ?d2d.RectF {
-    if (y.* + line_h > inner.bottom) return null;
     const pal = self.pal;
     const two = inner.right - inner.left >= label_w + 120;
     p.text(label, self.gfx.text, .{ .left = inner.left, .top = y.*, .right = if (two) inner.left + label_w - 8 else inner.right, .bottom = y.* + line_h }, pal.text2);
@@ -214,7 +229,6 @@ fn editRow(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, label: []const
 
 /// “分级”一行：五颗星，点第 n 颗设成 n 星。
 fn stars(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, n: u32) void {
-    if (y.* + line_h > inner.bottom) return;
     const pal = self.pal;
     const two = inner.right - inner.left >= label_w + 120;
     p.text(L("分级"), self.gfx.text, .{ .left = inner.left, .top = y.*, .right = if (two) inner.left + label_w - 8 else inner.right, .bottom = y.* + line_h }, pal.text2);
@@ -231,6 +245,17 @@ fn stars(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, n: u32) void {
     self.dp_hits.has_stars = true;
     self.dp_hits.rating = n;
     y.* += line_h;
+}
+
+/// 鼠标在详细信息窗格上滚滚轮（一格三行，和预览窗格的文本一样）。
+pub fn onWheel(self: *App, notches: f32) void {
+    const pv = &self.preview;
+    const cur = @min(pv.dp_scroll, pv.dp_max);
+    const next = std.math.clamp(cur - notches * 3 * line_h, 0, pv.dp_max);
+    if (next == cur) return;
+    self.endRename(true); // 编辑框不跟着滚，先提交
+    pv.dp_scroll = next;
+    self.invalidate();
 }
 
 fn inRect(r: d2d.RectF, x: f32, y: f32) bool {
