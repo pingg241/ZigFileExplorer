@@ -3,10 +3,9 @@
 //! 删除用 IFileOperation（FOF_ALLOWUNDO + FOFX_RECYCLEONDELETE，和资源管理器按 Delete 一样），
 //! 挂一个 IFileOperationProgressSink：每个条目进回收站后 PostDeleteItem 会给出“回收站里的那个条目”
 //! （psiNewlyCreated，文档：the deleted item, now in the Recycle Bin），把它留下来。
-//! 撤销时对它执行回收站右键菜单的“还原”动词 "undelete"（Raymond Chen，
+//! 撤销时直接把回收站里的 $R 文件移回原处、删掉配套的 $I 记录文件——这正是“还原”在磁盘上做的事，
+//! 而且是同步的。拿不到文件系统路径时退回到回收站右键菜单的“还原”动词 "undelete"（Raymond Chen，
 //! “Invoking commands on items in the Recycle Bin”，The Old New Thing 2011-09-01）。
-//! 万一这个动词不可用，退回到直接把回收站里的 $R 文件移回原处、删掉配套的 $I 记录文件——
-//! 这正是“还原”在磁盘上做的事。
 //!
 //! 槽位都按 Zig 自带 mingw-w64 的 shobjidl.h 数（含 IUnknown 的 3 个）：
 //!   IFileOperation：Advise 3、Unadvise 4、SetOperationFlags 5、SetOwnerWindow 9、DeleteItem 18、
@@ -225,7 +224,8 @@ pub fn recycle(gpa: std.mem.Allocator, hwnd: win32.HWND, paths: []const [:0]cons
 pub fn restore(hwnd: win32.HWND, entries: []const Entry) usize {
     var ok: usize = 0;
     for (entries) |e| {
-        if (undelete(hwnd, e.item) or moveBack(e)) ok += 1;
+        // 先直接改名回去（确定、同步，做完马上能看到）；拿不到文件系统路径时才用 Shell 的“还原”
+        if (moveBack(e) or undelete(hwnd, e.item)) ok += 1;
     }
     return ok;
 }

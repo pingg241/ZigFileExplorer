@@ -9,6 +9,7 @@ const std = @import("std");
 const core = @import("core");
 const win32 = @import("../platform/win/win32.zig");
 const recycle = @import("../platform/win/recycle.zig");
+const recyclebin = @import("../platform/win/recyclebin.zig");
 const App = @import("App.zig");
 
 const Allocator = std.mem.Allocator;
@@ -21,6 +22,8 @@ pub const Op = union(enum) {
     move: struct { src_dir: []u16, dst_dir: []u16, names: [][]u16 },
     copy: struct { dst_dir: []u16, names: [][]u16 },
     recycle: []recycle.Entry,
+    /// 自己删到回收站的条目（撤销就是把 `$R` 改名回原处）
+    bin: []recyclebin.Item,
 
     pub fn deinit(op: *Op, gpa: Allocator) void {
         switch (op.*) {
@@ -42,6 +45,10 @@ pub const Op = union(enum) {
                 freeNames(gpa, c.names);
             },
             .recycle => |e| recycle.freeEntries(gpa, e),
+            .bin => |items| {
+                for (items) |it| recyclebin.freeItem(it);
+                gpa.free(items);
+            },
         }
     }
 
@@ -51,7 +58,7 @@ pub const Op = union(enum) {
             .new_folder => "新建文件夹",
             .move => "移动",
             .copy => "复制",
-            .recycle => "删除",
+            .recycle, .bin => "删除",
         };
     }
 };
@@ -202,6 +209,12 @@ pub fn undo(self: *App) void {
             keep_for_redo = ok == entries.len;
             if (entries.len > 0) focus_dir = core.path.parent(entries[0].original);
         },
+        .bin => |items| {
+            const r = recyclebin.restore(items);
+            if (r.restored == 0) return fail(self, &op, what);
+            keep_for_redo = r.restored == items.len;
+            if (items.len > 0) focus_dir = core.path.parent(items[0].original);
+        },
     }
     self.setNotice("已撤销{s}", .{what}, false);
     refreshIf(self, focus_dir, select);
@@ -236,6 +249,7 @@ pub fn redo(self: *App) void {
             if (m.names.len > 0) select = m.names[0];
         },
         .copy => return fail(self, &op, what), // 不会进重做栈
+        .bin => |items| return redoBin(self, &op, items),
         .recycle => |entries| {
             // 再删一次：回收站里的旧条目已经还原，换成这次的新条目
             const paths = gpa.alloc([:0]const u16, entries.len) catch return fail(self, &op, what);
@@ -255,6 +269,70 @@ pub fn redo(self: *App) void {
     self.setNotice("已重做{s}", .{what}, false);
     refreshIf(self, focus_dir, select);
     self.undo.undo.append(gpa, op) catch op.deinit(gpa);
+}
+
+/// 重做“自己删到回收站”：按原路径再删一次（换成新的 `$R`），删不了的交给 Shell。
+fn redoBin(self: *App, op: *Op, items: []recyclebin.Item) void {
+    const gpa = self.gpa;
+    defer op.deinit(gpa);
+    const paths = gpa.alloc([:0]const u16, items.len) catch return;
+    defer gpa.free(paths);
+    const bufs = gpa.alloc(u16, total: {
+        var t: usize = 0;
+        for (items) |it| t += it.original.len + 1;
+        break :total t;
+    }) catch return;
+    defer gpa.free(bufs);
+    var at: usize = 0;
+    for (items, paths) |it, *p| {
+        @memcpy(bufs[at..][0..it.original.len], it.original);
+        bufs[at + it.original.len] = 0;
+        p.* = bufs[at .. at + it.original.len :0];
+        at += it.original.len + 1;
+    }
+    _ = pushRecycled(self, paths, false, .redo) catch |e| return self.report(e);
+    self.setNotice("已重做删除", .{}, false);
+    if (items.len > 0) refreshIf(self, core.path.parent(items[0].original), null);
+}
+
+pub const Why = enum { new, redo };
+
+/// 新操作清空重做栈；重做出来的操作直接回到撤销栈，不动剩下的重做。
+fn record(self: *App, op: Op, why: Why) void {
+    switch (why) {
+        .new => self.undo.push(self.gpa, op),
+        .redo => {
+            var o = op;
+            self.undo.undo.append(self.gpa, o) catch o.deinit(self.gpa);
+        },
+    }
+}
+
+/// 把 `paths` 删到回收站并记一条撤销：本地 NTFS 自己做（`recyclebin.moveToBin`），其余交给 Shell。
+/// 返回自己做不了的第一个原因（全部自己做完时为空）。
+pub fn pushRecycled(self: *App, paths: []const [:0]const u16, confirm: bool, why: Why) ![]const u8 {
+    const gpa = self.gpa;
+    var items: std.ArrayList(recyclebin.Item) = .empty;
+    errdefer {
+        for (items.items) |it| recyclebin.freeItem(it);
+        items.deinit(gpa);
+    }
+    var fallback: std.ArrayList(usize) = .empty;
+    defer fallback.deinit(gpa);
+    const res = try recyclebin.moveToBin(gpa, paths, &items, &fallback);
+    if (items.items.len > 0) {
+        const owned = try items.toOwnedSlice(gpa);
+        record(self, .{ .bin = owned }, why);
+    } else items.deinit(gpa);
+    if (fallback.items.len == 0) return "";
+    const rest = try gpa.alloc([:0]const u16, fallback.items.len);
+    defer gpa.free(rest);
+    for (fallback.items, rest) |i, *r| r.* = paths[i];
+    const sr = try recycle.recycle(gpa, self.hwnd, rest, confirm);
+    if (sr.entries.len > 0) {
+        record(self, .{ .recycle = sr.entries }, why);
+    } else gpa.free(sr.entries);
+    return res.reason;
 }
 
 fn fail(self: *App, op: *Op, what: []const u8) void {

@@ -389,3 +389,312 @@ pub fn destroy(gpa: Allocator, items: []const Item, stats: *fastdelete.Stats) !v
     }
     for (items) |it| notify(if (it.attrs.DIRECTORY) SHCNE_RMDIR else SHCNE_DELETE, it.r_path);
 }
+
+// ---------------------------------------------------------------- 删到回收站（自己做）
+//
+// Shell（IFileOperation + FOFX_RECYCLEONDELETE）删到回收站时，在文件系统上做的就是两步：
+// 在 `X:\$Recycle.Bin\<SID>\` 写一个 `$I…` 记录，再把项目改名成同一个后缀的 `$R…`（同一个卷，不复制）。
+// 自己做省掉了 Shell 文件操作引擎的逐项开销（基准第 13 节）。下面这些情况一律交回给 Shell，由它按自己的规则处理
+// （提示“太大，无法放入回收站”、按设置直接永久删除、第一次在这个盘上建回收站文件夹……）：
+//   * 不是本地固定盘上的 NTFS；这个盘上还没有当前用户的回收站文件夹；
+//   * 这个卷在注册表里没有 MaxCapacity，或者设置了“不将文件移到回收站”（NukeOnDelete）；
+//   * 组策略设置了 NoRecycleFiles 或 RecycleBinSize；
+//   * 放进去以后会超过回收站的最大容量；
+//   * 改名失败（文件被占用等）——Shell 会弹它自己的“文件正在使用”对话框。
+
+extern "kernel32" fn GetVolumeNameForVolumeMountPointW([*:0]const u16, [*]u16, u32) callconv(.winapi) win32.BOOL;
+extern "kernel32" fn GetSystemTimeAsFileTime(*windows.FILETIME) callconv(.winapi) void;
+extern "shell32" fn SHUpdateRecycleBinIcon() callconv(.winapi) void;
+const HKEY_LOCAL_MACHINE: win32.HKEY = @ptrFromInt(0x80000002);
+
+fn readDword(root: win32.HKEY, subkey: [*:0]const u16, value: [*:0]const u16) ?u32 {
+    var data: u32 = 0;
+    var cb: u32 = @sizeOf(u32);
+    if (win32.RegGetValueW(root, subkey, value, win32.RRF_RT_REG_DWORD, null, &data, &cb) != 0) return null;
+    return data;
+}
+
+pub const Eligibility = union(enum) {
+    /// 回收站在这个卷上最多能放多少字节
+    ok: u64,
+    /// 为什么交给 Shell
+    no: []const u8,
+};
+
+/// 这个盘能不能自己删到回收站。
+pub fn eligibility(letter: u16) Eligibility {
+    const root = [4:0]u16{ letter, ':', '\\', 0 };
+    if (win32.GetDriveTypeW(&root) != win32.DRIVE_FIXED) return .{ .no = "不是本地固定盘" };
+    var fs: [16]u16 = undefined;
+    if (!win32.GetVolumeInformationW(&root, null, 0, null, null, null, &fs, fs.len).toBool()) return .{ .no = "读不到卷信息" };
+    if (!std.mem.eql(u16, std.mem.sliceTo(&fs, 0), std.unicode.utf8ToUtf16LeStringLiteral("NTFS"))) return .{ .no = "不是 NTFS" };
+    const pol = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer");
+    for ([_]win32.HKEY{ win32.HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE }) |hk| {
+        if (readDword(hk, pol, std.unicode.utf8ToUtf16LeStringLiteral("NoRecycleFiles"))) |v| if (v != 0) return .{ .no = "组策略：不使用回收站" };
+        if (readDword(hk, pol, std.unicode.utf8ToUtf16LeStringLiteral("RecycleBinSize")) != null) return .{ .no = "组策略限制了回收站大小" };
+    }
+    // \\?\Volume{GUID}\ → {GUID}
+    var vol: [64]u16 = undefined;
+    if (!GetVolumeNameForVolumeMountPointW(&root, &vol, vol.len).toBool()) return .{ .no = "取不到卷 GUID" };
+    const v = std.mem.sliceTo(&vol, 0);
+    const open = std.mem.indexOfScalar(u16, v, '{') orelse return .{ .no = "取不到卷 GUID" };
+    const close = std.mem.indexOfScalarPos(u16, v, open, '}') orelse return .{ .no = "取不到卷 GUID" };
+    const prefix = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\");
+    var key: [prefix.len + 40:0]u16 = undefined;
+    const guid = v[open .. close + 1];
+    @memcpy(key[0..prefix.len], prefix);
+    @memcpy(key[prefix.len..][0..guid.len], guid);
+    key[prefix.len + guid.len] = 0;
+    const k = key[0 .. prefix.len + guid.len :0];
+    if (readDword(win32.HKEY_CURRENT_USER, k, std.unicode.utf8ToUtf16LeStringLiteral("NukeOnDelete"))) |n| if (n != 0) return .{ .no = "设置了删除时不放入回收站" };
+    const mb = readDword(win32.HKEY_CURRENT_USER, k, std.unicode.utf8ToUtf16LeStringLiteral("MaxCapacity")) orelse return .{ .no = "注册表里没有这个卷的回收站容量" };
+    return .{ .ok = @as(u64, mb) << 20 };
+}
+
+/// 文件或整个文件夹的逻辑大小（不跟随链接 / 联接）。
+fn treeSize(gpa: Allocator, nt_path: []const u16, buf: *align(8) [dirscan.buffer_size]u8) u64 {
+    var ents: core.entries.List = .{};
+    defer ents.deinit(gpa);
+    const never: std.atomic.Value(u32) = .init(0);
+    dirscan.scan(gpa, nt_path, &ents, buf, .{ .current = &never, .mine = 0 }) catch return 0;
+    var total: u64 = 0;
+    const s = ents.items.slice();
+    var child: std.ArrayList(u16) = .empty;
+    defer child.deinit(gpa);
+    for (0..ents.len()) |i| {
+        const a = s.items(.attrs)[i];
+        const n = ents.name(@intCast(i));
+        if (a.DIRECTORY) {
+            if (a.REPARSE_POINT) continue;
+            if (std.mem.eql(u16, n, &.{'.'}) or std.mem.eql(u16, n, &.{ '.', '.' })) continue;
+            child.clearRetainingCapacity();
+            child.appendSlice(gpa, nt_path) catch return total;
+            child.append(gpa, '\\') catch return total;
+            child.appendSlice(gpa, n) catch return total;
+            total += treeSize(gpa, child.items, buf);
+        } else total += s.items(.size)[i];
+    }
+    return total;
+}
+
+const Vol = struct {
+    state: enum { unknown, ok, no } = .unknown,
+    reason: []const u8 = "",
+    dir: ?windows.HANDLE = null,
+    bin: []u16 = &.{},
+    free: u64 = 0,
+};
+
+pub const MoveResult = struct {
+    moved: usize = 0,
+    /// 交给 Shell 的第一个原因（给状态栏 / 基准看）
+    reason: []const u8 = "",
+};
+
+/// 把 `paths`（完整 Win32 路径）删到回收站。成功的条目追加到 `out`（撤销时用 `restore`），
+/// 没法自己做的路径下标追加到 `fallback`，由调用方交给 Shell。
+pub fn moveToBin(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayList(Item), fallback: *std.ArrayList(usize)) !MoveResult {
+    var res: MoveResult = .{};
+    var vols: [26]Vol = @splat(.{});
+    defer for (&vols) |*v| {
+        if (v.dir) |h| nt.close(h);
+        gpa.free(v.bin);
+    };
+    var sid_buf: [192]u16 = undefined;
+    const sid = userSid(&sid_buf);
+    const raw = try gpa.alignedAlloc(u8, .@"8", dirscan.buffer_size);
+    defer gpa.free(raw);
+    const buf: *align(8) [dirscan.buffer_size]u8 = raw[0..dirscan.buffer_size];
+    var prng = std.Random.DefaultPrng.init(@bitCast(qpcNow() ^ @as(i64, win32.GetCurrentProcessId())));
+    const rnd = prng.random();
+    var now: windows.FILETIME = undefined;
+    GetSystemTimeAsFileTime(&now);
+    const deleted: i64 = @bitCast(@as(u64, now.dwHighDateTime) << 32 | now.dwLowDateTime);
+    var existing: ?std.ArrayList(Item) = null;
+    defer if (existing) |*e| freeItems(gpa, e);
+
+    for (paths, 0..) |p, pi| {
+        const giveUp = struct {
+            fn f(r: *MoveResult, fb: *std.ArrayList(usize), g: Allocator, i: usize, why: []const u8) !void {
+                if (r.reason.len == 0) r.reason = why;
+                try fb.append(g, i);
+            }
+        }.f;
+        if (p.len < 4 or p[1] != ':' or p[2] != '\\' or sid == null) {
+            try giveUp(&res, fallback, gpa, pi, "不是本地盘上的路径");
+            continue;
+        }
+        const up = if (p[0] >= 'a' and p[0] <= 'z') p[0] - 32 else p[0];
+        if (up < 'A' or up > 'Z') {
+            try giveUp(&res, fallback, gpa, pi, "不是本地盘上的路径");
+            continue;
+        }
+        const v = &vols[up - 'A'];
+        if (v.state == .unknown) {
+            v.state = .no;
+            switch (eligibility(up)) {
+                .no => |why| v.reason = why,
+                .ok => |max| ok: {
+                    const mid = std.unicode.utf8ToUtf16LeStringLiteral(":\\$Recycle.Bin\\");
+                    v.bin = try gpa.alloc(u16, 1 + mid.len + sid.?.len);
+                    v.bin[0] = up;
+                    @memcpy(v.bin[1..][0..mid.len], mid);
+                    @memcpy(v.bin[1 + mid.len ..], sid.?);
+                    var nb: [600]u16 = undefined;
+                    const ntp = core.path.toNt(&nb, v.bin) catch {
+                        v.reason = "回收站路径太长";
+                        break :ok;
+                    };
+                    v.dir = switch (nt.open(null, ntp, .{ .SPECIFIC = .{ .FILE_DIRECTORY = .{ .LIST = true, .TRAVERSE = true, .ADD_FILE = true, .ADD_SUBDIRECTORY = true } } }, .OPEN, .{ .dir = true }, .{})) {
+                        .ok => |h| h,
+                        .err => {
+                            v.reason = "这个盘上还没有回收站文件夹";
+                            break :ok;
+                        },
+                    };
+                    // 已经用掉的：这个盘上回收站里现有条目的大小之和
+                    if (existing == null) {
+                        existing = .empty;
+                        list(gpa, &existing.?) catch {};
+                    }
+                    var used: u64 = 0;
+                    for (existing.?.items) |it| {
+                        if (it.r_path[0] == up) used += it.size;
+                    }
+                    v.free = max -| used;
+                    v.state = .ok;
+                },
+            }
+        }
+        if (v.state != .ok) {
+            try giveUp(&res, fallback, gpa, pi, v.reason);
+            continue;
+        }
+
+        var nb: [core.path.max_len + 8]u16 = undefined;
+        const ntp = core.path.toNt(&nb, p) catch {
+            try giveUp(&res, fallback, gpa, pi, "路径太长");
+            continue;
+        };
+        const h = switch (nt.open(null, ntp, .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true } }, .SPECIFIC = .{ .FILE = .{ .READ_ATTRIBUTES = true } } }, .OPEN, .{ .no_follow = true }, .{})) {
+            .ok => |h| h,
+            .err => {
+                try giveUp(&res, fallback, gpa, pi, "打不开（可能被占用或没有权限）");
+                continue;
+            },
+        };
+        defer nt.close(h);
+        const tag = nt.attributeTag(h) orelse {
+            try giveUp(&res, fallback, gpa, pi, "读不到属性");
+            continue;
+        };
+        const attrs: windows.FILE.ATTRIBUTE = @bitCast(tag.FileAttributes);
+        const size: u64 = if (attrs.DIRECTORY and !attrs.REPARSE_POINT) treeSize(gpa, ntp, buf) else fileSize(h);
+        if (size > v.free) {
+            try giveUp(&res, fallback, gpa, pi, "超过回收站的最大容量");
+            continue;
+        }
+
+        // 后缀：6 个随机字母数字 + 原来的扩展名（和 Shell 的命名一样）
+        const base = p[(std.mem.lastIndexOfScalar(u16, p, '\\') orelse 0) + 1 ..];
+        const ext = if (std.mem.lastIndexOfScalar(u16, base, '.')) |d| (if (d > 0) base[d..] else base[0..0]) else base[0..0];
+        if (ext.len > 200) {
+            try giveUp(&res, fallback, gpa, pi, "扩展名太长");
+            continue;
+        }
+        var name: [8 + 200]u16 = undefined;
+        name[0] = '$';
+        @memcpy(name[8..][0..ext.len], ext);
+        const nm = name[0 .. 8 + ext.len];
+        var done = false;
+        var attempt: u32 = 0;
+        while (attempt < 16 and !done) : (attempt += 1) {
+            const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            for (name[2..8]) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+            name[1] = 'I';
+            switch (writeInfo(v.dir.?, nm, p, size, deleted)) {
+                .SUCCESS => {},
+                .OBJECT_NAME_COLLISION => continue,
+                else => break,
+            }
+            name[1] = 'R';
+            const rc = nt.rename(h, v.dir.?, nm, false);
+            if (rc == .SUCCESS) {
+                done = true;
+                break;
+            }
+            name[1] = 'I';
+            deleteAt(v.dir.?, nm);
+            if (rc != .OBJECT_NAME_COLLISION) break;
+        }
+        if (!done) {
+            try giveUp(&res, fallback, gpa, pi, "改名进回收站失败（可能被占用）");
+            continue;
+        }
+        name[1] = 'R';
+        v.free -|= size;
+        const original = try item_alloc.dupe(u16, p);
+        errdefer item_alloc.free(original);
+        const r_path = try item_alloc.allocSentinel(u16, v.bin.len + 1 + nm.len, 0);
+        errdefer item_alloc.free(r_path);
+        @memcpy(r_path[0..v.bin.len], v.bin);
+        r_path[v.bin.len] = '\\';
+        @memcpy(r_path[v.bin.len + 1 ..], nm);
+        try out.append(gpa, .{ .original = original, .r_path = r_path, .size = size, .deleted = deleted, .attrs = attrs });
+        var zb: [core.path.max_len + 1]u16 = undefined;
+        if (p.len < zb.len) {
+            @memcpy(zb[0..p.len], p);
+            zb[p.len] = 0;
+            notify(if (attrs.DIRECTORY) SHCNE_RMDIR else SHCNE_DELETE, zb[0..p.len :0]);
+        }
+        res.moved += 1;
+    }
+    if (res.moved > 0) SHUpdateRecycleBinIcon();
+    return res;
+}
+
+fn qpcNow() i64 {
+    var v: i64 = 0;
+    _ = windows.ntdll.RtlQueryPerformanceCounter(&v);
+    return v;
+}
+
+fn fileSize(h: windows.HANDLE) u64 {
+    var iosb: windows.IO_STATUS_BLOCK = undefined;
+    var info: windows.FILE.STANDARD_INFORMATION = undefined;
+    if (windows.ntdll.NtQueryInformationFile(h, &iosb, &info, @sizeOf(@TypeOf(info)), .Standard) != .SUCCESS) return 0;
+    return @intCast(info.EndOfFile);
+}
+
+/// 写 `$I…`（v2 格式）。名字已存在时返回 OBJECT_NAME_COLLISION。
+fn writeInfo(dir: windows.HANDLE, name: []const u16, original: []const u16, size: u64, deleted: i64) windows.NTSTATUS {
+    const h = switch (nt.open(dir, name, .{ .SPECIFIC = .{ .FILE = .{ .WRITE_DATA = true } } }, .CREATE, .{ .non_dir = true }, .{ .NORMAL = true })) {
+        .ok => |h| h,
+        .err => |e| return e,
+    };
+    defer nt.close(h);
+    var head: [28]u8 = undefined;
+    std.mem.writeInt(u64, head[0..8], 2, .little);
+    std.mem.writeInt(u64, head[8..16], size, .little);
+    std.mem.writeInt(i64, head[16..24], deleted, .little);
+    std.mem.writeInt(u32, head[24..28], @intCast(original.len + 1), .little);
+    var w: u32 = 0;
+    var ok = win32.WriteFile(h, &head, head.len, &w, null).toBool();
+    const zero = [_]u16{0};
+    if (ok) ok = win32.WriteFile(h, std.mem.sliceAsBytes(original).ptr, @intCast(original.len * 2), &w, null).toBool();
+    if (ok) ok = win32.WriteFile(h, std.mem.sliceAsBytes(&zero).ptr, 2, &w, null).toBool();
+    if (!ok) {
+        _ = nt.markDelete(h, .posix);
+        return .UNSUCCESSFUL;
+    }
+    return .SUCCESS;
+}
+
+fn deleteAt(dir: windows.HANDLE, name: []const u16) void {
+    const h = switch (nt.open(dir, name, .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true } } }, .OPEN, .{ .non_dir = true }, .{})) {
+        .ok => |h| h,
+        .err => return,
+    };
+    defer nt.close(h);
+    _ = nt.markDelete(h, .posix);
+}

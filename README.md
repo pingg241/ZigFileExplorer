@@ -36,6 +36,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   拖放（拖到别的程序或文件夹，从别处拖进来；放到文件夹行上就放进那个文件夹）、
   Shell 右键菜单、属性；目录变化自动刷新
 - **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级
+- **删到回收站**：本地 NTFS 盘上自己写 `$I` 记录、把文件改名成 `$R`（和 Shell 在磁盘上做的完全一样，Shell 的回收站视图照常显示、能还原），
+  比走 IFileOperation 快（基准第 13 节）；回收站设置成“直接删除”、超过容量、组策略、文件被占用等情况都交回 Shell 按它的规则处理
 - **回收站**：导航栏或地址栏（`shell:RecycleBinFolder`）进入；自己读 `$Recycle.Bin`，显示原位置和删除日期，
   还原、永久删除、清空回收站；把文件拖到导航栏的“回收站”上就是删除到回收站（基准第 13 节）
 - **双栏**：两栏各自独立、都实时刷新，在一栏复制、切到另一栏粘贴
@@ -90,7 +92,7 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
 src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文件核对过）
   dirscan.zig      NtOpenFile + NtQueryDirectoryFile
   mft.zig          读 MFT 建索引（FSCTL_ENUM_USN_DATA），跟着 USN 日志更新（FSCTL_READ_USN_JOURNAL）
-  recyclebin.zig   读 $Recycle.Bin 的 $I / $R，还原、永久删除
+  recyclebin.zig   读 $Recycle.Bin 的 $I / $R，自己删到回收站、还原、永久删除
   recycle.zig      删到回收站（IFileOperation + 进度回调，撤销时还原）
   dragdrop.zig     拖出（SHDoDragDrop）和放置目标（转给目标文件夹的 Shell 放置目标）
   fastdelete.zig fastcopy.zig search.zig watcher.zig shell.zig prevhost.zig

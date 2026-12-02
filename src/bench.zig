@@ -1983,4 +1983,75 @@ fn benchRecycleBin(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     try out.print("\n检查：回收站里还剩这批文件 {d} 个（应为 0），回到原处的 {d} 个（应为 {d}）。" ++
         "Shell 的“还原”和“删除”每项都要走一遍右键菜单 / 文件操作引擎；zfe 直接做文件系统上同样的两步。\n", .{ left, back, ours_restore.items.len + shell_restore.items.len });
     try out.flush();
+
+    try benchMoveToBin(gpa, hwnd, dir.slice());
+}
+
+/// 删到回收站：zfe 自己写 `$I`、把文件改名成 `$R`，对比 IFileOperation。各删一半同样的文件。
+fn benchMoveToBin(gpa: std.mem.Allocator, hwnd: win32.HWND, dir: []const u16) !void {
+    const n = 600;
+    try out.print("\n| 删到回收站（{d} 个 1 KiB 文件，各删一半） | 耗时 | 每项 | 进了回收站 |\n|---|---:|---:|---:|\n", .{n});
+    var paths: std.ArrayList([:0]const u16) = .empty;
+    defer {
+        for (paths.items) |p| gpa.free(p);
+        paths.deinit(gpa);
+    }
+    for (0..n) |i| {
+        var p: PathBuf = .{};
+        _ = p.set(dir);
+        p.pushAscii("g{d}.txt", .{i});
+        const h = win32.CreateFileW(p.z(), win32.GENERIC_WRITE, 0, null, win32.CREATE_NEW, win32.FILE_ATTRIBUTE_NORMAL, null);
+        if (h == win32.INVALID_HANDLE_VALUE) continue;
+        var w: u32 = 0;
+        _ = win32.WriteFile(h, &file_payload, file_payload.len, &w, null);
+        windows.CloseHandle(h);
+        try paths.append(gpa, try gpa.dupeSentinel(u16, p.z(), 0));
+    }
+    const half = paths.items.len / 2;
+    const shell_before = shellListBin() catch 0;
+
+    var ours: std.ArrayList(recyclebin.Item) = .empty;
+    defer recyclebin.freeItems(gpa, &ours);
+    var fallback: std.ArrayList(usize) = .empty;
+    defer fallback.deinit(gpa);
+    const t0 = qpc();
+    const mr = try recyclebin.moveToBin(gpa, paths.items[0..half], &ours, &fallback);
+    const ours_ms = msSince(t0);
+    try out.print("| **zfe：写 $I + NtSetInformationFile 改名成 $R** | {d:.1} ms | {d:.3} ms | {d} |\n", .{ ours_ms, ours_ms / @as(f64, @floatFromInt(@max(1, half))), mr.moved });
+
+    const t1 = qpc();
+    const sr = recycle_op.recycle(gpa, hwnd, paths.items[half..], false) catch |e| {
+        try out.print("| Shell：IFileOperation（FOFX_RECYCLEONDELETE） | 失败：{t} | | |\n", .{e});
+        return;
+    };
+    defer recycle_op.freeEntries(gpa, sr.entries);
+    const shell_ms = msSince(t1);
+    try out.print("| Shell：IFileOperation（FOFX_RECYCLEONDELETE，资源管理器的做法） | {d:.1} ms | {d:.3} ms | {d} |\n\n", .{ shell_ms, shell_ms / @as(f64, @floatFromInt(@max(1, paths.items.len - half))), sr.entries.len });
+
+    if (mr.reason.len > 0) try out.print("有 {d} 个没法自己删、交给了 Shell，原因：{s}。\n", .{ fallback.items.len, mr.reason });
+    // 检查：自己删的在 Shell 的回收站视图里也看得到、原处没有了，并且能用自己的还原搬回来
+    const shell_after = shellListBin() catch 0;
+    var gone: usize = 0;
+    for (paths.items[0..half]) |p| {
+        if (win32.GetFileAttributesW(p) == win32.INVALID_FILE_ATTRIBUTES) gone += 1;
+    }
+    try out.print("检查：zfe 删的 {d} 个原处已不存在 {d} 个；Shell 的回收站视图里条目从 {d} 个变成 {d} 个（两种做法加起来应多 {d} 个）。\n", .{ half, gone, shell_before, shell_after, mr.moved + sr.entries.len });
+    const r = recyclebin.restore(ours.items);
+    var back: usize = 0;
+    for (paths.items[0..half]) |p| {
+        if (win32.GetFileAttributesW(p) != win32.INVALID_FILE_ATTRIBUTES) back += 1;
+    }
+    try out.print("自己删的再用自己的还原：还原 {d} 个，回到原处 {d} 个。\n", .{ r.restored, back });
+    // 清理：Shell 删的那一半永久删掉
+    var all: std.ArrayList(recyclebin.Item) = .empty;
+    defer recyclebin.freeItems(gpa, &all);
+    recyclebin.list(gpa, &all) catch {};
+    var mine: std.ArrayList(recyclebin.Item) = .empty;
+    defer mine.deinit(gpa);
+    for (all.items) |it| {
+        if (std.mem.startsWith(u16, it.original, dir) and it.original.len > dir.len + 2 and it.original[dir.len + 1] == 'g') try mine.append(gpa, it);
+    }
+    var stats: fastdelete.Stats = .{};
+    recyclebin.destroy(gpa, mine.items, &stats) catch {};
+    try out.flush();
 }

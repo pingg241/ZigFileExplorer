@@ -2171,11 +2171,37 @@ fn recycleSelection(self: *App) void {
         };
     }
     if (paths.items.len == 0) return;
-    const res = recycle.recycle(self.gpa, self.hwnd, paths.items, recycle.wantsConfirmation()) catch |e| return self.shellFailed("删除", e);
-    if (res.entries.len > 0) {
-        self.undo.push(self.gpa, .{ .recycle = res.entries });
-    } else self.gpa.free(res.entries);
+    if (recycle.wantsConfirmation() and !confirmRecycle(self, paths.items)) return;
+    _ = undo_mod.pushRecycled(self, paths.items, false, .new) catch |e| return self.shellFailed("删除", e);
     if (self.search.active) searchbox.rerun(self) else self.reloadSilent();
+}
+
+/// 用户在回收站属性里勾了“显示删除确认对话框”时，和资源管理器一样先问一句。
+fn confirmRecycle(self: *App, paths: []const [:0]const u16) bool {
+    var msg: [600:0]u16 = undefined;
+    var n: usize = 0;
+    const put = struct {
+        fn f(m: *[600:0]u16, at: *usize, s: []const u16) void {
+            const k = @min(s.len, m.len - at.*);
+            @memcpy(m[at.*..][0..k], s[0..k]);
+            at.* += k;
+        }
+    }.f;
+    if (paths.len == 1) {
+        const p = paths[0];
+        const base = p[(std.mem.lastIndexOfScalar(u16, p, '\\') orelse 0) + 1 ..];
+        put(&msg, &n, L("确定要把“"));
+        put(&msg, &n, base[0..@min(base.len, 200)]);
+        put(&msg, &n, L("”移到回收站吗？"));
+    } else {
+        var nb: [16]u8 = undefined;
+        const s8 = std.fmt.bufPrint(&nb, "{d}", .{paths.len}) catch "";
+        put(&msg, &n, L("确定要把这 "));
+        for (s8) |c| put(&msg, &n, &.{c});
+        put(&msg, &n, L(" 个项目移到回收站吗？"));
+    }
+    msg[n] = 0;
+    return win32.MessageBoxW(self.hwnd, msg[0..n :0], L("删除"), win32.MB_YESNO | win32.MB_ICONWARNING) == win32.IDYES;
 }
 
 fn editColors(self: *App, hdc: win32.HDC) win32.LRESULT {
