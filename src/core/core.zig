@@ -23,6 +23,7 @@ pub const compare = @import("compare.zig");
 pub const lnk = @import("lnk.zig");
 pub const library = @import("library.zig");
 pub const wsd = @import("wsd.zig");
+pub const copyname = @import("copyname.zig");
 
 test {
     _ = natural;
@@ -48,4 +49,5 @@ test {
     _ = lnk;
     _ = library;
     _ = wsd;
+    _ = copyname;
 }

@@ -378,6 +378,22 @@ fn copyTreeCase(threads: u32, tag: []const u8) !void {
     var again: fastcopy.Stats = .{};
     try fastcopy.copyItems(t.allocator, base, dst, &.{L("single.txt")}, .{ .threads = threads }, &again);
     try t.expectEqual(@as(u64, 1), again.failed.load(.monotonic));
+
+    // 同名冲突的三种处理：跳过、替换、保留两者（目标里换个名字）
+    var skip: fastcopy.Stats = .{};
+    try fastcopy.copyItems(t.allocator, base, dst, &.{L("src")}, .{ .threads = threads, .exists = .skip }, &skip);
+    try t.expectEqual(@as(u64, 0), skip.failed.load(.monotonic));
+    try t.expect(skip.skipped.load(.monotonic) >= 101);
+    try t.expectEqual(@as(u64, 0), skip.files.load(.monotonic));
+    var over: fastcopy.Stats = .{};
+    try fastcopy.copyItems(t.allocator, base, dst, &.{L("single.txt")}, .{ .threads = threads, .exists = .overwrite }, &over);
+    try t.expectEqual(@as(u64, 0), over.failed.load(.monotonic));
+    try t.expectEqual(@as(u64, 1), over.files.load(.monotonic));
+    var both: fastcopy.Stats = .{};
+    try fastcopy.copyItemsAs(t.allocator, base, dst, &.{ L("single.txt"), L("src") }, &.{ L("single (2).txt"), L("src (2)") }, .{ .threads = threads }, &both);
+    try t.expectEqual(@as(u64, 0), both.failed.load(.monotonic));
+    try t.expect(existsAt(out, L("single (2).txt")));
+    try t.expect(existsAt(out, L("src (2)\\a\\b\\readonly.txt")));
 }
 
 test "并行复制：批次拆分、只读文件、联接按链接复制、不覆盖已有文件" {

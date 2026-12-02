@@ -21,14 +21,27 @@ const core = @import("core");
 const win32 = @import("win32.zig");
 const nt = @import("nt.zig");
 
+/// 目标里已经有同名文件时（同名文件夹总是合并进去，和资源管理器一样）。
+pub const Exists = enum {
+    /// 记为失败（ERROR_FILE_EXISTS），不覆盖
+    fail,
+    /// 替换（目标是只读 / 隐藏 / 系统文件时先去掉这几个属性再替换）
+    overwrite,
+    /// 跳过，记进 `Stats.skipped`
+    skip,
+};
+
 pub const Options = struct {
     /// 0 = 自动（CPU 核数，最多 8）。1 = 只用调用线程。
     threads: u32 = 0,
-    /// 目标已存在时：false = 该项记为失败（ERROR_FILE_EXISTS），不覆盖。
-    overwrite: bool = false,
+    exists: Exists = .fail,
     /// 额外的 CopyFile2 标志（比如 COPY_FILE_NO_BUFFERING）。
     copy_flags: u32 = 0,
     cancel: ?*const std.atomic.Value(u32) = null,
+    /// 非 0 = 暂停：正在复制的文件停在当前块之后，没开始的文件等着
+    pause: ?*const std.atomic.Value(u32) = null,
+    /// 统计已复制的字节数（CopyFile2 的进度回调，每块调用一次）。基准测速时关掉，和以前一样。
+    track_bytes: bool = true,
 };
 
 pub const Stats = struct {
@@ -36,12 +49,21 @@ pub const Stats = struct {
     dirs: std.atomic.Value(u64) = .init(0),
     links: std.atomic.Value(u64) = .init(0),
     failed: std.atomic.Value(u64) = .init(0),
+    /// 目标已存在、按 `Exists.skip` 跳过的文件
+    skipped: std.atomic.Value(u64) = .init(0),
+    /// 已经写到目标的字节数（含正在复制的文件已完成的部分）
+    bytes: std.atomic.Value(u64) = .init(0),
     /// 第一个失败的 Win32 错误码（0 = 没有失败）。
     first_error: std.atomic.Value(u32) = .init(0),
 
     pub fn fail(s: *Stats, code: u32) void {
         _ = s.failed.fetchAdd(1, .monotonic);
         _ = s.first_error.cmpxchgStrong(0, if (code == 0) 1 else code, .monotonic, .monotonic);
+    }
+
+    /// 一个文件没复制成：把它已经算进 `bytes` 的那部分减回去。
+    fn unadd(s: *Stats, p: *const Progress) void {
+        if (p.counted > 0) _ = s.bytes.fetchSub(p.counted, .monotonic);
     }
 
     pub fn firstError(s: *const Stats) ?u32 {
@@ -62,6 +84,20 @@ pub fn copyItems(
     opts: Options,
     stats: *Stats,
 ) Error!void {
+    return copyItemsAs(gpa, src_dir, dst_dir, names, names, opts, stats);
+}
+
+/// 同上，但第 i 项在目标里叫 `dst_names[i]`（“保留两者”时改了名的那些）。
+pub fn copyItemsAs(
+    gpa: std.mem.Allocator,
+    src_dir: []const u16,
+    dst_dir: []const u16,
+    names: []const []const u16,
+    dst_names: []const []const u16,
+    opts: Options,
+    stats: *Stats,
+) Error!void {
+    std.debug.assert(names.len == dst_names.len);
     var sb: [core.path.max_len + 8]u16 = undefined;
     var db: [core.path.max_len + 8]u16 = undefined;
     const src_nt = try core.path.toNt(&sb, src_dir);
@@ -78,7 +114,7 @@ pub fn copyItems(
     var files: Batch = .{};
     defer files.names.deinit(gpa);
     var path_buf: [core.path.max_len + 1]u16 = undefined;
-    for (names) |name| {
+    for (names, dst_names) |name, dst_name| {
         const full = joinZ(&path_buf, src_nt, name) orelse {
             stats.fail(@backingInt(windows.Win32Error.FILENAME_EXCED_RANGE));
             continue;
@@ -89,7 +125,9 @@ pub fn copyItems(
             continue;
         }
         if (attrs & attr_dir != 0 and attrs & attr_reparse == 0) {
-            ctx.pushDir(src_nt, dst_nt, name) catch stats.fail(@backingInt(windows.Win32Error.NOT_ENOUGH_MEMORY));
+            ctx.pushDirAs(src_nt, dst_nt, name, dst_name) catch stats.fail(@backingInt(windows.Win32Error.NOT_ENOUGH_MEMORY));
+        } else if (!std.mem.eql(u16, name, dst_name)) {
+            ctx.pushOne(src_nt, dst_nt, name, dst_name) catch stats.fail(@backingInt(windows.Win32Error.NOT_ENOUGH_MEMORY));
         } else {
             files.add(gpa, name) catch stats.fail(@backingInt(windows.Win32Error.NOT_ENOUGH_MEMORY));
         }
@@ -142,10 +180,10 @@ const Batch = struct {
 };
 
 const Job = struct {
-    kind: enum { dir, files },
+    kind: enum { dir, files, one },
     /// NT 路径。dir：要复制的源目录本身；files：这些文件所在的源目录。
     src: []u16,
-    /// NT 路径。dir：要创建的目标目录；files：目标目录。
+    /// NT 路径。dir：要创建的目标目录；files：目标目录；one：源和目标都是文件本身的完整路径。
     dst: []u16,
     /// files：以 0 分隔的文件名。
     names: []u16 = &.{},
@@ -185,11 +223,34 @@ const Ctx = struct {
     }
 
     fn pushDir(c: *Ctx, src_parent: []const u16, dst_parent: []const u16, name: []const u16) !void {
+        return c.pushDirAs(src_parent, dst_parent, name, name);
+    }
+
+    fn pushDirAs(c: *Ctx, src_parent: []const u16, dst_parent: []const u16, name: []const u16, dst_name: []const u16) !void {
         const src = try std.mem.concat(c.gpa, u16, &.{ src_parent, sep(src_parent), name });
         errdefer c.gpa.free(src);
-        const dst = try std.mem.concat(c.gpa, u16, &.{ dst_parent, sep(dst_parent), name });
+        const dst = try std.mem.concat(c.gpa, u16, &.{ dst_parent, sep(dst_parent), dst_name });
         errdefer c.gpa.free(dst);
         try c.push(.{ .kind = .dir, .src = src, .dst = dst });
+    }
+
+    /// 单个改了名的文件（“保留两者”）。
+    fn pushOne(c: *Ctx, src_parent: []const u16, dst_parent: []const u16, name: []const u16, dst_name: []const u16) !void {
+        const src = try std.mem.concat(c.gpa, u16, &.{ src_parent, sep(src_parent), name });
+        errdefer c.gpa.free(src);
+        const dst = try std.mem.concat(c.gpa, u16, &.{ dst_parent, sep(dst_parent), dst_name });
+        errdefer c.gpa.free(dst);
+        try c.push(.{ .kind = .one, .src = src, .dst = dst });
+    }
+
+    fn paused(c: *const Ctx) bool {
+        const f = c.opts.pause orelse return false;
+        return f.load(.monotonic) != 0;
+    }
+
+    /// 暂停着就等（取消了马上返回）。
+    fn waitWhilePaused(c: *const Ctx) void {
+        while (c.paused() and !c.canceled()) win32.Sleep(50);
     }
 
     /// 把批次交出去（成功后 `b` 被清空，可以继续装下一批）。
@@ -227,9 +288,23 @@ const Ctx = struct {
             defer c.jobDone();
             defer job.free(c.gpa);
             if (c.canceled()) continue;
+            c.waitWhilePaused();
             switch (job.kind) {
                 .dir => c.copyDir(job.src, job.dst, buf),
                 .files => c.copyFiles(job.src, job.dst, job.names),
+                .one => {
+                    var a: [core.path.max_len + 1]u16 = undefined;
+                    var b: [core.path.max_len + 1]u16 = undefined;
+                    if (job.src.len > core.path.max_len or job.dst.len > core.path.max_len) {
+                        c.stats.fail(@backingInt(windows.Win32Error.FILENAME_EXCED_RANGE));
+                        continue;
+                    }
+                    @memcpy(a[0..job.src.len], job.src);
+                    a[job.src.len] = 0;
+                    @memcpy(b[0..job.dst.len], job.dst);
+                    b[job.dst.len] = 0;
+                    c.copyOne(a[0..job.src.len :0], b[0..job.dst.len :0]);
+                },
             }
         }
     }
@@ -240,6 +315,7 @@ const Ctx = struct {
         var it = std.mem.splitScalar(u16, packed_names, 0);
         while (it.next()) |name| {
             if (name.len == 0) continue;
+            c.waitWhilePaused();
             if (c.canceled()) return;
             const s = joinZ(&a, src_dir, name) orelse {
                 c.stats.fail(@backingInt(windows.Win32Error.FILENAME_EXCED_RANGE));
@@ -259,19 +335,46 @@ const Ctx = struct {
         // 先按普通文件复制；如果源是链接，属性里有 REPARSE_POINT，下面再按链接复制。
         const attrs = win32.GetFileAttributesW(sz);
         var flags = c.opts.copy_flags;
-        if (!c.opts.overwrite) flags |= win32.COPY_FILE_FAIL_IF_EXISTS;
+        if (c.opts.exists != .overwrite) flags |= win32.COPY_FILE_FAIL_IF_EXISTS;
         var is_link = false;
         if (attrs != win32.INVALID_FILE_ATTRIBUTES and attrs & attr_reparse != 0) {
             is_link = true;
             flags |= win32.COPY_FILE_COPY_SYMLINK;
             if (attrs & attr_dir != 0) flags |= win32.COPY_FILE_DIRECTORY | win32.COPY_FILE_OPEN_AND_COPY_REPARSE_POINT;
         }
-        const params: win32.COPYFILE2_EXTENDED_PARAMETERS = .{ .dwCopyFlags = flags };
-        const hr = win32.CopyFile2(sz, dz, &params);
+        var prog: Progress = .{ .c = c };
+        const track = c.opts.track_bytes or c.opts.pause != null or c.opts.cancel != null;
+        const params: win32.COPYFILE2_EXTENDED_PARAMETERS = .{
+            .dwCopyFlags = flags,
+            .pProgressRoutine = if (track) &Progress.routine else null,
+            .pvCallbackContext = if (track) &prog else null,
+        };
+        var hr = win32.CopyFile2(sz, dz, &params);
+        if (hr < 0 and c.opts.exists == .overwrite and hrToWin32(hr) == @backingInt(windows.Win32Error.ACCESS_DENIED)) {
+            // 目标是只读 / 隐藏 / 系统文件：CopyFile2 不肯覆盖，去掉这几个属性再试一次（资源管理器替换时也这样）
+            const da = win32.GetFileAttributesW(dz);
+            const sticky: u32 = 0x1 | 0x2 | 0x4; // READONLY | HIDDEN | SYSTEM
+            if (da != win32.INVALID_FILE_ATTRIBUTES and da & attr_dir == 0 and da & sticky != 0 and
+                win32.SetFileAttributesW(dz, da & ~sticky).toBool())
+            {
+                c.stats.unadd(&prog);
+                prog = .{ .c = c };
+                hr = win32.CopyFile2(sz, dz, &params);
+            }
+        }
         if (hr >= 0) {
             _ = (if (is_link) &c.stats.links else &c.stats.files).fetchAdd(1, .monotonic);
         } else {
-            c.stats.fail(hrToWin32(hr));
+            const code = hrToWin32(hr);
+            c.stats.unadd(&prog); // 没复制成的部分不算进进度
+            const exists = code == @backingInt(windows.Win32Error.FILE_EXISTS) or code == @backingInt(windows.Win32Error.ALREADY_EXISTS);
+            if (exists and c.opts.exists == .skip) {
+                _ = c.stats.skipped.fetchAdd(1, .monotonic);
+            } else if (code == @backingInt(windows.Win32Error.REQUEST_ABORTED) and c.canceled()) {
+                // 取消：不算失败
+            } else {
+                c.stats.fail(code);
+            }
         }
     }
 
@@ -347,6 +450,46 @@ const Ctx = struct {
         }
         // 最后不满一批的文件自己复制，省一次入队
         if (batch.count > 0) c.copyFiles(src, dst, batch.names.items);
+    }
+};
+
+/// CopyFile2 进度回调的上下文：记住这个文件已经算进 `Stats.bytes` 的字节数，按差值累加。
+const Progress = struct {
+    c: *Ctx,
+    counted: u64 = 0,
+
+    /// winbase.h 的 COPYFILE2_MESSAGE，只用到“块完成”这一种（Info 联合体从偏移 8 开始）。
+    const Message = extern struct {
+        type: u32,
+        padding: u32,
+        stream_number: u32,
+        flags: u32,
+        source: ?*anyopaque,
+        destination: ?*anyopaque,
+        chunk_number: u64,
+        chunk_size: u64,
+        stream_size: u64,
+        stream_bytes: u64,
+        total_file_size: u64,
+        total_bytes: u64,
+    };
+    const CHUNK_FINISHED = 2; // COPYFILE2_CALLBACK_CHUNK_FINISHED
+    const CONTINUE = 0; // COPYFILE2_PROGRESS_CONTINUE
+    const CANCEL = 1; // COPYFILE2_PROGRESS_CANCEL
+
+    fn routine(m: *const Message, ctx: ?*anyopaque) callconv(.winapi) u32 {
+        const p: *Progress = @ptrCast(@alignCast(ctx.?));
+        if (m.type == CHUNK_FINISHED and m.total_bytes > p.counted) {
+            _ = p.c.stats.bytes.fetchAdd(m.total_bytes - p.counted, .monotonic);
+            p.counted = m.total_bytes;
+        }
+        // 暂停：停在这一块之后，直到继续或取消
+        p.c.waitWhilePaused();
+        return if (p.c.canceled()) CANCEL else CONTINUE;
+    }
+
+    comptime {
+        if (@sizeOf(usize) == 8) std.debug.assert(@offsetOf(Message, "total_bytes") == 72);
     }
 };
 

@@ -23,6 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: 检查脚本里的弯引号（PowerShell 会把它们当成引号）
+        run: python ci/check-ps-quotes.py .github/workflows/windows.yml ci/compare-arke.ps1
+
       - name: 安装锁定版本的 Zig（sha256 校验）
         shell: pwsh
         run: |
@@ -124,7 +127,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库、详细信息窗格、网络
+      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库、详细信息窗格、网络
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -171,6 +174,43 @@ jobs:
           WaitFor { (Test-Path (Join-Path $dst 'tree')) -and (Get-ChildItem -Recurse -File (Join-Path $dst 'tree')).Count -eq 600 } 'Ctrl+V 粘贴了整棵树（600 个文件）'
           Start-Sleep -Milliseconds 500
           Snap "e2e-paste"
+
+          # 同名冲突：再粘贴一次 tree，弹出自己的冲突对话框；Esc 什么都不做，再来一次选「保留两者」
+          [System.Windows.Forms.SendKeys]::SendWait('^v')
+          Start-Sleep -Milliseconds 800
+          Snap "e2e-conflict"
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 800
+          if (Test-Path (Join-Path $dst 'tree (2)')) { Snap "e2e-fail"; throw "冲突对话框按 Esc 后还是复制了" }
+          [System.Windows.Forms.SendKeys]::SendWait('^v')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{ENTER}')
+          WaitFor { (Test-Path (Join-Path $dst 'tree (2)')) -and (Get-ChildItem -Recurse -File (Join-Path $dst 'tree (2)')).Count -eq 600 } '同名冲突选「保留两者」：复制成 tree (2)，600 个文件'
+          # 同名文件选「替换」（第一个选项，回车）
+          Set-Content -Path (Join-Path $src 'one.txt') -Value 'new'
+          Set-Content -Path (Join-Path $dst 'one.txt') -Value 'old'
+          powershell.exe -NoProfile -Command "Set-Clipboard -Path '$(Join-Path $src 'one.txt')'"
+          if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^v')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          WaitFor { (Get-Content (Join-Path $dst 'one.txt')) -eq 'new' } '同名冲突选「替换」：one.txt 被替换'
+          # 选「跳过」：内容不变
+          Set-Content -Path (Join-Path $dst 'one.txt') -Value 'keep'
+          [System.Windows.Forms.SendKeys]::SendWait('^v')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{ENTER}')
+          Start-Sleep -Milliseconds 1000
+          if ((Get-Content (Join-Path $dst 'one.txt')) -ne 'keep') { Snap "e2e-fail"; throw "选「跳过」后 one.txt 还是被改了" }
+          "✓ 同名冲突选「跳过」：one.txt 没动"
+          # 粘贴回来源文件夹：起「- 副本」名字（剪贴板里是 dst\one.txt，粘贴进 dst）
+          powershell.exe -NoProfile -Command "Set-Clipboard -Path '$(Join-Path $dst 'one.txt')'"
+          if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^v')
+          WaitFor { Test-Path (Join-Path $dst 'one - 副本.txt') } '粘贴回同一个文件夹：生成「one - 副本.txt」'
+          if ($p.HasExited) { throw "zfe.exe 处理同名冲突后退出，代码 $($p.ExitCode)" }
 
           [System.Windows.Forms.SendKeys]::SendWait('^+n')
           WaitFor { Test-Path (Join-Path $dst '新建文件夹') } 'Ctrl+Shift+N 新建了文件夹'
@@ -1061,7 +1101,7 @@ jobs:
           $lsel = (Get-Clipboard -Raw).Trim().Trim('"')
           "文档库里键入 zfelib → $lsel"
           Remove-Item $libFile -ErrorAction SilentlyContinue
-          if ($lsel -ine $libFile) { Snap "e2e-fail"; throw "文档库里没有列出“文档”文件夹里的 zfelibtest.txt" }
+          if ($lsel -ine $libFile) { Snap "e2e-fail"; throw "文档库里没有列出「文档」文件夹里的 zfelibtest.txt" }
           "✓ 库：shell:Libraries → 文档库，列出了文档文件夹里的文件"
 
           # 网络：在局域网里找计算机（runner 上多半找不到，只确认不崩、能显示）
@@ -1070,7 +1110,7 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait('shell:NetworkPlacesFolder{ENTER}')
           Start-Sleep -Milliseconds 3000
           Snap "e2e-network"
-          if ($p.HasExited) { throw "zfe.exe 打开“网络”后退出，代码 $($p.ExitCode)" }
+          if ($p.HasExited) { throw "zfe.exe 打开「网络」后退出，代码 $($p.ExitCode)" }
           "✓ 网络视图"
           if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }
           Stop-Process -Id $p.Id

@@ -128,6 +128,7 @@ pub const XBUTTON2 = 0x0002;
 
 pub const VK_BACK = 0x08;
 pub const VK_TAB = 0x09;
+pub const VK_SPACE = 0x20;
 pub const VK_OEM_5 = 0xDC; // 美式键盘的 \ |
 pub const VK_RETURN = 0x0D;
 pub const VK_CONTROL = 0x11;
@@ -457,6 +458,7 @@ pub const WM_INITMENUPOPUP = 0x0117;
 pub const WM_MENUCHAR = 0x0120;
 pub const WM_RBUTTONDOWN = 0x0204;
 pub const WM_RBUTTONUP = 0x0205;
+pub const WM_MBUTTONDOWN = 0x0207;
 pub const WM_TIMER = 0x0113;
 pub const WM_SETFONT = 0x0030;
 pub const WM_GETDLGCODE = 0x0087;
@@ -536,6 +538,21 @@ pub extern "kernel32" fn WaitForMultipleObjects(u32, [*]const windows.HANDLE, BO
 pub extern "kernel32" fn GetOverlappedResult(windows.HANDLE, *OVERLAPPED, *u32, BOOL) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CancelIoEx(windows.HANDLE, ?*OVERLAPPED) callconv(.winapi) BOOL;
 pub extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) BOOL;
+pub const MOVEFILE_REPLACE_EXISTING: u32 = 0x00000001; // winbase.h
+/// fileapi.h 的 WIN32_FILE_ATTRIBUTE_DATA（FILETIME 是两个 DWORD，按 4 字节对齐，共 36 字节）
+pub const WIN32_FILE_ATTRIBUTE_DATA = extern struct {
+    dwFileAttributes: u32,
+    ftCreationTime: [2]u32,
+    ftLastAccessTime: [2]u32,
+    ftLastWriteTime: [2]u32,
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+};
+comptime {
+    std.debug.assert(@sizeOf(WIN32_FILE_ATTRIBUTE_DATA) == 36);
+}
+pub const GetFileExInfoStandard = 0; // minwinbase.h GET_FILEEX_INFO_LEVELS
+pub extern "kernel32" fn GetFileAttributesExW([*:0]const u16, u32, *WIN32_FILE_ATTRIBUTE_DATA) callconv(.winapi) BOOL;
 
 // ---- 地址栏（面包屑、路径输入、子文件夹下拉菜单）
 pub const VK_F4 = 0x73;
@@ -555,6 +572,7 @@ pub const SHACF_FILESYSTEM = 0x00000001;
 pub extern "shlwapi" fn SHAutoComplete(HWND, u32) callconv(.winapi) i32;
 pub const MF_CHECKED = 0x0008;
 pub const FILE_ATTRIBUTE_DIRECTORY = 0x10;
+pub const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
 
 // ---- 导航窗格
 pub const IDC_SIZEWE: usize = 32644;

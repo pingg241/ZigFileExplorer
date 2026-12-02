@@ -33,6 +33,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 - **打开文件夹**：原生 NT API 枚举（后台线程、可中途取消），详细信息视图（名称、修改日期、类型、大小，右键列标题可加创建日期、访问日期、属性；拖分隔线调列宽，双击分隔线调到合适宽度，列设置记在注册表里；类型名和资源管理器一样，每种扩展名只问一次系统，基准第 16 节），点任意列标题排序（自然排序，文件夹在前）；
   **文件夹大小**：本机固定磁盘上打开文件夹后，后台多线程算出每个子文件夹的总大小显示在“大小”列（资源管理器要逐个开属性看），按大小排序时文件夹也按大小排，命令面板可关（基准第 17 节）
 - **文件操作**：多选、复制 / 剪切 / 粘贴（并行复制、同盘移动）、删除到回收站、永久删除（并行 + POSIX 删除语义）、
+  同名冲突对话框（替换 / 跳过 / 保留两者）、粘贴回原文件夹起“- 副本”名字、右下角进度卡片（速度、剩余时间、暂停、取消）、
   重命名和批量重命名、新建文件夹、撤销 / 重做（删到回收站的能还原）、
   拖放（拖到别的程序或文件夹，从别处拖进来；放到文件夹行上就放进那个文件夹）、
   Shell 右键菜单、属性；目录变化自动刷新；
@@ -101,7 +102,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 | 地址栏 | Ctrl+L / Alt+D / F4 |
 | 搜索 | Ctrl+F / Ctrl+E / F3，Esc 退出搜索 |
 | 标签页 | Ctrl+T 新建，Ctrl+W 关闭，Ctrl+Tab 切换，中键在新标签页打开文件夹 |
-| 双栏 | Ctrl+\ 或工具栏按钮开关，Tab 或点击切换当前栏；Shift+F5 复制到另一栏，Shift+F6 移动到另一栏（能自己做就走并行复制 / 同卷改名，有冲突交给系统对话框） |
+| 双栏 | Ctrl+\ 或工具栏按钮开关，Tab 或点击切换当前栏；Shift+F5 复制到另一栏，Shift+F6 移动到另一栏（能自己做就走并行复制 / 同卷改名，有冲突用自己的对话框） |
 | 预览窗格 | Alt+P 或工具栏按钮，左边缘拖动调整宽度；Alt+Shift+P 详细信息窗格 |
 | 视图 | Ctrl+Shift+1 超大图标，Ctrl+Shift+2 大图标，Ctrl+Shift+3 中等图标，Ctrl+Shift+4 小图标，Ctrl+Shift+6 详细信息，Ctrl+Shift+7 平铺，Ctrl+滚轮缩放 |
 
@@ -130,7 +131,7 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   wsd.zig          WS-Discovery 报文（拼 Probe、解析 ProbeMatches）
   lnk.zig          解析 .lnk 快捷方式（按 MS-SHLLINK 规范取目标路径、属性、大小）
   index.zig        整卷文件名索引（按列存储、父文件夹链判断范围、多线程搜索、增量更新）
-  dirinfo.zig path.zig format.zig filetype.zig
+  dirinfo.zig path.zig format.zig filetype.zig copyname.zig
 src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文件核对过）
   dirscan.zig      NtOpenFile + NtQueryDirectoryFile
   mft.zig          读 MFT 建索引（FSCTL_ENUM_USN_DATA），跟着 USN 日志更新（FSCTL_READ_USN_JOURNAL）
@@ -173,6 +174,7 @@ src/ui/
   libview.zig      库视图（“库”和某个库里合并的内容）
   history.zig      后退 / 前进按钮的最近位置列表
   detailspane.zig  详细信息窗格
+  transfer.zig     复制 / 移动的同名冲突对话框和进度卡片
   viewmem.zig      每个文件夹记住视图、排序和分组
   tabs.zig split.zig grid.zig preview.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig
