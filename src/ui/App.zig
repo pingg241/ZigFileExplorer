@@ -40,6 +40,7 @@ const binview = @import("binview.zig");
 const zipview = @import("zipview.zig");
 const marquee = @import("marquee.zig");
 const typename = @import("typename.zig");
+const viewmem = @import("viewmem.zig");
 const quickpins = @import("quickpins.zig");
 const settings_mod = @import("settings.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
@@ -401,6 +402,15 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
     if (mode != .silent) {
         self.status = .loading;
         self.restartWatcher();
+        // 这个文件夹记着自己的视图和排序就用上（viewmem.zig）
+        if (viewmem.get(target)) |sv| {
+            self.sort_key = sv.sort_key;
+            self.sort_dir = sv.sort_dir;
+            if (sv.view != self.view) {
+                self.view = sv.view;
+                grid.onViewChanged(self);
+            }
+        }
     }
     const sizes = self.wantFolderSizes(target);
     var known: std.ArrayList(loader_mod.Known) = .empty;
@@ -753,7 +763,14 @@ fn setSort(self: *App, key: entries.SortKey) void {
         self.sort_key = key;
         self.sort_dir = .asc;
     }
+    self.rememberView();
     self.resort();
+}
+
+/// 记下这个文件夹的视图和排序（用户改了才调）。
+pub fn rememberView(self: *const App) void {
+    if (self.path.items.len == 0 or binview.active(self) or self.zip != null) return;
+    viewmem.put(self.path.items, .{ .view = self.view, .sort_key = self.sort_key, .sort_dir = self.sort_dir });
 }
 
 /// 按当前排序方式重排（焦点和范围起点跟着条目走）。

@@ -250,6 +250,7 @@ pub fn setView(self: *App, v: View) void {
     self.endRename(true);
     // 保持焦点项可见，滚动位置按新布局重算
     self.view = v;
+    self.rememberView();
     onViewChanged(self);
 }
 
