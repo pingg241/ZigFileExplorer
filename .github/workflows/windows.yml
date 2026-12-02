@@ -152,6 +152,21 @@ jobs:
             Snap "e2e-fail"
             throw "超时：$what"
           }
+          # 键入名字选中一项（类型选择：第一个字从焦点的下一项找起，所以焦点刚好在别的 p 开头的项上时
+          # 会落到别处）。用“复制路径”（Ctrl+Shift+C）核对选中的是不是它，不是就等类型选择清零再敲一遍
+          function SelectByName([string]$name) {
+            for ($i = 0; $i -lt 12; $i++) {
+              Start-Sleep -Milliseconds 1100
+              [System.Windows.Forms.SendKeys]::SendWait($name)
+              Start-Sleep -Milliseconds 300
+              [System.Windows.Forms.SendKeys]::SendWait('^+c')
+              Start-Sleep -Milliseconds 200
+              $c = (Get-Clipboard -Raw)
+              if ($c -and $c.TrimEnd().EndsWith('\' + $name + '"')) { "✓ 选中 $name"; return }
+            }
+            Snap "e2e-fail"
+            throw "键入名字选不中 $name（最后复制到的路径：$c）"
+          }
           $root = Join-Path $env:TEMP 'zfe-e2e'
           $src = Join-Path $root 'src'
           $dst = Join-Path $root 'dst'
@@ -572,8 +587,7 @@ jobs:
           Start-Sleep -Milliseconds 300
           [System.Windows.Forms.SendKeys]::SendWait(($root -replace '~', '{~}') + '{ENTER}')
           Start-Sleep -Milliseconds 1000
-          [System.Windows.Forms.SendKeys]::SendWait('pack')
-          Start-Sleep -Milliseconds 300
+          SelectByName 'pack'
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
           Start-Sleep -Milliseconds 500
           [System.Windows.Forms.SendKeys]::SendWait('compress zip')
@@ -593,8 +607,7 @@ jobs:
           # 解开核对：中文名（PAX path）和内容都要对
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
           Start-Sleep -Milliseconds 1200
-          [System.Windows.Forms.SendKeys]::SendWait('pack')
-          Start-Sleep -Milliseconds 300
+          SelectByName 'pack'
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
           Start-Sleep -Milliseconds 500
           [System.Windows.Forms.SendKeys]::SendWait('compress tar gz')
@@ -607,7 +620,8 @@ jobs:
           New-Item -ItemType Directory -Force $tchk | Out-Null
           tar.exe -xzf $newtgz -C $tchk
           "tar.exe 解开 pack.tar.gz 的退出码 $LASTEXITCODE"
-          Get-ChildItem -Recurse $tchk | ForEach-Object { '  tar.exe 解出：' + $_.FullName.Substring($tchk.Length) }
+          $tlen = (Get-Item $tchk).FullName.Length
+          Get-ChildItem -Recurse $tchk | ForEach-Object { '  tar.exe 解出：' + $_.FullName.Substring($tlen) }
           if (-not (Test-Path (Join-Path $tchk 'pack\top.txt'))) { Snap "e2e-fail"; throw "tar.exe 没从 pack.tar.gz 解出 top.txt" }
           # 中文名另外用 .NET 的 TarReader 读：上一轮 tar.exe 退出码 0 却找不到“内层\说明.txt”，
           # 猜是它在英文系统上按当前代码页转名字（上面列出的解出结果可以印证），所以名字和内容以 TarReader 为准
@@ -1202,6 +1216,31 @@ jobs:
           Snap "e2e-nav-expand"
           if ($p.HasExited) { throw "zfe.exe 展开导航窗格后退出，代码 $($p.ExitCode)" }
           "✓ 导航窗格展开到当前文件夹"
+          # 按尺寸分组：每个不同的尺寸一组，从小到大，没有尺寸的（文件夹 sub、文本……）归最后的“未指定”，
+          # 所以第一项是 tiny.png；再按时长分组看一眼（wav 一组一组），最后取消分组
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('group by dimensions')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          $tinyPath = '"' + (Join-Path $pics.FullName 'tiny.png') + '"'
+          WaitFor { [System.Windows.Forms.SendKeys]::SendWait('{HOME}^+c'); Start-Sleep -Milliseconds 200; (Get-Clipboard -Raw) -eq $tinyPath } "按尺寸分组后第一项是 tiny.png"
+          Snap "e2e-group-dimensions"
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('group by length')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 1500
+          Snap "e2e-group-duration"
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('group by none')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 500
+          if ($p.HasExited) { throw "zfe.exe 按属性列分组后退出，代码 $($p.ExitCode)" }
+          "✓ 按属性列分组（尺寸、时长）"
           # 恢复默认的列（菜单最后一项）
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
           Start-Sleep -Milliseconds 500

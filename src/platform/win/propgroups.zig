@@ -1,6 +1,6 @@
-//! 资源管理器按“大小”分组时用的档位，直接问系统的属性系统要（System.Size 的属性描述里定义的
-//! 枚举区间：每档的下限和本地化好的名字，资源管理器分组、搜索框“大小”筛选菜单都用这份定义）。
-//! 只在第一次按大小分组时问一次。
+//! 资源管理器按“大小”（以及“时长”）分组时用的档位，直接问系统的属性系统要（System.Size、
+//! System.Media.Duration 的属性描述里定义的枚举区间：每档的下限和本地化好的名字，资源管理器分组、
+//! 搜索框筛选菜单都用这份定义）。只在第一次按它分组时问一次。
 //!
 //! 文档：PSGetPropertyDescription、IPropertyDescription::GetEnumTypeList、IPropertyEnumType
 //!   https://learn.microsoft.com/windows/win32/api/propsys/nf-propsys-psgetpropertydescription
@@ -18,9 +18,11 @@ const win32 = @import("win32.zig");
 const GUID = com.GUID;
 const HRESULT = com.HRESULT;
 
-const PROPERTYKEY = extern struct { fmtid: GUID, pid: u32 };
+pub const PROPERTYKEY = extern struct { fmtid: GUID, pid: u32 };
 /// propkey.h：PKEY_Size = {B725F130-47EF-101A-A5F1-02608C9EEBAC}, 12
-const PKEY_Size: PROPERTYKEY = .{ .fmtid = GUID.parse("{b725f130-47ef-101a-a5f1-02608c9eebac}"), .pid = 12 };
+pub const PKEY_Size: PROPERTYKEY = .{ .fmtid = GUID.parse("{b725f130-47ef-101a-a5f1-02608c9eebac}"), .pid = 12 };
+/// propkey.h：PKEY_Media_Duration = {64440490-4C8B-11D1-8B70-080036B11A03}, 3（单位 100 ns）
+pub const PKEY_Media_Duration: PROPERTYKEY = .{ .fmtid = GUID.parse("{64440490-4c8b-11d1-8b70-080036b11a03}"), .pid = 3 };
 const IID_IPropertyDescription = GUID.parse("{6f79d558-3e96-4549-a1d1-7d75d2288814}");
 const IID_IPropertyEnumTypeList = GUID.parse("{a99400f4-3d84-4557-94ba-1242fb2cc9a6}");
 const IID_IPropertyEnumType = GUID.parse("{11e1fbf9-2d56-4a6b-8db3-7cd193a471f2}");
@@ -62,8 +64,13 @@ fn number(v: *const PROPVARIANT) ?u64 {
 
 /// 读系统的大小档位，名字放进 `arena`。读不到（或格式不认识）返回 null，调用方用 core 里的默认档位。
 pub fn sizeRanges(arena: std.mem.Allocator) ?[]core.groups.SizeRange {
+    return ranges(arena, &PKEY_Size);
+}
+
+/// 任一数值属性在属性描述里定义的分组档位（大小、时长……），下限用属性自己的单位。
+pub fn ranges(arena: std.mem.Allocator, key: *const PROPERTYKEY) ?[]core.groups.SizeRange {
     var pd: ?*anyopaque = null;
-    if (PSGetPropertyDescription(&PKEY_Size, &IID_IPropertyDescription, &pd) < 0 or pd == null) return null;
+    if (PSGetPropertyDescription(key, &IID_IPropertyDescription, &pd) < 0 or pd == null) return null;
     defer com.release(pd.?);
     var tl: ?*anyopaque = null;
     if (com.call(fn (*anyopaque, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT, pd.?, 20, .{ &IID_IPropertyEnumTypeList, &tl }) < 0 or tl == null) return null;

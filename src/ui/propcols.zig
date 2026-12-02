@@ -116,12 +116,24 @@ fn orWant(a: Want, b: Want) Want {
     return @bitCast(@as(u8, @bitCast(a)) | @as(u8, @bitCast(b)));
 }
 
-/// 现在打开的属性列（加上正在按它排序的属性列）一共要哪些。
+/// 现在打开的属性列（加上正在按它排序、分组的属性列）一共要哪些。
 fn wanted(self: *const App) Want {
     var w: Want = .{};
     for (self.columns.slice()) |c| w = orWant(w, wantOf(c.kind));
     if (kindOfSort(self.sort_key)) |k| w = orWant(w, wantOf(k));
+    if (kindOfGroup(self.group_by)) |k| w = orWant(w, wantOf(k));
     return w;
+}
+
+pub fn kindOfGroup(key: core.groups.Key) ?columns.Kind {
+    return switch (key) {
+        .dimensions => .dimensions,
+        .duration => .duration,
+        .authors => .authors,
+        .title => .title,
+        .tags => .tags,
+        else => null,
+    };
 }
 
 fn kindOfSort(key: core.entries.SortKey) ?columns.Kind {
@@ -205,6 +217,53 @@ pub const SortVals = struct {
 /// 记下 sort_wait，全部读完后 `onResults` 再重排一次。
 pub fn sortVals(self: *App) SortVals {
     const kind = kindOfSort(self.sort_key) orelse return .{};
+    var missing = false;
+    const v = valsOf(self, kind, &missing);
+    self.props.sort_wait = self.props.sort_wait or missing;
+    return v;
+}
+
+/// 按属性列分组要的值：每个条目的 `groups.Value`（文字借用缓存里的；尺寸的文字是格式化好的，放进 `arena`）。
+/// 还没读到的排队去读，记下 sort_wait，读完后 `onResults` 重排、重新分组。
+pub fn groupVals(self: *App, kind: columns.Kind, arena: std.mem.Allocator) ?[]core.groups.Value {
+    const n = self.list.len();
+    const need = wanted(self);
+    const out = arena.alloc(core.groups.Value, n) catch return null;
+    var missing = false;
+    for (out, 0..) |*o, i| {
+        const idx: u32 = @intCast(i);
+        const e = ensure(self, idx, need);
+        const ready = if (e) |x| x.done and !x.queued else true;
+        if (!ready) missing = true;
+        const p: mediaprops.Props = if (e != null and ready) e.?.props else .{};
+        o.* = switch (kind) {
+            .dimensions => if (p.size) |sz| blk: {
+                var buf: [40]u16 = undefined;
+                const txt = arena.dupe(u16, core.mediainfo.formatSize(&buf, sz)) catch return null;
+                break :blk .{ .has = true, .num = std.math.mul(u64, sz.w, sz.h) catch std.math.maxInt(u64), .text = txt };
+            } else .{ .has = false },
+            .duration => if (p.duration_ms) |ms| .{ .has = true, .num = ms } else .{ .has = false },
+            else => blk: {
+                var buf: [40]u16 = undefined;
+                const txt = format(p, kind, &buf); // 文字类直接返回缓存里的，不用 buf
+                break :blk if (txt.len == 0) .{ .has = false } else .{ .has = true, .text = txt };
+            },
+        };
+    }
+    self.props.sort_wait = self.props.sort_wait or missing;
+    return out;
+}
+
+/// 分组标题：第 `idx` 项的属性值（文字类直接借用缓存）。
+pub fn groupLabel(self: *App, kind: columns.Kind, idx: u32, buf: *[40]u16) []const u16 {
+    var pb: [core.path.max_len + 1]u16 = undefined;
+    const full = self.fullPathZ(&pb, idx) orelse return &.{};
+    const e = self.props.map.getPtr(full) orelse return &.{};
+    if (!e.done) return &.{};
+    return format(e.props, kind, buf);
+}
+
+fn valsOf(self: *App, kind: columns.Kind, missing_out: *bool) SortVals {
     const n = self.list.len();
     const need = wanted(self);
     var v: SortVals = .{};
@@ -236,7 +295,7 @@ pub fn sortVals(self: *App) SortVals {
             }) orelse &.{};
         }
     }
-    self.props.sort_wait = missing;
+    missing_out.* = missing;
     return v;
 }
 
@@ -327,6 +386,9 @@ pub fn onResults(self: *App) void {
         e.done = true;
         e.queued = false;
     }
-    if (idle and s.sort_wait and kindOfSort(self.sort_key) != null) return self.resort();
+    if (idle and s.sort_wait and (kindOfSort(self.sort_key) != null or kindOfGroup(self.group_by) != null)) {
+        s.sort_wait = false;
+        return self.resort();
+    }
     self.invalidate();
 }

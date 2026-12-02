@@ -13,6 +13,7 @@ const d2d = @import("../platform/win/d2d.zig");
 const win32 = @import("../platform/win/win32.zig");
 const propgroups = @import("../platform/win/propgroups.zig");
 const grid = @import("grid.zig");
+const propcols = @import("propcols.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const groups = core.groups;
@@ -29,6 +30,16 @@ fn sizeRanges() []const groups.SizeRange {
     if (size_ranges) |r| return r;
     const r: []const groups.SizeRange = propgroups.sizeRanges(size_arena.allocator()) orelse &groups.default_size_ranges;
     size_ranges = r;
+    return r;
+}
+
+/// 时长的档位（System.Media.Duration 的属性描述，下限单位 100 ns）。系统没定义就是空的：按不同的值分组。
+var duration_ranges: ?[]const groups.SizeRange = null;
+
+fn durationRanges() []const groups.SizeRange {
+    if (duration_ranges) |r| return r;
+    const r: []const groups.SizeRange = propgroups.ranges(size_arena.allocator(), &propgroups.PKEY_Media_Duration) orelse &.{};
+    duration_ranges = r;
     return r;
 }
 
@@ -90,6 +101,9 @@ pub fn compute(self: *App) void {
             const sz = s.items(.size);
             for (order, ranks) |idx, *r| r.* = if (attrs[idx].DIRECTORY) 0 else 1 + groups.sizeRank(rr, sz[idx]);
         },
+        .dimensions, .duration, .authors, .title, .tags => {
+            n_ranks = propRanks(self, order, ranks) orelse return;
+        },
         .type => {
             // 类型名（和“类型”列一样）去重后按自然顺序编号；文件夹总是第一组
             var names: std.ArrayList([]const u16) = .empty;
@@ -130,6 +144,31 @@ pub fn compute(self: *App) void {
     groups.regroup(gpa, order, ranks, n_ranks, &self.groups) catch self.groups.clearRetainingCapacity();
 }
 
+/// 按属性列分组：时长有系统档位就按档位（没时长的归最后的“未指定”），其余每个不同的值一组。
+/// 值还没读到的先归“未指定”，读完了 propcols 会重排、重新分组。
+fn propRanks(self: *App, order: []const u32, ranks: []u16) ?usize {
+    const kind = propcols.kindOfGroup(self.group_by).?;
+    var arena: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena.deinit();
+    const vals = propcols.groupVals(self, kind, arena.allocator()) orelse return null;
+    if (kind == .duration) {
+        const rr = durationRanges();
+        if (rr.len > 0) {
+            for (order, ranks) |idx, *r| {
+                const v = vals[idx];
+                r.* = if (v.has) groups.sizeRank(rr, v.num *| 10_000) else @intCast(rr.len);
+            }
+            return rr.len + 1;
+        }
+    }
+    const by_row = arena.allocator().alloc(groups.Value, order.len) catch return null;
+    for (order, by_row) |idx, *v| {
+        v.* = vals[idx];
+        if (kind == .duration) v.num /= 1000; // 标题只显示到秒：同一秒的归一组
+    }
+    return groups.distinctRanks(arena.allocator(), by_row, ranks) catch null;
+}
+
 const NameCtx = struct {
     pub fn hash(_: NameCtx, k: []const u16) u64 {
         return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(k));
@@ -140,11 +179,19 @@ const NameCtx = struct {
 };
 
 /// 第 `gi` 组的标题文字（不含个数）。
-pub fn label(self: *App, gi: usize, buf: *[8]u16) []const u16 {
+pub fn label(self: *App, gi: usize, buf: *[40]u16) []const u16 {
     const g = self.groups.items[gi];
+    if (propcols.kindOfGroup(self.group_by)) |kind| {
+        if (kind == .duration) {
+            const rr = durationRanges();
+            if (rr.len > 0) return if (g.rank < rr.len) rr[g.rank].label else L("未指定");
+        }
+        const t = propcols.groupLabel(self, kind, self.list.order.items[g.start], buf);
+        return if (t.len == 0) L("未指定") else t;
+    }
     return switch (self.group_by) {
         .none => &.{},
-        .name => groups.nameLabel(g.rank, buf),
+        .name => groups.nameLabel(g.rank, buf[0..8]),
         .modified, .created, .accessed => date_labels[g.rank],
         .size => if (g.rank == 0) L("文件夹") else sizeRanges()[g.rank - 1].label,
         .type => blk: {
@@ -152,6 +199,7 @@ pub fn label(self: *App, gi: usize, buf: *[8]u16) []const u16 {
             const a = self.list.items.items(.attrs)[idx];
             break :blk self.type_names.get(self.list.baseName(idx), a.DIRECTORY);
         },
+        .dimensions, .duration, .authors, .title, .tags => unreachable, // 上面处理了
     };
 }
 
@@ -304,7 +352,7 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit, ctx: anytype, comptime ro
     const lx = self.listLeft();
     const right = self.contentRight();
     var y: f32 = 0;
-    var buf: [8]u16 = undefined;
+    var buf: [40]u16 = undefined;
     var tbuf: [24]u8 = undefined;
     for (self.groups.items, 0..) |g, gi| {
         const h = header_h + @as(f32, @floatFromInt(groupLines(g, n))) * lh;

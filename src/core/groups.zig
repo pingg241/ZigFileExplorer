@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const pinyin = @import("pinyin.zig");
+const natural = @import("natural.zig");
 const Allocator = std.mem.Allocator;
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -17,6 +18,12 @@ pub const Key = enum(u8) {
     size,
     created,
     accessed,
+    // 属性列（尺寸、时长、作者、标题、标记）：值在后台读（ui/propcols.zig）
+    dimensions,
+    duration,
+    authors,
+    title,
+    tags,
 
     pub fn label(k: Key) []const u8 {
         return switch (k) {
@@ -27,9 +34,75 @@ pub const Key = enum(u8) {
             .size => "大小",
             .created => "创建日期",
             .accessed => "访问日期",
+            .dimensions => "尺寸",
+            .duration => "时长",
+            .authors => "作者",
+            .title => "标题",
+            .tags => "标记",
         };
     }
+
+    /// 是不是按属性列分组（值要后台读）。
+    pub fn isProp(k: Key) bool {
+        return @backingInt(k) >= @backingInt(Key.dimensions);
+    }
 };
+
+/// 按“不同的值”分组时每一项的值：`num` 先比（尺寸 = 像素数），再按 `text` 自然顺序比。
+/// `has` 为假的（没有这个属性）归到最后一组“未指定”。
+pub const Value = struct {
+    has: bool,
+    num: u64 = 0,
+    text: []const u16 = &.{},
+};
+
+/// 每个不同的值一组，组号按值从小到大排，没有值的组号最大。返回组的个数（`ranks` 填好）。
+/// 不同的值超过 u16 能表示的个数时返回 null。
+pub fn distinctRanks(gpa: Allocator, vals: []const Value, ranks: []u16) Allocator.Error!?usize {
+    std.debug.assert(vals.len == ranks.len);
+    const Ctx = struct {
+        pub fn hash(_: @This(), v: Value) u64 {
+            return std.hash.Wyhash.hash(v.num, std.mem.sliceAsBytes(v.text));
+        }
+        pub fn eql(_: @This(), a: Value, b: Value) bool {
+            return a.num == b.num and std.mem.eql(u16, a.text, b.text);
+        }
+    };
+    var map: std.HashMapUnmanaged(Value, u32, Ctx, 80) = .empty;
+    defer map.deinit(gpa);
+    var uniq: std.ArrayList(Value) = .empty;
+    defer uniq.deinit(gpa);
+    var any_missing = false;
+    for (vals, ranks) |v, *r| {
+        if (!v.has) {
+            any_missing = true;
+            continue;
+        }
+        const gop = try map.getOrPut(gpa, v);
+        if (!gop.found_existing) {
+            if (uniq.items.len >= std.math.maxInt(u16) - 1) return null;
+            gop.value_ptr.* = @intCast(uniq.items.len);
+            try uniq.append(gpa, v);
+        }
+        r.* = @intCast(gop.value_ptr.*);
+    }
+    // 临时编号 → 按值排好的编号
+    const perm = try gpa.alloc(u16, uniq.items.len);
+    defer gpa.free(perm);
+    for (perm, 0..) |*q, i| q.* = @intCast(i);
+    std.mem.sort(u16, perm, uniq.items, struct {
+        fn lt(us: []const Value, a: u16, b: u16) bool {
+            if (us[a].num != us[b].num) return us[a].num < us[b].num;
+            return natural.compare(us[a].text, us[b].text) == .lt;
+        }
+    }.lt);
+    const final = try gpa.alloc(u16, uniq.items.len);
+    defer gpa.free(final);
+    for (perm, 0..) |old, new| final[old] = @intCast(new);
+    const missing: u16 = @intCast(uniq.items.len);
+    for (vals, ranks) |v, *r| r.* = if (v.has) final[r.*] else missing;
+    return uniq.items.len + @intFromBool(any_missing);
+}
 
 /// 一组：`order[start..start+count]`，组号 `rank`（界面据此取名字）。
 pub const Group = struct {
@@ -297,4 +370,21 @@ test "大小档位" {
     try t.expectEqual(@as(u16, 1), sizeRank(r, 1));
     try t.expectEqual(@as(u16, 2), sizeRank(r, 16 * 1024));
     try t.expectEqual(@as(u16, 6), sizeRank(r, 5 << 30));
+}
+
+test "按不同的值分组" {
+    const gpa = std.testing.allocator;
+    const vals = [_]Value{
+        .{ .has = true, .text = L("张三") },
+        .{ .has = false },
+        .{ .has = true, .text = L("b10") },
+        .{ .has = true, .text = L("b2") },
+        .{ .has = true, .text = L("张三") },
+        .{ .has = true, .num = 5, .text = L("a") },
+    };
+    var ranks: [vals.len]u16 = undefined;
+    const n = (try distinctRanks(gpa, &vals, &ranks)).?;
+    try std.testing.expectEqual(@as(usize, 5), n);
+    // num 为 0 的按自然顺序：b2 < b10 < 张三；num = 5 的排在它们后面；没有值的最后
+    try std.testing.expectEqualSlices(u16, &.{ 2, 4, 1, 0, 2, 3 }, &ranks);
 }

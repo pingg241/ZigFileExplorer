@@ -33,6 +33,7 @@ const ziparchive = @import("platform/win/ziparchive.zig");
 const zipcreate = @import("platform/win/zipcreate.zig");
 const tarcreate = @import("platform/win/tarcreate.zig");
 const mediaprops = @import("platform/win/mediaprops.zig");
+const propgroups = @import("platform/win/propgroups.zig");
 const typename = @import("ui/typename.zig");
 const foldersize = @import("platform/win/foldersize.zig");
 const contentsearch = @import("platform/win/contentsearch.zig");
@@ -4102,5 +4103,15 @@ fn benchMediaProps(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     try out.print("| 属性系统：SHGetPropertyStoreFromParsingName + GetValue | {d:.1} ms | {d:.1} ms | {d:.1}× |\n", .{ t_shell.first, t_shell.best, t_shell.best / @max(0.001, t_ours.best) });
     try out.print("\n检查：{d} / {d} 个两边一致{s}\n", .{ same, paths.items.len, if (same == paths.items.len) "。" else "；不一致的前几个：" });
     if (mismatch.items.len > 0) try out.print("{s}", .{mismatch.items});
+    // 按“时长”分组用的档位：系统的属性描述（System.Media.Duration）里有没有定义
+    {
+        var ar: std.heap.ArenaAllocator = .init(gpa);
+        defer ar.deinit();
+        if (propgroups.ranges(ar.allocator(), &propgroups.PKEY_Media_Duration)) |rr| {
+            try out.print("\n按时长分组的档位（问系统的属性描述，{d} 档）：", .{rr.len});
+            for (rr, 0..) |r, i| try out.print("{s}{f}（≥ {d} s）", .{ if (i == 0) "" else "、", std.unicode.fmtUtf16Le(r.label), r.min / 10_000_000 });
+            try out.print("。\n", .{});
+        } else try out.print("\n系统没给时长定义分组档位：按时长分组时每个不同的时长一组。\n", .{});
+    }
     try out.flush();
 }

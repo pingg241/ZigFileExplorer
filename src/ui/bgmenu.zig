@@ -13,6 +13,7 @@ const shell = @import("../platform/win/shell.zig");
 const App = @import("App.zig");
 const grid = @import("grid.zig");
 const columns_mod = @import("columns.zig");
+const propcols = @import("propcols.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -76,6 +77,8 @@ fn viewMenus(self: *App, menu: win32.HMENU) void {
     const group = win32.CreatePopupMenu() orelse return;
     for (std.enums.values(core.groups.Key)) |k| {
         if (k == .none) continue;
+        // 属性列（尺寸、作者……）和资源管理器一样：列打开了（或正按它分组）才列出来
+        if (k.isProp() and self.group_by != k and !self.columns.has(propcols.kindOfGroup(k).?)) continue;
         append8(group, check(self.group_by == k), id_group + @as(u32, @backingInt(k)), k.label());
     }
     _ = win32.AppendMenuW(group, win32.MF_SEPARATOR, 0, null);

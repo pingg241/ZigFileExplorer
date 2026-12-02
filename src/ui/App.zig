@@ -926,6 +926,7 @@ pub fn rememberView(self: *const App) void {
 
 /// 按当前排序方式排序，再按分组依据分组。
 pub fn sortList(self: *App) Allocator.Error!void {
+    self.props.sort_wait = false; // sortVals / groupVals 里有没读到的会再记上
     if (entries.isExt(self.sort_key)) {
         const v = propcols.sortVals(self);
         defer v.free(self.gpa);
@@ -3142,6 +3143,9 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .group_size => self.setGroup(.size),
         .group_created => self.setGroup(.created),
         .group_accessed => self.setGroup(.accessed),
+        .group_dimensions => self.setGroup(.dimensions),
+        .group_duration => self.setGroup(.duration),
+        .group_authors => self.setGroup(.authors),
         .choose_columns => {
             // 菜单出现在列标题下面（和右键列标题一样）
             var pt: win32.POINT = .{ .x = @intFromFloat(self.nameRight() * self.dpi / 96), .y = @intFromFloat(self.listTop() * self.dpi / 96) };
