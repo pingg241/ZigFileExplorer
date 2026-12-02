@@ -34,6 +34,7 @@ const grid = @import("grid.zig");
 const preview_mod = @import("preview.zig");
 const undo_mod = @import("undo.zig");
 const recycle = @import("../platform/win/recycle.zig");
+const dragdrop = @import("../platform/win/dragdrop.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -231,6 +232,14 @@ last_hit: Hit = .none,
 pressed: ?Button = null,
 /// 拖动滚动条时，鼠标相对滑块顶部的偏移。
 drag_grab: ?f32 = null,
+/// 在行上按下左键：移动超过系统拖动阈值就开始拖出（DIP）
+drag_arm: ?struct { x: f32, y: f32 } = null,
+/// 按下的是已选中的行（不带 Ctrl/Shift）：可能要拖动整组，松开时才改成只选它（资源管理器的行为）
+click_pending: ?u32 = null,
+/// 正在把自己的选中项拖出去（拖回自己身上时不能放到这些项和当前文件夹里）
+dragging_out: bool = false,
+/// 窗口的放置目标（拖入）
+drop_target: ?*dragdrop.Target = null,
 
 typeahead: [64]u16 = undefined,
 typeahead_len: usize = 0,
@@ -284,6 +293,7 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.fitToWorkArea();
     self.syncClientSize();
     try self.navigate(start_path, .no_history);
+    self.drop_target = dragdrop.Target.register(gpa, self.hwnd, .{ .ctx = self, .resolve = resolveDrop, .done = dropDone });
     _ = win32.ShowWindow(self.hwnd, win32.SW_SHOWDEFAULT);
     _ = win32.UpdateWindow(self.hwnd); // 立即画第一帧，避免先闪一下空白窗口
     return self;
@@ -1028,6 +1038,17 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
         self.clampScroll();
         return;
     }
+    if (self.drag_arm) |a| {
+        const cx: f32 = @floatFromInt(win32.GetSystemMetrics(win32.SM_CXDRAG));
+        const cy: f32 = @floatFromInt(win32.GetSystemMetrics(win32.SM_CYDRAG));
+        if (@abs(x - a.x) * self.dpi / 96 > cx or @abs(y - a.y) * self.dpi / 96 > cy) {
+            self.drag_arm = null;
+            self.click_pending = null;
+            _ = win32.ReleaseCapture();
+            self.startDragOut();
+        }
+        return;
+    }
     if (self.nav.drag) |grab| {
         // 文件列表至少留 320 DIP
         const max = @max(navpane.min_w, @min(navpane.max_w, self.filesRight() - 320));
@@ -1080,7 +1101,18 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
             .modified => .modified,
             .size => .size,
         }),
-        .row => |row| self.clickRow(row, keyDown(win32.VK_CONTROL), keyDown(win32.VK_SHIFT)),
+        .row => |row| {
+            const ctrl = keyDown(win32.VK_CONTROL);
+            const shift = keyDown(win32.VK_SHIFT);
+            if (!ctrl and !shift and self.selected.isSet(self.rowIdx(row))) {
+                self.focus = row;
+                self.click_pending = row;
+            } else self.clickRow(row, ctrl, shift);
+            if (self.path.items.len > 0) {
+                self.drag_arm = .{ .x = x, .y = y };
+                _ = win32.SetCapture(self.hwnd);
+            }
+        },
         .list_blank => if (!keyDown(win32.VK_CONTROL)) self.clearSelection(),
         .scrollbar => {
             const t = self.thumbRect(true).?;
@@ -1127,6 +1159,11 @@ fn onRightDown(self: *App, x: f32, y: f32) void {
 }
 
 fn onMouseUp(self: *App, x: f32, y: f32) void {
+    self.drag_arm = null;
+    if (self.click_pending) |row| {
+        self.click_pending = null;
+        if (row < self.rowCount()) self.clickRow(row, false, false);
+    }
     defer {
         self.pressed = null;
         self.drag_grab = null;
@@ -1901,6 +1938,62 @@ fn isDirAt(buf: *[core.path.max_len + 1]u16, dir: []const u16, name: []const u16
     return attrs != win32.INVALID_FILE_ATTRIBUTES and attrs & win32.FILE_ATTRIBUTE_DIRECTORY != 0;
 }
 
+// ---- 拖放（dragdrop.zig）
+
+fn startDragOut(self: *App) void {
+    if (self.selected.count() == 0) return;
+    var set: shell.ItemSet = .{};
+    defer set.deinit(self.gpa);
+    self.collectSelection(&set) catch return;
+    self.dragging_out = true;
+    defer self.dragging_out = false;
+    const effect = dragdrop.dragOut(self.gpa, self.hwnd, &set);
+    // 移到了别处：文件夹监视会刷新；这里立刻刷一次更快
+    if (effect & dragdrop.DROPEFFECT_MOVE != 0) {
+        if (self.search.active) searchbox.rerun(self) else self.reloadSilent();
+    }
+}
+
+/// 拖动经过窗口时：悬停在文件夹（行）上就放进它，悬停在列表其他地方就放进当前文件夹。
+fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    var client = pt;
+    _ = win32.ScreenToClient(self.hwnd, &client);
+    const hit = self.hitTest(self.toDip(client.x), self.toDip(client.y));
+    var highlight: Hit = .none;
+    defer if (!std.meta.eql(highlight, self.last_hit)) {
+        self.last_hit = highlight;
+        self.invalidate();
+    };
+    if (self.path.items.len == 0) return null;
+    switch (hit) {
+        .row => |row| {
+            const idx = self.rowIdx(row);
+            const is_dir = self.list.items.items(.attrs)[idx].DIRECTORY;
+            if (is_dir and !(self.dragging_out and self.selected.isSet(idx))) {
+                const p = self.fullPathZ(@ptrCast(buf.ptr), idx) orelse return null;
+                highlight = hit;
+                return p;
+            }
+        },
+        .list_blank => {},
+        else => return null,
+    }
+    // 放进当前文件夹：自己拖出来的又放回原处不算；搜索结果来自很多文件夹，空白处不接收
+    if (self.dragging_out or self.search.active) return null;
+    if (self.path.items.len >= buf.len) return null;
+    @memcpy(buf[0..self.path.items.len], self.path.items);
+    buf[self.path.items.len] = 0;
+    return buf[0..self.path.items.len :0];
+}
+
+fn dropDone(ctx: *anyopaque, dropped: bool) void {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    self.last_hit = .none;
+    self.invalidate();
+    if (dropped and !self.search.active) self.reloadSilent();
+}
+
 fn clearBatch(self: *App) void {
     for (self.rename_batch.items) |n| self.gpa.free(n);
     self.rename_batch.clearRetainingCapacity();
@@ -2279,6 +2372,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.icons.deinit();
             self.icons_big.deinit();
             self.preview.deinit(self.gpa);
+            if (self.drop_target) |t| t.unregister();
+            self.drop_target = null;
             self.undo.deinit(self.gpa);
             // 还在跑的复制 / 删除：线程发完成消息失败后自己释放
             self.copy_jobs.deinit(self.gpa);

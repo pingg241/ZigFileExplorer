@@ -58,7 +58,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、拖放、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -288,6 +288,48 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait('^z')
           WaitFor { -not (Test-Path (Join-Path $ud.FullName '新建文件夹')) } 'Ctrl+Z 撤销新建文件夹'
           if (-not $p.HasExited) { "✓ 撤销 / 重做" } else { throw "zfe 退出了" }
+
+          # 拖放：用真实鼠标输入把 z.txt 那一行拖到 a-box 文件夹那一行上，松开后文件应被移进文件夹
+          #（拖出走 SHDoDragDrop，放下走我们注册的放置目标 → a-box 的 Shell 放置目标，同盘默认移动）
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          $dd = New-Item -ItemType Directory -Force (Join-Path $root 'dragdrop')
+          New-Item -ItemType Directory -Force (Join-Path $dd.FullName 'a-box') | Out-Null
+          Set-Content -Path (Join-Path $dd.FullName 'z.txt') -Value 'drag me'
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($dd.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 1000
+          Add-Type -Namespace Zfe -Name Mouse -MemberDefinition @'
+          [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+          [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, System.UIntPtr extra);
+          public struct P { public int X; public int Y; }
+          [DllImport("user32.dll")] public static extern bool ClientToScreen(System.IntPtr hwnd, ref P pt);
+          [DllImport("user32.dll")] public static extern uint GetDpiForWindow(System.IntPtr hwnd);
+          '@
+          $p.Refresh()
+          $hwnd = $p.MainWindowHandle
+          $origin = New-Object Zfe.Mouse+P
+          [Zfe.Mouse]::ClientToScreen($hwnd, [ref]$origin) | Out-Null
+          $scale = [Zfe.Mouse]::GetDpiForWindow($hwnd) / 96.0
+          # 布局（DIP）：标签栏 38 + 工具栏 48 + 表头 32 = 列表顶 118，行高 28，导航栏宽 230
+          $x = [int]($origin.X + (230 + 120) * $scale)
+          $yBox = [int]($origin.Y + (118 + 14) * $scale)
+          $yFile = [int]($origin.Y + (118 + 28 + 14) * $scale)
+          function MoveTo([int]$tx, [int]$ty) {
+            [Zfe.Mouse]::SetCursorPos($tx, $ty - 1) | Out-Null
+            [Zfe.Mouse]::mouse_event(0x0001, 0, 1, 0, [System.UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 40
+          }
+          MoveTo $x $yFile
+          [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero) # 左键按下
+          Start-Sleep -Milliseconds 100
+          for ($i = 1; $i -le 10; $i++) { MoveTo ($x + $i * 3) ([int]($yFile - ($yFile - $yBox) * $i / 10)) }
+          Start-Sleep -Milliseconds 400
+          Snap "e2e-drag"
+          [Zfe.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero) # 左键松开
+          WaitFor { (Test-Path (Join-Path $dd.FullName 'a-box\z.txt')) -and -not (Test-Path (Join-Path $dd.FullName 'z.txt')) } '鼠标把 z.txt 拖进 a-box 文件夹（移动）'
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-dropped"
 
           # 双栏：Ctrl+\ 打开，Tab 切换当前栏；左栏 Ctrl+A Ctrl+C，切到右栏 Ctrl+V
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')

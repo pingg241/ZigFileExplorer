@@ -285,6 +285,11 @@ pub const ItemSet = struct {
 
     /// 为这些条目取右键菜单对象（IShellFolder::GetUIObjectOf，资源管理器自己也是这么拿的）。
     pub fn contextMenu(s: *const ItemSet, gpa: std.mem.Allocator, hwnd: HWND) !*IContextMenu {
+        return @ptrCast(try s.uiObject(gpa, hwnd, &IID_IContextMenu));
+    }
+
+    /// 这些条目的某个 UI 对象：IContextMenu、IDataObject（拖动）、IDropTarget（往里放）……
+    pub fn uiObject(s: *const ItemSet, gpa: std.mem.Allocator, hwnd: HWND, iid: *const GUID) !*anyopaque {
         if (s.pidls.items.len == 0) return error.ComCallFailed;
         var folder_ptr: ?*anyopaque = null;
         var last: ?*const ITEMIDLIST = null;
@@ -300,9 +305,9 @@ pub const ItemSet = struct {
             fn (*IShellFolder, ?HWND, u32, [*]const *const ITEMIDLIST, *const GUID, ?*u32, *?*anyopaque) callconv(.winapi) HRESULT,
             folder,
             10,
-            .{ hwnd, @as(u32, @intCast(children.len)), children.ptr, &IID_IContextMenu, null, &out },
+            .{ hwnd, @as(u32, @intCast(children.len)), children.ptr, iid, null, &out },
         ));
-        return @ptrCast(out.?);
+        return out.?;
     }
 };
 

@@ -191,6 +191,11 @@ pub extern "user32" fn UpdateWindow(HWND) callconv(.winapi) BOOL;
 pub extern "user32" fn TrackMouseEvent(*TRACKMOUSEEVENT) callconv(.winapi) BOOL;
 pub extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 pub extern "user32" fn ReleaseCapture() callconv(.winapi) BOOL;
+pub extern "user32" fn GetSystemMetrics(i32) callconv(.winapi) i32;
+pub extern "user32" fn ScreenToClient(HWND, *POINT) callconv(.winapi) BOOL;
+/// winuser.h：拖动开始前鼠标要移动的距离（像素）
+pub const SM_CXDRAG = 68;
+pub const SM_CYDRAG = 69;
 pub extern "user32" fn SetCursor(?HCURSOR) callconv(.winapi) ?HCURSOR;
 pub extern "user32" fn MessageBoxW(?HWND, [*:0]const u16, [*:0]const u16, u32) callconv(.winapi) i32;
 
