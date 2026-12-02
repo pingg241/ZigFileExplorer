@@ -51,6 +51,7 @@ const cloudview = @import("cloudview.zig");
 const recentview = @import("recentview.zig");
 const libview = @import("libview.zig");
 const networkview = @import("networkview.zig");
+const history = @import("history.zig");
 const libraries = @import("../platform/win/libraries.zig");
 const recent_mod = @import("../platform/win/recent.zig");
 const cloudroots = @import("../platform/win/cloudroots.zig");
@@ -2162,6 +2163,8 @@ fn onContextMenu(self: *App, lp: win32.LPARAM) void {
         .list_blank => self.showContextMenu(pt, false),
         .tab, .tab_close => |i| tabs_mod.contextMenu(self, i, pt),
         .header, .header_split => if (self.view == .details) columns_mod.headerMenu(self, pt),
+        // 后退 / 前进上点右键：最近的位置
+        .button => |b| if (b == .back or b == .forward) history.menu(self, pt),
         else => {},
     }
 }

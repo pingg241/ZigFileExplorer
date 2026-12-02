@@ -82,4 +82,5 @@ test {
     _ = @import("ui/App.zig");
     _ = @import("ui/palette.zig");
     _ = @import("ui/libview.zig");
+    _ = @import("ui/history.zig");
 }
