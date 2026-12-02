@@ -35,7 +35,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   重命名和批量重命名、新建文件夹、撤销 / 重做（删到回收站的能还原）、
   拖放（拖到别的程序或文件夹，从别处拖进来；放到文件夹行上就放进那个文件夹）、
   Shell 右键菜单、属性；目录变化自动刷新
-- **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级、新窗口
+- **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级、新窗口；
+  导航窗格显示快速访问里固定的文件夹，“固定到快速访问”/“取消固定”和资源管理器共用同一份列表（后台读，不拖慢启动）
 - **压缩包**：双击 .zip 或在地址栏输入 `…\a.zip\子文件夹` 像文件夹一样浏览（映射文件、直接读中央目录，不解压），
   双击文件解压到临时文件夹打开，右键“解压到…”/“全部解压”多线程解压到旁边的同名文件夹（基准第 14 节和系统的 zip 文件夹对比）；
   命令面板“压缩为 ZIP 文件”把选中项多线程 deflate 成一个 zip（UTF-8 文件名、保留修改时间，超过 4 GiB 自动用 ZIP64，基准第 15 节）
@@ -107,6 +108,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
   recycle.zig      删到回收站（IFileOperation + 进度回调，撤销时还原）
   ziparchive.zig   把 zip 映射进内存当文件夹列、多线程解压
   zipcreate.zig    新建 zip：多个线程各自压缩，按预留的偏移直接写进同一个文件
+  quickaccess.zig  快速访问（读 Shell 的快速访问文件夹，pintohome / unpinfromhome）
   dragdrop.zig     拖出（SHDoDragDrop）和放置目标（转给目标文件夹的 Shell 放置目标）
   fastdelete.zig fastcopy.zig search.zig watcher.zig shell.zig prevhost.zig
   com.zig d2d.zig dwrite.zig win32.zig nt.zig
@@ -119,6 +121,7 @@ src/ui/
   undo.zig         撤销 / 重做
   marquee.zig      框选
   typename.zig     “类型”列的文字（按扩展名缓存）
+  quickpins.zig    导航窗格的快速访问固定项
   tabs.zig split.zig grid.zig preview.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig
 ```

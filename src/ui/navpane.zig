@@ -1,5 +1,6 @@
 //! 左侧导航窗格，布局和 Windows 11 资源管理器一样：
 //!   桌面 / 下载 / 文档 / 图片 / 音乐 / 视频（已知文件夹，SHGetKnownFolderPath）
+//!   快速访问里固定的其他文件夹（和资源管理器共用，后台读出来后再插进来）
 //!   回收站
 //!   ──────
 //!   此电脑 → 各个驱动器 → 文件夹树（点箭头展开，展开时才扫描那一级）
@@ -16,6 +17,7 @@ const d2d = @import("../platform/win/d2d.zig");
 const dirscan = @import("../platform/win/dirscan.zig");
 const App = @import("App.zig");
 const binview = @import("binview.zig");
+const quickaccess = @import("../platform/win/quickaccess.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const Allocator = std.mem.Allocator;
@@ -29,7 +31,7 @@ pub const default_w: f32 = 230;
 /// 拖动调整宽度的热区（右边缘两侧各几 DIP）
 pub const grip: f32 = 4;
 
-pub const Kind = enum { known, bin, separator, computer, drive, folder };
+pub const Kind = enum { known, pinned, bin, separator, computer, drive, folder };
 
 pub const Node = struct {
     kind: Kind,
@@ -157,13 +159,39 @@ pub const Pane = struct {
         for (pane.nodes.items, 0..) |n, i| {
             if (n.kind == .separator) continue;
             if (n.path.len != path.len or !eqlIgnoreCase(n.path, path)) continue;
-            if (n.kind == .known) {
+            if (n.kind == .known or n.kind == .pinned) {
                 if (fallback == null) fallback = i;
                 continue;
             }
             return i;
         }
         return fallback;
+    }
+
+    /// 换上新的快速访问列表：去掉旧的固定项（连同展开的子节点），插到已知文件夹后面；
+    /// 和已知文件夹重复的（桌面、下载……默认就是固定的）不再列一遍。
+    pub fn setPinned(pane: *Pane, gpa: Allocator, items: []const quickaccess.Item) void {
+        var i: usize = 0;
+        while (i < pane.nodes.items.len) {
+            if (pane.nodes.items[i].kind != .pinned) {
+                i += 1;
+                continue;
+            }
+            pane.collapse(gpa, i);
+            freeNode(gpa, pane.nodes.orderedRemove(i));
+        }
+        var at: usize = 0;
+        for (pane.nodes.items, 0..) |n, k| {
+            if (n.kind == .known) at = k + 1;
+        }
+        outer: for (items) |it| {
+            if (core.path.kind(it.path) == null) continue;
+            for (pane.nodes.items) |n| {
+                if ((n.kind == .known or n.kind == .pinned) and eqlIgnoreCase(n.path, it.path)) continue :outer;
+            }
+            pane.add(gpa, at, .pinned, 0, it.path, it.label) catch return;
+            at += 1;
+        }
     }
 
     pub fn contentHeight(pane: *const Pane) f32 {
@@ -354,7 +382,7 @@ fn iconAsk(n: Node) @import("icons.zig").Ask {
         .drive => .{ .kind = .drive, .id = n.path[0..@min(2, n.path.len)] },
         .computer => .{ .kind = .shell, .id = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") },
         .bin => .{ .kind = .shell, .id = L("::{645FF040-5081-101B-9F08-00AA002F954E}") },
-        .known => blk: {
+        .known, .pinned => blk: {
             const cut = std.mem.lastIndexOfScalar(u16, n.path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.path[0..cut], .id = n.path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
         },

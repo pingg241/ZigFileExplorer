@@ -40,6 +40,7 @@ const binview = @import("binview.zig");
 const zipview = @import("zipview.zig");
 const marquee = @import("marquee.zig");
 const typename = @import("typename.zig");
+const quickpins = @import("quickpins.zig");
 const settings_mod = @import("settings.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 
@@ -325,6 +326,7 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.drop_target = dragdrop.Target.register(gpa, self.hwnd, .{ .ctx = self, .resolve = resolveDrop, .done = dropDone });
     _ = win32.ShowWindow(self.hwnd, win32.SW_SHOWDEFAULT);
     _ = win32.UpdateWindow(self.hwnd); // 立即画第一帧，避免先闪一下空白窗口
+    quickpins.refresh(self, true);
     return self;
 }
 
@@ -1387,7 +1389,7 @@ fn collectSelection(self: *const App, set: *shell.ItemSet) !void {
     }
 }
 
-fn shellFailed(self: *App, what: []const u8, e: anyerror) void {
+pub fn shellFailed(self: *App, what: []const u8, e: anyerror) void {
     // 用户在 Shell 自己的对话框里点了“取消”：HRESULT_FROM_WIN32(ERROR_CANCELLED)，不算错误
     if (e == error.ComCallFailed and @as(u32, @bitCast(@import("../platform/win/com.zig").last_hr)) == 0x800704C7) return;
     self.setNotice("{s}失败（{t}，HRESULT 0x{x}）", .{ what, e, @as(u32, @bitCast(@import("../platform/win/com.zig").last_hr)) }, true);
@@ -1802,6 +1804,7 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     if (keyDown(win32.VK_SHIFT)) mods |= shell.CMIC_MASK_SHIFT_DOWN;
     if (keyDown(win32.VK_CONTROL)) mods |= shell.CMIC_MASK_CONTROL_DOWN;
     shell.invokeId(cm, self.hwnd, id, first, pt, mods) catch |e| self.shellFailed("菜单命令", e);
+    quickpins.refresh(self, true); // 可能是“固定到快速访问”
 }
 
 /// WM_CONTEXTMENU：鼠标右键（屏幕坐标）或键盘（Shift+F10 / 菜单键，坐标为 -1）。
@@ -2189,7 +2192,7 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
         .nav_row => |i| {
             const n = self.nav.nodes.items[i];
             const p: []const u16 = switch (n.kind) {
-                .known, .drive, .folder => n.path,
+                .known, .pinned, .drive, .folder => n.path,
                 .bin => L("::{645FF040-5081-101B-9F08-00AA002F954E}"),
                 .separator, .computer => return null,
             };
@@ -2415,6 +2418,8 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .move_to_other => self.transferToOther(true),
         .compare_panes => self.comparePanes(),
         .compress_zip => zipview.compressSelection(self),
+        .pin_quick => quickpins.pin(self, true),
+        .unpin_quick => quickpins.pin(self, false),
     }
 }
 
@@ -2768,6 +2773,13 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         WM_COPY_DONE => {
             self.onCopyDone(@ptrFromInt(@as(usize, @bitCast(lp))));
             return 0;
+        },
+        quickpins.WM_QUICK_DONE => {
+            quickpins.onDone(self, lp);
+            return 0;
+        },
+        win32.WM_ACTIVATEAPP => {
+            if (wp != 0) quickpins.refresh(self, false); // 可能在资源管理器里改过固定项
         },
         zipview.WM_ZIP_DONE => {
             zipview.onCompressDone(self, @ptrFromInt(@as(usize, @bitCast(lp))));

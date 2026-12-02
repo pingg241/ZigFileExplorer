@@ -77,7 +77,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、框选、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、框选、快速访问、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -490,6 +490,40 @@ jobs:
           $want = 2..5 | ForEach-Object { "b$_.txt" }
           if ((Compare-Object $sel $want) -ne $null) { Snap "e2e-fail"; throw "框选结果不对" }
           if (-not $p.HasExited) { "✓ 鼠标框选（从空白处拖出矩形选中碰到的行）" } else { throw "zfe 退出了" }
+
+          # 快速访问：进一个空文件夹，命令面板“固定到快速访问”（拼音首字母 gddksfw），用 Shell 的快速访问文件夹核对；
+          # 再“从快速访问取消固定”（cksfwqxgd）。服务器版 Windows 上快速访问可能不可用，这时只记警告。
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          $qaDir = New-Item -ItemType Directory -Force (Join-Path $root 'qa-pin')
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($qaDir.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 800
+          $qaShell = New-Object -ComObject Shell.Application
+          function QaPinned { @($qaShell.Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | Where-Object { $_.Path -ieq $qaDir.FullName -or $_.Path -ieq (Get-Item $qaDir.FullName).FullName }).Count }
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('gddksfw')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          $ok = $false
+          for ($i = 0; $i -lt 20; $i++) { if ((QaPinned) -gt 0) { $ok = $true; break }; Start-Sleep -Milliseconds 250 }
+          Start-Sleep -Milliseconds 800
+          Snap "e2e-quick-pinned"
+          if ($ok) {
+            [System.Windows.Forms.SendKeys]::SendWait('^+p')
+            Start-Sleep -Milliseconds 500
+            [System.Windows.Forms.SendKeys]::SendWait('cksfwqxgd')
+            Start-Sleep -Milliseconds 300
+            [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+            $gone = $false
+            for ($i = 0; $i -lt 20; $i++) { if ((QaPinned) -eq 0) { $gone = $true; break }; Start-Sleep -Milliseconds 250 }
+            if (-not $gone) { Snap "e2e-fail"; throw "从快速访问取消固定没有生效" }
+            "✓ 固定到快速访问 / 取消固定（和资源管理器共用同一份列表）"
+          } else {
+            "::warning::这台 Windows 上固定到快速访问没有生效（快速访问里没出现 $($qaDir.FullName)），跳过这一项"
+          }
+          if ($p.HasExited) { throw "zfe 退出了" }
 
           # 回收站视图：删两个文件到回收站 → 地址栏输入 shell:RecycleBinFolder → 右键“还原”一个、Delete 永久删除另一个
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')

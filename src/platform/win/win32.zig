@@ -121,6 +121,7 @@ pub const WM_MOUSELEAVE = 0x02A3;
 pub const WM_THEMECHANGED = 0x031A;
 pub const WM_DPICHANGED = 0x02E0;
 pub const WM_APP = 0x8000;
+pub const WM_ACTIVATEAPP = 0x001C;
 
 pub const XBUTTON1 = 0x0001;
 pub const XBUTTON2 = 0x0002;
@@ -652,3 +653,4 @@ pub const BITMAP = extern struct {
 };
 pub extern "gdi32" fn GetObjectW(HGDIOBJ, i32, ?*anyopaque) callconv(.winapi) i32;
 pub extern "gdi32" fn GetDIBits(HDC, HBITMAP, u32, u32, ?*anyopaque, *BITMAPINFO, u32) callconv(.winapi) i32;
+pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;

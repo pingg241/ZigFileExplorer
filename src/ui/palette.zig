@@ -54,6 +54,8 @@ pub const Cmd = enum {
     move_to_other,
     compare_panes,
     compress_zip,
+    pin_quick,
+    unpin_quick,
 };
 
 const Info = struct { label: []const u16, keys: []const u16, alias: []const u16 };
@@ -102,6 +104,8 @@ pub fn info(c: Cmd) Info {
         .copy_to_other => .{ .label = L("复制到另一栏"), .keys = L("Shift+F5"), .alias = L("copy to other pane") },
         .move_to_other => .{ .label = L("移动到另一栏"), .keys = L("Shift+F6"), .alias = L("move to other pane") },
         .compress_zip => .{ .label = L("压缩为 ZIP 文件"), .keys = L(""), .alias = L("compress zip archive send to compressed folder") },
+        .pin_quick => .{ .label = L("固定到快速访问"), .keys = L(""), .alias = L("pin to quick access home favorite bookmark") },
+        .unpin_quick => .{ .label = L("从快速访问取消固定"), .keys = L(""), .alias = L("unpin from quick access home favorite bookmark") },
         .compare_panes => .{ .label = L("比较两栏"), .keys = L(""), .alias = L("compare folders diff sync") },
     };
 }
