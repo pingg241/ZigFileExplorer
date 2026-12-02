@@ -75,7 +75,7 @@ pub fn load(self: *App, zip_len: usize) !void {
 fn archiveError(self: *App, e: anyerror) void {
     switch (e) {
         error.ArchiveTooBig => self.setNotice("这个压缩包解开后超过 {d} GiB，请用别的工具解压", .{ziparchive.max_unpacked >> 30}, true),
-        error.UnsupportedArchive => self.setNotice("这个压缩包用了还不支持的压缩方法（7z 支持 LZMA、LZMA2、Deflate、BCJ、Delta 和不压缩）", .{}, true),
+        error.UnsupportedArchive => self.setNotice("这个压缩包用了还不支持的压缩方法（7z 支持 LZMA、LZMA2、Deflate、BCJ、BCJ2、ARM64、Delta 和不压缩）", .{}, true),
         error.EncryptedArchive => self.setNotice("加了密码的 7z 还打不开", .{}, true),
         error.BadArchive => self.setNotice("压缩包已损坏", .{}, true),
         else => self.report(e),

@@ -470,6 +470,27 @@ jobs:
           if ($h1 -ne $h2) { Snap "e2e-fail"; throw "7z 里的 exe（BCJ 过滤）解出来不一样" }
           if (-not $p.HasExited) { "✓ 压缩包：打开 7z、全部解压、exe 逐字节一致" } else { throw "zfe 退出了" }
 
+          # 极限压缩（-mx9）时 7-Zip 对 exe 用 BCJ2（4 个流），同样打开、全部解压、比对 exe
+          $s7b = Join-Path $root 'pack4.7z'
+          & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -mx9 $s7b (Join-Path $root 'zipsrc\*')
+          if ($LASTEXITCODE -ne 0) { throw "7z.exe -mx9 打包失败" }
+          & "C:\Program Files\7-Zip\7z.exe" l -slt $s7b | Select-String '^(Path|Method|Block) = ' | ForEach-Object { $_.Line }
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($s7b -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 1200
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('qbjy')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          WaitFor { Test-Path (Join-Path $root 'pack4\内层\程序.exe') } '命令面板“全部解压”把 pack4.7z（-mx9）解到 pack4 文件夹'
+          Start-Sleep -Milliseconds 500
+          $h3 = (Get-FileHash (Join-Path $root 'pack4\内层\程序.exe')).Hash
+          "exe 原文件 $h1，从 -mx9 的 7z 解出来 $h3"
+          if ($h1 -ne $h3) { Snap "e2e-fail"; throw "-mx9 的 7z 里的 exe 解出来不一样" }
+          if (-not $p.HasExited) { "✓ 压缩包：-mx9（exe 用 BCJ2）的 7z 全部解压、exe 逐字节一致" } else { throw "zfe 退出了" }
+
           # 压缩为 ZIP 文件（命令面板，英文别名 compress zip）：把刚解出来的 pack 文件夹压成 pack (2).zip，
           # 再用 .NET 的 Expand-Archive 解开核对内容（换一个实现来读，确认格式没问题）
           [System.Windows.Forms.SendKeys]::SendWait('^l')

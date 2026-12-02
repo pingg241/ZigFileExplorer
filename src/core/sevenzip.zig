@@ -47,6 +47,7 @@ pub const method = struct {
     pub const copy: u64 = 0x00;
     pub const delta: u64 = 0x03;
     pub const bcj_x86: u64 = 0x04;
+    pub const arm64: u64 = 0x0A;
     pub const lzma2: u64 = 0x21;
     pub const lzma1: u64 = 0x030101;
     pub const bcj_7z: u64 = 0x03030103;
@@ -541,31 +542,53 @@ pub fn unpackFolder(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pa
     }
 }
 
+const Input = struct {
+    data: []const u8,
+    temp: ?[]u8 = null,
+    fn deinit(self: *Input) void {
+        if (self.temp) |tb| std.heap.page_allocator.free(tb);
+    }
+};
+
+/// 第 `in_index` 个输入流的数据：绑到另一个编码器的输出就递归解出来（临时内存），否则是打包流。
+fn inputOf(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pack, f: Folder, in_index: u32, threads: usize) Error!Input {
+    for (f.bonds) |b| {
+        if (b[0] != in_index) continue;
+        if (b[1] >= f.coders.len) return error.BadArchive;
+        const size = f.unpack_sizes[b[1]];
+        if (size > std.math.maxInt(usize)) return error.TooBig;
+        const temp = try std.heap.page_allocator.alloc(u8, @intCast(size));
+        errdefer std.heap.page_allocator.free(temp);
+        try decodeCoder(gpa, bytes, packs, f, b[1], temp, threads);
+        return .{ .data = temp, .temp = temp };
+    }
+    const k = std.mem.indexOfScalar(u32, f.packed_streams, in_index) orelse return error.BadArchive;
+    const pi = f.first_pack + k;
+    if (pi >= packs.len) return error.BadArchive;
+    const p = packs[pi];
+    if (p.off > bytes.len - 32 or p.size > bytes.len - 32 - p.off) return error.BadArchive;
+    return .{ .data = bytes[@intCast(32 + p.off)..][0..@intCast(p.size)] };
+}
+
 /// 编码器 `ci` 的输入流对应的数据：要么是另一个编码器的输出（递归解出来，放在临时内存），要么是打包流。
 fn decodeCoder(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pack, f: Folder, ci: u32, out: []u8, threads: usize) Error!void {
     const c = f.coders[ci];
-    if (c.num_in != 1) return error.Unsupported; // BCJ2 之类多输入的
     var in_index: u32 = 0;
     for (f.coders[0..ci]) |p| in_index += p.num_in;
-    var input: []const u8 = undefined;
-    var temp: ?[]u8 = null;
-    defer if (temp) |tb| std.heap.page_allocator.free(tb);
-    for (f.bonds) |b| {
-        if (b[0] != in_index) continue;
-        const size = f.unpack_sizes[b[1]];
-        if (size > std.math.maxInt(usize)) return error.TooBig;
-        temp = try std.heap.page_allocator.alloc(u8, @intCast(size));
-        try decodeCoder(gpa, bytes, packs, f, b[1], temp.?, threads);
-        input = temp.?;
-        break;
-    } else {
-        const k = std.mem.indexOfScalar(u32, f.packed_streams, in_index) orelse return error.BadArchive;
-        const pi = f.first_pack + k;
-        if (pi >= packs.len) return error.BadArchive;
-        const p = packs[pi];
-        if (p.off > bytes.len - 32 or p.size > bytes.len - 32 - p.off) return error.BadArchive;
-        input = bytes[@intCast(32 + p.off)..][0..@intCast(p.size)];
+    if (c.method == method.bcj2) {
+        // BCJ2：4 个输入（主流、CALL 目标、JMP 目标、区间编码的“转没转”标记）
+        if (c.num_in != 4) return error.BadArchive;
+        var ins: [4]Input = undefined;
+        var got: usize = 0;
+        defer for (ins[0..got]) |*x| x.deinit();
+        while (got < 4) : (got += 1) ins[got] = try inputOf(gpa, bytes, packs, f, in_index + @as(u32, @intCast(got)), threads);
+        bcj2Decode(ins[0].data, ins[1].data, ins[2].data, ins[3].data, out) catch return error.BadArchive;
+        return;
     }
+    if (c.num_in != 1) return error.Unsupported;
+    var src_in = try inputOf(gpa, bytes, packs, f, in_index, threads);
+    defer src_in.deinit();
+    const input = src_in.data;
     switch (c.method) {
         method.copy => {
             if (input.len < out.len) return error.BadArchive;
@@ -586,6 +609,13 @@ fn decodeCoder(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pack, f
             if (input.len != out.len) return error.BadArchive;
             @memcpy(out, input);
             x86Decode(out);
+        },
+        method.arm64 => {
+            if (input.len != out.len) return error.BadArchive;
+            // 属性是可选的 4 字节起始偏移；7-Zip 默认 0
+            if (c.props.len == 4 and std.mem.readInt(u32, c.props[0..4], .little) != 0) return error.Unsupported;
+            @memcpy(out, input);
+            arm64Decode(out);
         },
         method.delta => {
             if (input.len != out.len) return error.BadArchive;
@@ -609,6 +639,104 @@ fn mapLzma(e: lzma.Error) Error {
 pub fn deltaDecode(buf: []u8, dist: usize) void {
     var i = dist;
     while (i < buf.len) : (i += 1) buf[i] +%= buf[i - dist];
+}
+
+/// ARM64 过滤器解码（xz 和 7z 用同一个，起始偏移 0）：把 BL 的 26 位和 ADRP 的 ±512 MiB 范围内的
+/// 绝对地址还原成相对地址。照 xz 的 src/liblzma/simple/arm64.c（0BSD）的 arm64_code（is_encoder = false）移植。
+pub fn arm64Decode(data: []u8) void {
+    var i: usize = 0;
+    while (i + 4 <= data.len) : (i += 4) {
+        const pc: u32 = @truncate(i);
+        var instr = std.mem.readInt(u32, data[i..][0..4], .little);
+        if (instr >> 26 == 0x25) {
+            const src = instr;
+            instr = 0x94000000 | ((src -% (pc >> 2)) & 0x03FFFFFF);
+        } else if (instr & 0x9F000000 == 0x90000000) {
+            const src = ((instr >> 29) & 3) | ((instr >> 3) & 0x001FFFFC);
+            if ((src +% 0x00020000) & 0x001C0000 != 0) continue;
+            const dest = src -% (pc >> 12);
+            instr &= 0x9000001F;
+            instr |= (dest & 3) << 29;
+            instr |= (dest & 0x0003FFFC) << 3;
+            instr |= (0 -% (dest & 0x00020000)) & 0x00E00000;
+        } else continue;
+        std.mem.writeInt(u32, data[i..][0..4], instr, .little);
+    }
+}
+
+/// BCJ2 解码（x86 的 CALL / JMP / Jcc 目标地址拆到单独的流里，是否转换用区间编码记）。
+/// 照 LZMA SDK 的 C/Bcj2.c（2008-10-04，public domain）的 Bcj2_Decode 移植。
+pub fn bcj2Decode(main: []const u8, call: []const u8, jump: []const u8, rc: []const u8, out: []u8) error{BadData}!void {
+    var probs: [258]u16 = @splat(1024);
+    if (rc.len < 5) return error.BadData;
+    var code: u32 = 0;
+    for (rc[0..5]) |b| code = (code << 8) | b;
+    var range: u32 = 0xFFFFFFFF;
+    var rpos: usize = 5;
+    var in_pos: usize = 0;
+    var out_pos: usize = 0;
+    var call_pos: usize = 0;
+    var jump_pos: usize = 0;
+    var prev: u8 = 0;
+    if (out.len == 0) return;
+    while (true) {
+        // 普通字节整段照抄，碰到 E8 / E9 / 0F 8x 停下
+        var limit = @min(main.len - in_pos, out.len - out_pos);
+        while (limit != 0) {
+            const b = main[in_pos];
+            out[out_pos] = b;
+            out_pos += 1;
+            if (isJ(prev, b)) break;
+            in_pos += 1;
+            prev = b;
+            limit -= 1;
+        }
+        if (limit == 0 or out_pos == out.len) break;
+        const b = main[in_pos];
+        in_pos += 1;
+        const pi: usize = if (b == 0xE8) prev else if (b == 0xE9) 256 else 257;
+        const ttt: u32 = probs[pi];
+        const bound = (range >> 11) * ttt;
+        const converted = code >= bound;
+        if (!converted) {
+            range = bound;
+            probs[pi] = @intCast(ttt + ((2048 - ttt) >> 5));
+            prev = b;
+        } else {
+            range -= bound;
+            code -= bound;
+            probs[pi] = @intCast(ttt - (ttt >> 5));
+        }
+        if (range < 1 << 24) {
+            if (rpos == rc.len) return error.BadData;
+            range <<= 8;
+            code = (code << 8) | rc[rpos];
+            rpos += 1;
+        }
+        if (!converted) continue;
+        const src = if (b == 0xE8) blk: {
+            if (call.len - call_pos < 4) return error.BadData;
+            call_pos += 4;
+            break :blk call[call_pos - 4 ..][0..4];
+        } else blk: {
+            if (jump.len - jump_pos < 4) return error.BadData;
+            jump_pos += 4;
+            break :blk jump[jump_pos - 4 ..][0..4];
+        };
+        const dest = std.mem.readInt(u32, src, .big) -% @as(u32, @truncate(out_pos + 4));
+        var k: usize = 0;
+        while (k < 4) : (k += 1) {
+            out[out_pos] = @truncate(dest >> @intCast(8 * k));
+            out_pos += 1;
+            if (out_pos == out.len) return;
+        }
+        prev = @truncate(dest >> 24);
+    }
+    if (out_pos != out.len) return error.BadData;
+}
+
+inline fn isJ(b0: u8, b1: u8) bool {
+    return b1 & 0xFE == 0xE8 or (b0 == 0x0F and b1 & 0xF0 == 0x80);
 }
 
 /// BCJ（x86）过滤器解码，整块一次做完（ip 从 0 开始）。照 LZMA SDK 的 C/Bra86.c 的 x86_Convert（encoding = 0）移植。
@@ -685,6 +813,19 @@ test "delta + lzma2 chain matches liblzma" {
     defer gpa.free(out);
     try lzma.decodeLzma2(gpa, 16, @embedFile("testdata/delta_lzma2.bin"), out);
     deltaDecode(out, 4);
+    try testing.expectEqualSlices(u8, want, out);
+}
+
+test "BCJ2 7z（4 个输入流的编码器）" {
+    const gpa = testing.allocator;
+    const bytes = @embedFile("testdata/bcj2.7z");
+    var db = try open(gpa, bytes);
+    defer db.deinit();
+    try testing.expectEqual(@as(usize, 1), db.folders.len);
+    const want = @embedFile("testdata/bcj2_plain.bin");
+    const out = try gpa.alloc(u8, want.len);
+    defer gpa.free(out);
+    try unpackFolder(gpa, bytes, db.packs, db.folders[0], out, 2);
     try testing.expectEqualSlices(u8, want, out);
 }
 

@@ -47,7 +47,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   （zip 映射文件、直接读中央目录，不解压；tar 系列解到内存后用 std.tar 解析：gzip / zstd 用 Zig 标准库，xz 用自写解码器（多个块并行解，LZMA2 里有字典重置点的也分段并行，
   校验 CRC32 / CRC64 / SHA-256，不认的过滤器退回标准库），基准第 20 节和系统的 tar.exe 对比、第 22 节和标准库的 xz 对比；
   7z 打开时只读头，解压时才用自写的 LZMA / LZMA2 解码器（照 LZMA 规范，测试和 liblzma 的输出逐字节对比）把用到的解压单元解到内存，
-  几个单元并行解，支持 LZMA、LZMA2、Deflate、BCJ、Delta，校验每个文件的 CRC，基准第 21 节和 7-Zip 的 7z.exe 对比），
+  几个单元并行解，支持 LZMA、LZMA2、Deflate、BCJ、BCJ2（-mx9 压 exe 时用的 4 流过滤器）、ARM64、Delta，校验每个文件的 CRC，基准第 21 节和 7-Zip 的 7z.exe 对比），
   双击文件解压到临时文件夹打开，右键“解压到…”/“全部解压”多线程解压到旁边的同名文件夹（基准第 14 节和系统的 zip 文件夹对比）；
   命令面板“压缩为 ZIP 文件”把选中项多线程 deflate 成一个 zip（UTF-8 文件名、保留修改时间，超过 4 GiB 自动用 ZIP64，基准第 15 节）
 - **命令面板**（Ctrl+Shift+P）：所有命令都能搜，拼音首字母也行（`xjwjj` → 新建文件夹）；复制路径、在终端中打开
@@ -110,9 +110,9 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   groups.zig       分组：按组号计数排序，名称 / 修改日期 / 大小的分组规则
   zip.zig          zip 中央目录解析、单个条目解压（store / deflate，CRC 校验，挡住 zip slip），以及写 zip 的头和结尾（含 ZIP64）
   tar.zig          tar 系列：按魔数认 gzip / xz / zstd，解开后 std.tar 列条目（偏移、大小、时间），挡住 `..`
-  xz.zig           xz：从尾部倒着读流和索引，块并行解（LZMA2 + BCJ / Delta），CRC64 用 slicing-by-8
+  xz.zig           xz：从尾部倒着读流和索引，块并行解（LZMA2 + BCJ / ARM64 / Delta），CRC64 用 slicing-by-8
   lzma.zig         LZMA / LZMA2 解码，整块解到一块内存（输出就是字典，匹配直接 memcpy），按字典重置点分段并行
-  sevenzip.zig     7z：读头（含压缩的头）、子流和 CRC 对应、编码器链（BCJ、Delta 过滤器）
+  sevenzip.zig     7z：读头（含压缩的头）、子流和 CRC 对应、编码器链（BCJ、BCJ2、ARM64、Delta 过滤器）
   pinyin.zig       拼音匹配；pinyin.bin 由 tools/gen_pinyin.py 从 pypinyin 的数据生成（MIT，见 THIRD_PARTY.md）
   textsniff.zig    文本编码判断（预览窗格）
   compare.zig      比较两个文件夹（双栏“比较两栏”）

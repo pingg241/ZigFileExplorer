@@ -180,7 +180,7 @@ fn decodeBlock(gpa: std.mem.Allocator, blk: []const u8, unpadded: usize, check: 
                 if (props.len != 1) return error.BadData;
                 f.prop = props[0];
             },
-            0x04 => {
+            0x04, 0x0A => {
                 // 起始偏移非 0 的少见，交给标准库
                 if (props.len == 4 and std.mem.readInt(u32, props[0..4], .little) != 0) return error.Unsupported;
                 if (props.len != 0 and props.len != 4) return error.BadData;
@@ -207,6 +207,7 @@ fn decodeBlock(gpa: std.mem.Allocator, blk: []const u8, unpadded: usize, check: 
         fi -= 1;
         switch (filters[fi].id) {
             0x04 => sevenzip.x86Decode(out),
+            0x0A => sevenzip.arm64Decode(out),
             0x03 => sevenzip.deltaDecode(out, @as(usize, filters[fi].prop) + 1),
             else => unreachable,
         }
@@ -288,4 +289,11 @@ test "xz single and multi block" {
     try testing.expectEqualSlices(u8, want, b[0..want.len]);
     try testing.expectEqualSlices(u8, want, b[want.len..]);
     try testing.expectError(error.TooBig, decompress(gpa, gpa, @embedFile("testdata/plain.xz"), 1000, 1));
+}
+
+test "xz ARM64 过滤器" {
+    const gpa = testing.allocator;
+    const out = try decompress(gpa, gpa, @embedFile("testdata/arm64.xz"), 1 << 30, 2);
+    defer gpa.free(out);
+    try testing.expectEqualSlices(u8, @embedFile("testdata/arm64_plain.bin"), out);
 }
