@@ -20,6 +20,9 @@ pub fn main(init: std.process.Init) !void {
     _ = win32.SetProcessDpiAwarenessContext(win32.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // ShellExecuteW 打开文件时，某些文件关联处理程序需要 COM（MS 文档建议 STA）。
     _ = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
+    // 复制 / 剪切（Shell 的 copy、cut 动词）用 OleSetClipboard，没有 OleInitialize 会失败（CO_E_NOTINITIALIZED）。
+    // 之前已经用 CoInitializeEx 进了 STA，这里再调用只会多做 OLE 那部分初始化。
+    _ = win32.OleInitialize(null);
 
     const gpa = init.gpa;
     const arena = init.arena.allocator();

@@ -327,6 +327,9 @@ pub extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u3
 pub extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?windows.HANDLE) callconv(.winapi) windows.HANDLE;
 pub extern "kernel32" fn WriteFile(windows.HANDLE, [*]const u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetTempPathW(u32, [*]u16) callconv(.winapi) u32;
+// stringapiset.h：系统 ANSI 代码页 → UTF-16（预览不带 BOM、又不是 UTF-8 的文本）
+pub const CP_ACP = 0;
+pub extern "kernel32" fn MultiByteToWideChar(u32, u32, [*]const u8, i32, ?[*]u16, i32) callconv(.winapi) i32;
 pub extern "kernel32" fn ReadFile(windows.HANDLE, [*]u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) BOOL;
 pub extern "ntdll" fn RtlNtStatusToDosError(windows.NTSTATUS) callconv(.winapi) u32;
 // ---- 剪贴板（粘贴时读 CF_HDROP 和 "Preferred DropEffect"）
@@ -391,6 +394,9 @@ pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
 pub const CLSCTX_INPROC_SERVER = 0x1;
 pub extern "ole32" fn CoCreateInstance(*const windows.GUID, ?*anyopaque, u32, *const windows.GUID, *?*anyopaque) callconv(.winapi) HRESULT;
 pub extern "ole32" fn CoTaskMemFree(?*anyopaque) callconv(.winapi) void;
+pub extern "ole32" fn OleInitialize(?*anyopaque) callconv(.winapi) HRESULT;
+/// 把我们放到剪贴板上的数据对象渲染成普通剪贴板数据，退出后仍能粘贴
+pub extern "ole32" fn OleFlushClipboard() callconv(.winapi) HRESULT;
 pub extern "ole32" fn CoUninitialize() callconv(.winapi) void;
 
 // ---- 菜单（winuser.h）

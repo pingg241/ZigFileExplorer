@@ -58,7 +58,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、双栏、图标视图
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -270,6 +270,22 @@ jobs:
           Snap "e2e-grid"
           if ($p.HasExited) { throw "zfe.exe 切到图标视图后退出，代码 $($p.ExitCode)" }
           "✓ 图标视图"
+
+          # 预览窗格：Alt+P 打开，输入文件名开头选中文本文件、再选中图片
+          Set-Content -Path (Join-Path $pics 'notes.txt') -Value ("预览窗格测试`r`n第二行：中文和 English 混排`r`n" + ("0123456789 " * 40)) -Encoding UTF8
+          [System.Windows.Forms.SendKeys]::SendWait('^+6')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('%p')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('notes')
+          Start-Sleep -Milliseconds 1500
+          Snap "e2e-preview-text"
+          Start-Sleep -Milliseconds 1200
+          [System.Windows.Forms.SendKeys]::SendWait('photo2')
+          Start-Sleep -Milliseconds 2000
+          Snap "e2e-preview-image"
+          if ($p.HasExited) { throw "zfe.exe 打开预览窗格后退出，代码 $($p.ExitCode)" }
+          "✓ 预览窗格"
           if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }
           Stop-Process -Id $p.Id
 

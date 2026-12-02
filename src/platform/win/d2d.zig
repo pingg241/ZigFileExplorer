@@ -201,6 +201,11 @@ pub const HwndRenderTarget = opaque {
         );
     }
 
+    /// 槽位 28：DrawTextLayout（原点按值传递；d2d1.h 里紧跟 DrawText）
+    pub fn drawTextLayout(self: *Self, origin: Point2F, layout: *dwrite.TextLayout, brush: *Brush) void {
+        com.call(fn (*Self, Point2F, *dwrite.TextLayout, *Brush, u32) callconv(.winapi) void, self, 28, .{ origin, layout, brush, 0 });
+    }
+
     /// 槽位 32：SetAntialiasMode
     pub fn setAntialiasMode(self: *Self, mode: u32) void {
         com.call(fn (*Self, u32) callconv(.winapi) void, self, 32, .{mode});

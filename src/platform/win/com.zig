@@ -37,3 +37,10 @@ pub inline fn call(
 pub inline fn release(obj: anytype) void {
     _ = call(fn (@TypeOf(obj)) callconv(.winapi) u32, obj, 2, .{});
 }
+
+/// IUnknown::QueryInterface（槽位 0）。成功返回 true，`out` 拿到要 release 的接口。
+pub fn queryInterface(obj: anytype, iid: *const GUID, out: *?*anyopaque) bool {
+    out.* = null;
+    const hr = call(fn (@TypeOf(obj), *const GUID, *?*anyopaque) callconv(.winapi) HRESULT, obj, 0, .{ iid, out });
+    return hr >= 0 and out.* != null;
+}

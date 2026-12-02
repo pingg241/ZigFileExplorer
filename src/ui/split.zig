@@ -200,7 +200,7 @@ pub fn refreshOther(self: *App) void {
 /// 分隔线的 x。
 fn divider(self: *const App) f32 {
     const l = self.nav.width;
-    const r = self.width;
+    const r = self.filesRight();
     if (r - l < 2 * min_w) return (l + r) / 2;
     return std.math.clamp(l + (r - l) * self.split.ratio, l + min_w, r - min_w);
 }
@@ -210,7 +210,7 @@ pub const Bounds = struct { l: f32, r: f32 };
 /// 正在处理的那一栏（平时是当前栏；`enter` 之后是另一栏）的左右边界。
 pub fn bounds(self: *const App) Bounds {
     const l0 = self.nav.width;
-    const r0 = self.width;
+    const r0 = self.filesRight();
     if (!isOn(self)) return .{ .l = l0, .r = r0 };
     const d = divider(self);
     const left_side = self.split.right_active == self.split.other_in;
@@ -235,7 +235,7 @@ pub fn startDrag(self: *App, x: f32) void {
 pub fn dragTo(self: *App, x: f32) void {
     const grab = self.split.drag orelse return;
     const l = self.nav.width;
-    const w = self.width - l;
+    const w = self.filesRight() - l;
     if (w <= 2 * min_w) return;
     self.split.ratio = std.math.clamp((x - grab - l) / w, min_w / w, 1 - min_w / w);
     self.invalidate();

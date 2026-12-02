@@ -38,6 +38,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 - **搜索**：当前文件夹里递归搜文件名（多线程，不依赖索引），支持多个词、通配符、引号
 - **视图**：详细信息 / 中等图标 / 大图标 / 超大图标；图片、视频等在图标视图里显示缩略图（后台线程取，
   只取屏幕上看得见的，按扩展名记住哪些类型没有缩略图，不再白取）
+- **预览窗格**（Alt+P）：文本自己读、自己判断编码（UTF-8 / UTF-16 / GBK 等），图片视频用缩略图，其余显示图标和文件信息；
+  后台线程取，焦点停稳才去读
 - **系统图标**：后台按扩展名缓存
 - Windows 11 风格外观：跟随系统深色 / 浅色、圆角悬停与选中、细滚动条、平滑滚动；
   CI 每次都在真实 Windows 上跑端到端测试并截图（Actions 运行页的 screenshots 附件）
@@ -60,6 +62,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 | 搜索 | Ctrl+F / Ctrl+E / F3，Esc 退出搜索 |
 | 标签页 | Ctrl+T 新建，Ctrl+W 关闭，Ctrl+Tab 切换，中键在新标签页打开文件夹 |
 | 双栏 | Ctrl+\ 或工具栏按钮开关，Tab 或点击切换当前栏 |
+| 预览窗格 | Alt+P 或工具栏按钮，左边缘拖动调整宽度 |
 | 视图 | Ctrl+Shift+1 超大图标，Ctrl+Shift+2 大图标，Ctrl+Shift+3 中等图标，Ctrl+Shift+6 详细信息，Ctrl+滚轮缩放 |
 
 ## 目录结构
@@ -72,13 +75,14 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   entries.zig      按列存储的目录条目 + comptime 特化的排序
   natural.zig      UTF-16 自然排序比较
   search.zig       文件名匹配（多词、通配符、大小写折叠）
+  textsniff.zig    文本编码判断（预览窗格）
   dirinfo.zig path.zig format.zig filetype.zig
 src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文件核对过）
   dirscan.zig      NtOpenFile + NtQueryDirectoryFile
-  fastdelete.zig fastcopy.zig search.zig watcher.zig shell.zig
+  fastdelete.zig fastcopy.zig search.zig watcher.zig shell.zig prevhost.zig
   com.zig d2d.zig dwrite.zig win32.zig nt.zig
 src/ui/
   App.zig          窗口、输入、绘制
-  tabs.zig split.zig grid.zig navpane.zig address.zig searchbox.zig icons.zig
+  tabs.zig split.zig grid.zig preview.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig
 ```

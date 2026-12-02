@@ -566,41 +566,8 @@ pub const Worker = struct {
         return res;
     }
 
-    /// HBITMAP → 自上而下的预乘 BGRA。GetImage 给的 alpha 是不是预乘的文档没写，这里按内容判断：
-    /// 有颜色分量大于 alpha 的像素就一定不是预乘的，替它乘上；alpha 全为 0 说明根本没有 alpha，当作不透明。
     fn bitmapPixels(w: *Worker, hbmp: win32.HBITMAP) ?Image {
-        var bm: win32.BITMAP = .{};
-        if (win32.GetObjectW(@ptrCast(hbmp), @sizeOf(win32.BITMAP), &bm) == 0) return null;
-        const bw = bm.bmWidth;
-        const bh: i32 = @intCast(@abs(bm.bmHeight));
-        if (bw <= 0 or bh <= 0 or bw > 4096 or bh > 4096) return null;
-        if (w.dc == null) w.dc = win32.CreateCompatibleDC(null);
-        const dc = w.dc orelse return null;
-        const n: usize = @intCast(bw * bh * 4);
-        const out = w.gpa.alloc(u8, n) catch return null;
-        var bmi: win32.BITMAPINFO = .{ .bmiHeader = .{ .biWidth = bw, .biHeight = -bh } };
-        if (win32.GetDIBits(dc, hbmp, 0, @intCast(bh), out.ptr, &bmi, win32.DIB_RGB_COLORS) == 0) {
-            w.gpa.free(out);
-            return null;
-        }
-        var any_alpha = false;
-        var straight = false;
-        var i: usize = 0;
-        while (i < n) : (i += 4) {
-            const a = out[i + 3];
-            if (a != 0) any_alpha = true;
-            if (out[i] > a or out[i + 1] > a or out[i + 2] > a) straight = true;
-        }
-        i = 0;
-        if (!any_alpha) {
-            while (i < n) : (i += 4) out[i + 3] = 255;
-        } else if (straight) {
-            while (i < n) : (i += 4) {
-                const a: u16 = out[i + 3];
-                inline for (0..3) |k| out[i + k] = @intCast((@as(u16, out[i + k]) * a + 127) / 255);
-            }
-        }
-        return .{ .w = @intCast(bw), .h = @intCast(bh), .pixels = out };
+        return hbitmapPixels(w.gpa, &w.dc, hbmp);
     }
 
     pub fn handle(w: *Worker, req: Request) Result {
@@ -676,4 +643,41 @@ fn work(sh: *Shared) void {
     }
     sh.done.deinit(sh.gpa);
     sh.gpa.destroy(sh);
+}
+
+/// HBITMAP → 自上而下的预乘 BGRA。GetImage 给的 alpha 是不是预乘的文档没写，这里按内容判断：
+/// 有颜色分量大于 alpha 的像素就一定不是预乘的，替它乘上；alpha 全为 0 说明根本没有 alpha，当作不透明。
+pub fn hbitmapPixels(gpa: std.mem.Allocator, dc_cache: *?win32.HDC, hbmp: win32.HBITMAP) ?Image {
+    var bm: win32.BITMAP = .{};
+    if (win32.GetObjectW(@ptrCast(hbmp), @sizeOf(win32.BITMAP), &bm) == 0) return null;
+    const bw = bm.bmWidth;
+    const bh: i32 = @intCast(@abs(bm.bmHeight));
+    if (bw <= 0 or bh <= 0 or bw > 4096 or bh > 4096) return null;
+    if (dc_cache.* == null) dc_cache.* = win32.CreateCompatibleDC(null);
+    const dc = dc_cache.* orelse return null;
+    const n: usize = @intCast(bw * bh * 4);
+    const out = gpa.alloc(u8, n) catch return null;
+    var bmi: win32.BITMAPINFO = .{ .bmiHeader = .{ .biWidth = bw, .biHeight = -bh } };
+    if (win32.GetDIBits(dc, hbmp, 0, @intCast(bh), out.ptr, &bmi, win32.DIB_RGB_COLORS) == 0) {
+        gpa.free(out);
+        return null;
+    }
+    var any_alpha = false;
+    var straight = false;
+    var i: usize = 0;
+    while (i < n) : (i += 4) {
+        const a = out[i + 3];
+        if (a != 0) any_alpha = true;
+        if (out[i] > a or out[i + 1] > a or out[i + 2] > a) straight = true;
+    }
+    i = 0;
+    if (!any_alpha) {
+        while (i < n) : (i += 4) out[i + 3] = 255;
+    } else if (straight) {
+        while (i < n) : (i += 4) {
+            const a: u16 = out[i + 3];
+            inline for (0..3) |k| out[i + k] = @intCast((@as(u16, out[i + k]) * a + 127) / 255);
+        }
+    }
+    return .{ .w = @intCast(bw), .h = @intCast(bh), .pixels = out };
 }

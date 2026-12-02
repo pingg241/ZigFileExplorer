@@ -31,6 +31,7 @@ const icons_mod = @import("icons.zig");
 const searchbox = @import("searchbox.zig");
 const split_mod = @import("split.zig");
 const grid = @import("grid.zig");
+const preview_mod = @import("preview.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -116,6 +117,10 @@ pub const Hit = union(enum) {
     split_toggle,
     pane_split,
     pane_other,
+    /// 预览窗格：工具栏开关 / 左边缘（拖动调整宽度）/ 窗格里面
+    preview_toggle,
+    preview_split,
+    preview,
     header: Column,
     row: u32,
     scrollbar,
@@ -192,6 +197,7 @@ tabs: tabs_mod.Tabs = .{},
 search: searchbox.State = .{},
 /// 双栏（见 split.zig）
 split: split_mod.Split = .{},
+preview: preview_mod.Preview = .{},
 /// 正在后台进行的永久删除。
 del_job: ?*DeleteJob = null,
 /// `--bench startup`：第一帧和第一次完整列出文件夹后记录时间并退出
@@ -686,6 +692,11 @@ pub fn listLeft(self: *const App) f32 {
     return split_mod.bounds(self).l;
 }
 
+/// 文件区（一栏或两栏）的右边：预览窗格打开时是它的左边。
+pub fn filesRight(self: *const App) f32 {
+    return self.width - preview_mod.paneWidth(self);
+}
+
 fn paneRight(self: *const App) f32 {
     return split_mod.bounds(self).r;
 }
@@ -696,7 +707,7 @@ fn nameRight(self: *const App) f32 {
 
 pub fn addressRect(self: *const App) d2d.RectF {
     const left = Button.refresh.rect().right + 8;
-    return .{ .left = left, .top = btn_y, .right = @max(left + 40, split_mod.buttonRect(self).left - 6), .bottom = btn_y + btn_size };
+    return .{ .left = left, .top = btn_y, .right = @max(left + 40, preview_mod.buttonRect(self).left - 6), .bottom = btn_y + btn_size };
 }
 
 /// 工具栏最右边的搜索框。
@@ -710,7 +721,7 @@ fn maxScroll(self: *const App) f32 {
     return @max(0, @as(f32, @floatFromInt(self.lineCount())) * self.lineH() - self.listHeight());
 }
 
-fn clampScroll(self: *App) void {
+pub fn clampScroll(self: *App) void {
     const m = self.maxScroll();
     self.scroll = std.math.clamp(self.scroll, 0, m);
     self.scroll_target = std.math.clamp(self.scroll_target, 0, m);
@@ -762,12 +773,15 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
         if (searchbox.hitTest(self, x, y)) |h| return h;
         const sb = split_mod.buttonRect(self);
         if (x >= sb.left and x < sb.right and y >= sb.top and y < sb.bottom) return .split_toggle;
+        const pb = preview_mod.buttonRect(self);
+        if (x >= pb.left and x < pb.right and y >= pb.top and y < pb.bottom) return .preview_toggle;
         return .none;
     }
     if (y < self.height - status_h) {
         const nw = self.nav.width;
         if (x >= nw - navpane.grip and x < nw + navpane.grip) return .splitter;
         if (x < nw) return navpane.hitTest(self, x, y);
+        if (preview_mod.hitTest(self, x)) |h| return h;
         if (split_mod.hitTest(self, x)) |h| return h;
     }
     if (y < self.listTop()) {
@@ -963,6 +977,7 @@ fn onSysKey(self: *App, vk: usize) !bool {
         win32.VK_RIGHT => try self.goForward(),
         win32.VK_UP => try self.goUp(),
         'D' => addressbar.beginEdit(self), // Alt+D
+        'P' => preview_mod.toggle(self), // Alt+P（和资源管理器一样）
         else => return false,
     }
     return true;
@@ -1000,9 +1015,14 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
         split_mod.dragTo(self, x);
         return;
     }
+    if (self.preview.drag != null) {
+        preview_mod.dragTo(self, x);
+        self.clampScroll();
+        return;
+    }
     if (self.nav.drag) |grab| {
         // 文件列表至少留 320 DIP
-        const max = @max(navpane.min_w, @min(navpane.max_w, self.width - 320));
+        const max = @max(navpane.min_w, @min(navpane.max_w, self.filesRight() - 320));
         self.nav.width = std.math.clamp(x - grab, navpane.min_w, max);
         self.invalidate();
         return;
@@ -1078,7 +1098,9 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
         .search_box, .search_clear => searchbox.onMouseDown(self, hit),
         .split_toggle => split_mod.toggle(self),
         .pane_split => split_mod.startDrag(self, x),
-        .pane_other, .none => {},
+        .preview_toggle => preview_mod.toggle(self),
+        .preview_split => preview_mod.startDrag(self, x),
+        .pane_other, .preview, .none => {},
     }
     self.invalidate();
 }
@@ -1102,6 +1124,7 @@ fn onMouseUp(self: *App, x: f32, y: f32) void {
         self.drag_grab = null;
         self.nav.drag = null;
         self.split.drag = null;
+        self.preview.drag = null;
         _ = win32.ReleaseCapture();
         self.invalidate();
     }
@@ -1125,6 +1148,9 @@ fn onWheel(self: *App, delta: i16) void {
     }
     // 图标视图一格一排地滚
     const dy = -notches * (if (self.view == .details) @as(f32, @floatFromInt(lines)) * row_h else self.lineH());
+    if (self.mouse_in and self.mouse_y > chrome_h and self.hitTest(self.mouse_x, self.mouse_y) == .preview) {
+        return preview_mod.onWheel(self, notches);
+    }
     if (self.mouse_in and self.mouse_y > chrome_h and self.hitTest(self.mouse_x, self.mouse_y) == .pane_other) {
         return split_mod.wheelOther(self, dy);
     }
@@ -1201,7 +1227,7 @@ pub fn setNotice(self: *App, comptime fmt: []const u8, args: anytype, is_error: 
 }
 
 /// 第 `idx` 个条目的完整路径，以 0 结尾。驱动器视图里 "C:" → "C:\"。
-fn fullPathZ(self: *const App, buf: *[core.path.max_len + 1]u16, idx: u32) ?[:0]const u16 {
+pub fn fullPathZ(self: *const App, buf: *[core.path.max_len + 1]u16, idx: u32) ?[:0]const u16 {
     const name = self.list.name(idx);
     if (self.path.items.len == 0) {
         buf[0] = name[0];
@@ -1913,6 +1939,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             if (wp == timer_refresh) {
                 _ = win32.KillTimer(hwnd, timer_refresh);
                 self.refreshSilent();
+            } else if (wp == preview_mod.timer_preview) {
+                preview_mod.onTimer(self);
             } else if (wp == split_mod.timer_refresh_other) {
                 _ = win32.KillTimer(hwnd, split_mod.timer_refresh_other);
                 split_mod.refreshOther(self);
@@ -1921,6 +1949,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             } else if (wp == searchbox.timer_debounce) {
                 searchbox.onDebounce(self);
             }
+            return 0;
+        },
+        preview_mod.WM_PREVIEW => {
+            preview_mod.onDone(self, @ptrFromInt(@as(usize, @bitCast(lp))));
             return 0;
         },
         searchbox.WM_SEARCH => {
@@ -2015,7 +2047,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_SETCURSOR => {
-            if (win32.loword(lp) == win32.HTCLIENT and (self.nav.drag != null or self.split.drag != null or self.currentHit() == .splitter or self.currentHit() == .pane_split)) {
+            if (win32.loword(lp) == win32.HTCLIENT and (self.nav.drag != null or self.split.drag != null or self.preview.drag != null or self.currentHit() == .splitter or self.currentHit() == .pane_split or self.currentHit() == .preview_split)) {
                 _ = win32.SetCursor(win32.LoadCursorW(null, win32.IDC_SIZEWE));
                 return 1;
             }
@@ -2027,11 +2059,14 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_DESTROY => {
+            // 剪贴板上如果是我们复制的文件，退出前渲染出来（不是我们的数据对象时它什么也不做）
+            _ = win32.OleFlushClipboard();
             self.stopWatcher();
             split_mod.shutdown(self);
             self.search.deinit(self.gpa);
             self.icons.deinit();
             self.icons_big.deinit();
+            self.preview.deinit(self.gpa);
             win32.PostQuitMessage(0);
             return 0;
         },
@@ -2056,6 +2091,8 @@ const Gfx = struct {
     /// 图标视图的文件名：居中、自动换行（长单词也断开）、超出两行末尾省略号
     grid_text: *dwrite.TextFormat,
     grid_ellipsis: *dwrite.InlineObject,
+    /// 预览窗格的文本：等宽、自动换行、从左上角排
+    mono: *dwrite.TextFormat,
     /// 工具栏图标字形（16 DIP）与排序箭头（8 DIP），居中
     icon: ?*dwrite.TextFormat,
     icon_small: ?*dwrite.TextFormat,
@@ -2117,8 +2154,15 @@ const Gfx = struct {
         errdefer grid_ellipsis.release();
         try grid_text.setTrimming(trim, grid_ellipsis);
 
+        const mono_family = if (dw.hasFamily(L("Cascadia Mono"))) L("Cascadia Mono") else L("Consolas");
+        const mono = try makeFormat(dw, mono_family, 12, locale, dwrite.TEXT_ALIGNMENT_LEADING);
+        errdefer mono.release();
+        try mono.setParagraphAlignment(dwrite.PARAGRAPH_ALIGNMENT_NEAR);
+        try mono.setWordWrapping(dwrite.WORD_WRAPPING_WRAP);
+
         return .{
             .d2d = f,
+            .mono = mono,
             .dw = dw,
             .text = text,
             .text_right = text_right,
@@ -2147,6 +2191,7 @@ const Gfx = struct {
         g.ellipsis.release();
         g.grid_ellipsis.release();
         g.grid_text.release();
+        g.mono.release();
         if (g.icon_small) |i| i.release();
         if (g.chevron) |i| i.release();
         if (g.icon) |i| i.release();
@@ -2225,6 +2270,7 @@ fn paint(self: *App) void {
     const animating = self.stepScrollAnimation();
     const hit = self.currentHit();
 
+    preview_mod.sync(self);
     rt.beginDraw();
     rt.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_DEFAULT);
     rt.clear(pal.content);
@@ -2236,6 +2282,7 @@ fn paint(self: *App) void {
     self.paintRows(p, hit);
     self.paintScrollbar(p, hit);
     split_mod.paint(self, p);
+    preview_mod.paint(self, p);
     self.paintStatus(p);
 
     const hr = rt.endDraw();
@@ -2297,6 +2344,7 @@ fn paintToolbar(self: *App, p: Painter, hit: Hit) void {
     addressbar.paint(self, p, hit);
     searchbox.paint(self, p, hit);
     split_mod.paintButton(self, p, hit);
+    preview_mod.paintButton(self, p, hit);
 
     p.hline(0, self.width, chrome_h - 0.5, pal.line);
 }
@@ -2515,7 +2563,7 @@ pub fn drawDriveIcon(p: Painter, pal: *const theme.Palette, x: f32, cy: f32) voi
     p.fillRound(.{ .left = x + 3, .top = cy + 0.5, .right = x + 8, .bottom = cy + 2 }, 0.75, pal.accent);
 }
 
-fn localDateTime(ft: i64) ?core.format.DateTime {
+pub fn localDateTime(ft: i64) ?core.format.DateTime {
     const st = win32.fileTimeToLocal(ft) orelse return core.format.fileTimeToUtc(ft);
     return .{
         .year = st.wYear,

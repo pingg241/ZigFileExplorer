@@ -22,6 +22,8 @@ const fastdelete = @import("platform/win/fastdelete.zig");
 const shell = @import("platform/win/shell.zig");
 const fastcopy = @import("platform/win/fastcopy.zig");
 const icons = @import("ui/icons.zig");
+const preview = @import("ui/preview.zig");
+const prevhost = @import("platform/win/prevhost.zig");
 const search = @import("platform/win/search.zig");
 const com = @import("platform/win/com.zig");
 
@@ -78,6 +80,7 @@ pub fn main(init: std.process.Init) !void {
     try benchIcons(gpa, scale);
     try benchSearch(gpa);
     try benchThumbs(gpa, base_z, scale);
+    try benchPreview(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -1349,13 +1352,17 @@ fn writeBmp(parent: nt.HANDLE, name: []const u16, seed: usize) !void {
         buf[o + 1] = @truncate(y +% seed * 11);
         buf[o + 2] = @truncate((x ^ y) +% seed);
     };
+    try writeBytes(parent, name, &buf);
+}
+
+fn writeBytes(parent: nt.HANDLE, name: []const u16, bytes: []const u8) !void {
     const hf = switch (nt.open(parent, name, .{ .SPECIFIC = .{ .FILE = .{ .WRITE_DATA = true } } }, .CREATE, .{ .non_dir = true }, .{ .NORMAL = true })) {
         .ok => |hh| hh,
         .err => return error.CreateFailed,
     };
     defer nt.close(hf);
     var written: u32 = 0;
-    _ = win32.WriteFile(hf, &buf, buf.len, &written, null);
+    _ = win32.WriteFile(hf, bytes.ptr, @intCast(bytes.len), &written, null);
 }
 
 const ThumbFn = *const fn (gpa: std.mem.Allocator, files: []const IconFile, px: u32) anyerror!usize;
@@ -1485,4 +1492,123 @@ fn benchThumbs(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
         try out.flush();
     }
     try out.print("\n系统缩略图缓存已热，两轮取好的一轮。zfe 的数字包含把位图转成 Direct2D 用的预乘像素；对照组只取到 HBITMAP。界面里只为屏幕上看得见的格子取，这里是整个文件夹。\n", .{});
+}
+
+// ============================================================================ 10. 预览窗格
+
+const PreviewTiming = struct { first: f64 = 0, rest: f64 = 0, ok: usize = 0, n: usize = 0 };
+
+fn timeZfePreview(gpa: std.mem.Allocator, files: []const [:0]const u16) PreviewTiming {
+    var t: PreviewTiming = .{ .n = files.len };
+    for (files, 0..) |f, i| {
+        const t0 = qpc();
+        var c = preview.loadPath(gpa, f, false, 400);
+        const ms = msSince(t0);
+        if (c == .text or (c == .image and !c.image.icon)) t.ok += 1;
+        c.deinit(gpa);
+        if (i == 0) t.first = ms else t.rest += ms;
+    }
+    if (files.len > 1) t.rest /= @floatFromInt(files.len - 1);
+    return t;
+}
+
+fn timeHandlerPreview(files: []const [:0]const u16, hwnd: win32.HWND) ?PreviewTiming {
+    const clsid = prevhost.clsidFor(files[0]) orelse return null;
+    var t: PreviewTiming = .{ .n = files.len };
+    const r: win32.RECT = .{ .left = 0, .top = 0, .right = 400, .bottom = 500 };
+    for (files, 0..) |f, i| {
+        const t0 = qpc();
+        const h = prevhost.open(clsid, f, hwnd, r) catch null;
+        if (h) |hh| hh.release();
+        const ms = msSince(t0);
+        if (h != null) t.ok += 1;
+        if (i == 0) t.first = ms else t.rest += ms;
+    }
+    if (files.len > 1) t.rest /= @floatFromInt(files.len - 1);
+    return t;
+}
+
+fn benchPreview(gpa: std.mem.Allocator, base: [:0]const u16) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 文本：20 个约 20 KiB 的 UTF-8 文件（中英混排）
+    var txt: std.ArrayList([:0]const u16) = .empty;
+    {
+        var dir: PathBuf = .{};
+        _ = dir.set(base);
+        dir.push(L("preview"));
+        var ntb: [4200]u16 = undefined;
+        const h = try ntCreateDir(null, toNt(&ntb, dir.slice()));
+        defer nt.close(h);
+        var body: std.ArrayList(u8) = .empty;
+        for (0..400) |k| try body.print(arena, "第 {d} 行：The quick brown fox jumps over the lazy dog. 敏捷的棕色狐狸跳过了懒狗。\r\n", .{k});
+        var nb: [32]u16 = undefined;
+        for (0..20) |k| {
+            const name = asciiName(&nb, "note{d:0>2}.txt", .{k});
+            try writeBytes(h, name, body.items);
+            try txt.append(arena, try std.mem.concatWithSentinel(arena, u16, &.{ dir.slice(), L("\\"), name }, 0));
+        }
+    }
+    // BMP：第 9 节生成的前 20 张
+    var bmp: std.ArrayList([:0]const u16) = .empty;
+    {
+        var nb: [32]u16 = undefined;
+        for (0..20) |k| {
+            const name = asciiName(&nb, "photo{d:0>5}.bmp", .{k});
+            try bmp.append(arena, try std.mem.concatWithSentinel(arena, u16, &.{ base, L("\\thumbs\\"), name }, 0));
+        }
+    }
+    // JPEG：系统自带的壁纸和锁屏图片
+    var jpg: std.ArrayList([:0]const u16) = .empty;
+    for ([_][:0]const u16{ L("C:\\Windows\\Web\\Wallpaper\\Windows"), L("C:\\Windows\\Web\\Screen"), L("C:\\Windows\\Web\\4K\\Wallpaper\\Windows") }) |d| {
+        var list: core.entries.List = .{};
+        defer list.deinit(gpa);
+        enumNt(gpa, d, &list) catch continue;
+        for (0..list.len()) |i| {
+            const name = list.name(@intCast(i));
+            if (name.len < 4 or !std.ascii.eqlIgnoreCase(asciiLower(name[name.len - 4 ..]), ".jpg")) continue;
+            if (jpg.items.len >= 20) break;
+            try jpg.append(arena, try std.mem.concatWithSentinel(arena, u16, &.{ d, L("\\"), name }, 0));
+        }
+    }
+
+    const hwnd = win32.CreateWindowExW(0, L("STATIC"), L(""), 0x80000000, 0, 0, 400, 500, null, null, null, null) orelse return;
+    defer _ = win32.DestroyWindow(hwnd);
+
+    try out.print("\n### 10. 预览窗格：选中一个文件到预览就绪（400 DIP 宽）\n\n", .{});
+    try out.print("| 类型 | 文件数 | zfe 自己做：第一个 / 之后平均 | 系统预览处理程序：第一个 / 之后平均 | 之后平均之比 |\n|---|---:|---:|---:|---:|\n", .{});
+    try out.flush();
+    const groups = [_]struct { label: []const u8, files: []const [:0]const u16 }{
+        .{ .label = ".txt（UTF-8，20 KiB）", .files = txt.items },
+        .{ .label = ".bmp（256×192）", .files = bmp.items },
+        .{ .label = ".jpg（系统壁纸）", .files = jpg.items },
+    };
+    for (groups) |g| {
+        if (g.files.len == 0) {
+            try out.print("| {s} | 0 | 没有文件 | | |\n", .{g.label});
+            continue;
+        }
+        const z = timeZfePreview(gpa, g.files);
+        try out.print("| {s} | {d} | {d:.2} / {d:.2} ms（{d} 个成功） | ", .{ g.label, g.files.len, z.first, z.rest, z.ok });
+        if (timeHandlerPreview(g.files, hwnd)) |hp| {
+            try out.print("{d:.2} / {d:.2} ms（{d} 个成功） | {d:.2}× |\n", .{ hp.first, hp.rest, hp.ok, hp.rest / @max(z.rest, 0.0001) });
+        } else {
+            try out.print("这台机器上没注册 | |\n", .{});
+        }
+        try out.flush();
+    }
+    try out.print("\nzfe：读文件开头、判断编码、转成 UTF-16（文本），或取 400 px 缩略图并转成像素（图片）。" ++
+        "系统预览处理程序：按扩展名找到资源管理器预览窗格用的处理程序，创建、初始化、SetWindow、DoPreview 到返回为止" ++
+        "（第一个包括启动 prevhost.exe 代理进程；DoPreview 返回后处理程序可能还在自己的窗口里继续画，实际看到画面只会更晚）。\n", .{});
+}
+
+fn asciiLower(s: []const u16) []const u8 {
+    const S = struct {
+        threadlocal var buf: [8]u8 = undefined;
+    };
+    const n = @min(s.len, S.buf.len);
+    for (s[0..n], 0..) |c, i| S.buf[i] = if (c < 0x80) std.ascii.toLower(@intCast(c)) else '?';
+    return S.buf[0..n];
 }
