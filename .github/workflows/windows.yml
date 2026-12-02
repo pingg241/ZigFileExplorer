@@ -74,7 +74,9 @@ jobs:
             $dir = New-Item -ItemType Directory -Force (Join-Path $src "tree\d$d")
             foreach ($f in 0..199) { Set-Content -Path (Join-Path $dir "f$f.txt") -Value "zfe $d $f" }
           }
-          Set-Clipboard -Path (Join-Path $src 'tree')
+          # pwsh 7 的 Set-Clipboard 没有 -Path；用 Windows PowerShell 5.1 的放一份文件列表（CF_HDROP）
+          powershell.exe -NoProfile -Command "Set-Clipboard -Path '$(Join-Path $src 'tree')'"
+          if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
 
           $p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList $dst -PassThru
           Start-Sleep -Seconds 2

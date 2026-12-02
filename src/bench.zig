@@ -396,13 +396,21 @@ fn win32Rec(pb: *PathBuf) !void {
     if (!win32.RemoveDirectoryW(pb.z()).toBool()) return error.RemoveDirFailed;
 }
 
+fn delSHFileOperationRecycle(gpa: std.mem.Allocator, path: [:0]const u16) !void {
+    return shDelete(gpa, path, shell.FOF_NO_UI | shell.FOF_ALLOWUNDO);
+}
+
 fn delSHFileOperation(gpa: std.mem.Allocator, path: [:0]const u16) !void {
+    return shDelete(gpa, path, shell.FOF_NO_UI);
+}
+
+fn shDelete(gpa: std.mem.Allocator, path: [:0]const u16, flags: u16) !void {
     const from = try gpa.alloc(u16, path.len + 2);
     defer gpa.free(from);
     @memcpy(from[0..path.len], path);
     from[path.len] = 0;
     from[path.len + 1] = 0;
-    var op: shell.SHFILEOPSTRUCTW = .{ .wFunc = shell.FO_DELETE, .pFrom = from.ptr, .fFlags = shell.FOF_NO_UI };
+    var op: shell.SHFILEOPSTRUCTW = .{ .wFunc = shell.FO_DELETE, .pFrom = from.ptr, .fFlags = flags };
     const rc = shell.SHFileOperationW(&op);
     if (rc != 0) {
         std.debug.print("SHFileOperationW 返回 0x{x}\n", .{rc});
@@ -443,6 +451,7 @@ fn benchDelete(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
         .{ .label = "SHFileOperationW（永久删除，无界面）", .f = delSHFileOperation },
         .{ .label = "IFileOperation（永久删除，无界面）", .f = delIFileOperation(false) },
         .{ .label = "IFileOperation 删到回收站（参考：语义不同）", .f = delIFileOperation(true) },
+        .{ .label = "SHFileOperationW 删到回收站（参考：语义不同）", .f = delSHFileOperationRecycle },
     };
     const rounds = 2;
 
