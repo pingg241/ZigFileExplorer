@@ -58,6 +58,7 @@ pub fn main(init: std.process.Init) !void {
     _ = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 2 and std.mem.eql(u8, args[1], "--list")) return listArchive(gpa, args[2]);
     const scale: u32 = if (args.len > 1) std.fmt.parseInt(u32, args[1], 10) catch 1 else 1;
 
     // 工作目录：%TEMP%\zfe-bench-<pid>
@@ -3165,7 +3166,19 @@ fn benchXz(gpa: std.mem.Allocator) !void {
         want_len = ref.len;
         want_hash = std.hash.Wyhash.hash(0, ref);
     }
-    try out.print("压缩 {d} 字节，解开后 {d} 字节（7-Zip 多线程打包，xz 分成多个块）。\n\n| 解开整个 xz | 耗时 | 结果 |\n|---|---:|---|\n", .{ bytes.items.len, want_len });
+    const check_type = bytes.items[bytes.items.len - 3] & 0x0F;
+    try out.print("压缩 {d} 字节，解开后 {d} 字节（7-Zip 多线程打包），校验类型 {d}（1 = CRC32，4 = CRC64，10 = SHA-256）。\n\n", .{ bytes.items.len, want_len, check_type });
+    {
+        const buf = try gpa.alloc(u8, want_len);
+        defer gpa.free(buf);
+        @memset(buf, 0x5A);
+        const t0 = qpc();
+        const c = core.xz.crc64(buf);
+        const t1 = qpc();
+        const c2 = std.hash.Crc32.hash(buf);
+        try out.print("单算校验：CRC64 {d:.1} ms，CRC32 {d:.1} ms（{x}{x}）。\n\n", .{ msSince(t0) - msSince(t1), msSince(t1), c & 1, c2 & 1 });
+    }
+    try out.print("| 解开整个 xz | 耗时 | 结果 |\n|---|---:|---|\n", .{});
     const Variant = struct { name: []const u8, threads: usize };
     const variants = [_]Variant{
         .{ .name = "**zfe：自写 xz / LZMA2，块并行**", .threads = cpus },
@@ -3188,6 +3201,25 @@ fn benchXz(gpa: std.mem.Allocator) !void {
             gpa.free(got);
         }
         try out.print("| {s} | {d:.1} ms | {s} |\n", .{ v.name, best, if (same) "和标准库一致" else "**不一致**" });
+    }
+    try out.flush();
+}
+
+/// `zfe-bench --list <压缩包>`：用 zfe 自己的代码打开压缩包，打印每个条目（端到端测试出错时用来看原因）。
+fn listArchive(gpa: std.mem.Allocator, path8: []const u8) !void {
+    const wpath = try std.unicode.utf8ToUtf16LeAllocZ(gpa, path8);
+    defer gpa.free(wpath);
+    const a = ziparchive.Archive.open(gpa, wpath) catch |e| {
+        try out.print("打不开：{t}\n", .{e});
+        try out.flush();
+        return;
+    };
+    defer a.close();
+    try out.print("{d} 个条目\n", .{a.entries.len});
+    for (a.entries) |e| {
+        var buf: [1024]u8 = undefined;
+        const n = std.unicode.utf16LeToUtf8(&buf, e.name) catch 0;
+        try out.print("{s}{s}  {d}\n", .{ buf[0..n], if (e.dir) "\\" else "", e.size });
     }
     try out.flush();
 }

@@ -415,6 +415,7 @@ jobs:
             }
           }
           Make-Tar $tgz (Join-Path $root 'zipsrc') $true
+          & zig-out\bin\zfe-bench.exe --list $tgz
           [System.Windows.Forms.SendKeys]::SendWait('^l')
           Start-Sleep -Milliseconds 300
           [System.Windows.Forms.SendKeys]::SendWait(($tgz -replace '~', '{~}') + '{ENTER}')
@@ -474,6 +475,7 @@ jobs:
           $s7b = Join-Path $root 'pack4.7z'
           & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -mx9 $s7b (Join-Path $root 'zipsrc\*')
           if ($LASTEXITCODE -ne 0) { throw "7z.exe -mx9 打包失败" }
+          & zig-out\bin\zfe-bench.exe --list $s7b
           & "C:\Program Files\7-Zip\7z.exe" l -slt $s7b | Select-String '^(Path|Method|Block) = ' | ForEach-Object { $_.Line }
           [System.Windows.Forms.SendKeys]::SendWait('^l')
           Start-Sleep -Milliseconds 300

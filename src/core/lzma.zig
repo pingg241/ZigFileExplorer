@@ -286,6 +286,16 @@ pub const Decoder = struct {
             const src = p - dist;
             if (dist >= n) {
                 @memcpy(out[p..][0..n], out[src..][0..n]);
+            } else if (dist >= 8) {
+                // 重叠但相距至少 8：按 8 字节一段往前抄，每段读的都是已经写好的
+                var k: usize = 0;
+                while (k + 8 <= n) : (k += 8) {
+                    const v = std.mem.readInt(u64, out[src + k ..][0..8], .little);
+                    std.mem.writeInt(u64, out[p + k ..][0..8], v, .little);
+                }
+                while (k < n) : (k += 1) out[p + k] = out[src + k];
+            } else if (dist == 1) {
+                @memset(out[p..][0..n], out[src]);
             } else {
                 for (0..n) |k| out[p + k] = out[src + k];
             }
