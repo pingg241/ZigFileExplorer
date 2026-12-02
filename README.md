@@ -43,8 +43,10 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 - **网络共享**：地址栏输入 `\\服务器` 列出它上面的共享文件夹（后台线程调 NetShareEnum，服务器不在线不卡界面，基准第 19 节和 Shell 对比），
   双击进去；在 `\\服务器\共享` 按“上一级”回到服务器并选中刚才的共享；地址栏的 `\\服务器` 单独一段可点；
   C$、ADMIN$ 这类管理共享当隐藏项（显示隐藏项时才看到）；命令面板“映射网络驱动器”/“断开网络驱动器的连接”打开系统对话框
-- **压缩包**：双击 .zip、.tar、.tar.gz / .tgz、.tar.xz / .txz、.tar.zst / .tzst，或在地址栏输入 `…\a.zip\子文件夹` 像文件夹一样浏览
-  （zip 映射文件、直接读中央目录，不解压；tar 系列用 Zig 标准库的 gzip / xz / zstd 解到内存、std.tar 解析，基准第 20 节和系统的 tar.exe 对比），
+- **压缩包**：双击 .zip、.7z、.tar、.tar.gz / .tgz、.tar.xz / .txz、.tar.zst / .tzst，或在地址栏输入 `…\a.zip\子文件夹` 像文件夹一样浏览
+  （zip 映射文件、直接读中央目录，不解压；tar 系列用 Zig 标准库的 gzip / xz / zstd 解到内存、std.tar 解析，基准第 20 节和系统的 tar.exe 对比；
+  7z 打开时只读头，解压时才用自写的 LZMA / LZMA2 解码器（照 LZMA 规范，测试和 liblzma 的输出逐字节对比）把用到的解压单元解到内存，
+  几个单元并行解，支持 LZMA、LZMA2、Deflate、BCJ、Delta，校验每个文件的 CRC，基准第 21 节和 7-Zip 的 7z.exe 对比），
   双击文件解压到临时文件夹打开，右键“解压到…”/“全部解压”多线程解压到旁边的同名文件夹（基准第 14 节和系统的 zip 文件夹对比）；
   命令面板“压缩为 ZIP 文件”把选中项多线程 deflate 成一个 zip（UTF-8 文件名、保留修改时间，超过 4 GiB 自动用 ZIP64，基准第 15 节）
 - **命令面板**（Ctrl+Shift+P）：所有命令都能搜，拼音首字母也行（`xjwjj` → 新建文件夹）；复制路径、在终端中打开
@@ -107,6 +109,8 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   groups.zig       分组：按组号计数排序，名称 / 修改日期 / 大小的分组规则
   zip.zig          zip 中央目录解析、单个条目解压（store / deflate，CRC 校验，挡住 zip slip），以及写 zip 的头和结尾（含 ZIP64）
   tar.zig          tar 系列：按魔数认 gzip / xz / zstd，用 Zig 标准库解开，std.tar 列条目（偏移、大小、时间），挡住 `..`
+  lzma.zig         LZMA / LZMA2 解码，整块解到一块内存（输出就是字典，匹配直接 memcpy）
+  sevenzip.zig     7z：读头（含压缩的头）、子流和 CRC 对应、编码器链（BCJ、Delta 过滤器）
   pinyin.zig       拼音匹配；pinyin.bin 由 tools/gen_pinyin.py 从 pypinyin 的数据生成（MIT，见 THIRD_PARTY.md）
   textsniff.zig    文本编码判断（预览窗格）
   compare.zig      比较两个文件夹（双栏“比较两栏”）

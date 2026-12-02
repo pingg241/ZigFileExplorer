@@ -1,7 +1,9 @@
 //! 把压缩包当文件夹用：整个文件映射进内存（CreateFileMappingW + MapViewOfFile）。
 //!   * zip：中央目录交给 core/zip.zig 解析，名字没有 UTF-8 标志的按 OEM 代码页（和资源管理器一样）；
 //!   * tar（.tar、.tar.gz / .tgz、.tar.xz / .txz、.tar.zst / .tzst）：压缩的先整个解到内存（core/tar.zig，
-//!     Zig 标准库的解压器），条目记下数据在解开的字节里的偏移，名字按 UTF-8。
+//!     Zig 标准库的解压器），条目记下数据在解开的字节里的偏移，名字按 UTF-8；
+//!   * 7z：打开时只读头（core/sevenzip.zig），解压时才把用到的“文件夹”（7z 的解压单元）
+//!     解到内存，几个文件夹各一个线程并行解，然后和 tar 一样切片写出。
 //! 名字一次性转成 UTF-16。解压时每个文件一个任务，多线程并行（zip 每个线程自己的 flate 窗口；
 //! tar 直接切片写出），写完设回修改时间和属性。
 
@@ -38,6 +40,8 @@ pub const Entry = struct {
         zip: zip.Entry,
         /// 数据在 `Archive.bytes` 里的偏移
         tar: usize,
+        /// 7z：所在文件夹（null = 空文件）和在文件夹解开后的数据里的偏移
+        seven: struct { folder: ?u32, off: u64, crc: ?u32 },
     },
     /// 解开后的大小
     size: u64,
@@ -58,6 +62,7 @@ pub const Archive = struct {
     bytes: []const u8,
     mapped: []const u8,
     unpacked: ?[]u8 = null,
+    seven: ?core.sevenzip.Db = null,
     entries: []Entry,
     names: []u16,
 
@@ -87,7 +92,31 @@ pub const Archive = struct {
         var bytes: []const u8 = mapped;
         var unpacked: ?[]u8 = null;
         errdefer if (unpacked) |u| std.heap.page_allocator.free(u);
-        if (core.filetype.isZip(path)) {
+        var seven: ?core.sevenzip.Db = null;
+        errdefer if (seven) |*db| db.deinit();
+        if (core.sevenzip.detect(mapped)) {
+            seven = core.sevenzip.open(gpa, mapped) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.TooBig => error.ArchiveTooBig,
+                error.Unsupported => error.UnsupportedArchive,
+                error.Encrypted => error.EncryptedArchive,
+                error.BadArchive => error.BadArchive,
+            };
+            var u8buf: std.ArrayList(u8) = .empty;
+            defer u8buf.deinit(gpa);
+            for (seven.?.files) |f| {
+                u8buf.clearRetainingCapacity();
+                try u8buf.resize(gpa, f.name.len * 3);
+                const m = std.unicode.utf16LeToUtf8(u8buf.items, f.name) catch continue; // 不成对的代理项：跳过这一项
+                const clean = zip.cleanName(u8buf.items[0..m]) orelse continue;
+                if (clean.len == 0) continue;
+                const start = names.items.len;
+                try appendName(gpa, &names, clean, CP_UTF8);
+                try offsets.append(gpa, .{ start, names.items.len });
+                const attrs: u32 = f.attrs orelse (if (f.dir) @as(u32, 0x10) else 0x20);
+                try list.append(gpa, .{ .src = .{ .seven = .{ .folder = f.folder, .off = f.off, .crc = f.crc } }, .size = f.size, .name = &.{}, .dir = f.dir, .mtime = @bitCast(f.mtime), .attrs = attrs });
+            }
+        } else if (core.filetype.isZip(path)) {
             const a = try zip.Archive.open(mapped);
             var it = a.iterator();
             while (try it.next()) |e| {
@@ -136,6 +165,7 @@ pub const Archive = struct {
             .bytes = bytes,
             .mapped = mapped,
             .unpacked = unpacked,
+            .seven = seven,
             .names = try names.toOwnedSlice(gpa),
             .entries = try list.toOwnedSlice(gpa),
         };
@@ -146,6 +176,7 @@ pub const Archive = struct {
     pub fn close(self: *Archive) void {
         _ = UnmapViewOfFile(self.mapped.ptr);
         if (self.unpacked) |u| std.heap.page_allocator.free(u);
+        if (self.seven) |*db| db.deinit();
         windows.CloseHandle(self.map);
         windows.CloseHandle(self.file);
         self.gpa.free(self.entries);
@@ -267,25 +298,121 @@ pub fn extract(gpa: Allocator, a: *const Archive, picks: []const []const u16, st
         mkdirs(&pbuf, p.len, dest.len);
     }
     // 3. 文件：大的先做，多线程
-    std.mem.sort(usize, files.items, a, struct {
+    if (a.seven != null) return extractSeven(gpa, a, files.items, strip, dest, threads, stats);
+    writeFiles(a, files.items, &.{}, strip, dest, threads, stats);
+}
+
+fn writeFiles(a: *const Archive, files: []usize, folders: []const ?[]u8, strip: []const u16, dest: []const u16, threads: usize, stats: *Stats) void {
+    std.mem.sort(usize, files, a, struct {
         fn gt(arc: *const Archive, x: usize, y: usize) bool {
             return arc.entries[x].size > arc.entries[y].size;
         }
     }.gt);
-    var ctx: Ctx = .{ .a = a, .files = files.items, .strip = strip, .dest = dest, .stats = stats };
-    const n = @max(1, @min(threads, files.items.len));
+    var ctx: Ctx = .{ .a = a, .files = files, .folders = folders, .strip = strip, .dest = dest, .stats = stats };
+    runPool(threads, files.len, Ctx.worker, &ctx);
+}
+
+fn runPool(threads: usize, jobs: usize, comptime f: anytype, ctx: anytype) void {
+    const n = @max(1, @min(threads, jobs));
     var pool: [32]std.Thread = undefined;
     var spawned: usize = 0;
     while (spawned + 1 < @min(n, pool.len)) : (spawned += 1) {
-        pool[spawned] = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, Ctx.worker, .{&ctx}) catch break;
+        pool[spawned] = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, f, .{ctx}) catch break;
     }
-    ctx.worker();
+    f(ctx);
     for (pool[0..spawned]) |t| t.join();
 }
+
+/// 7z：要用到的文件夹分批解到内存（每批解开后合计不超过 max_unpacked），每批里各文件夹一个线程并行解，
+/// 解完写出这一批的文件，再放掉内存。
+fn extractSeven(gpa: Allocator, a: *const Archive, files: []usize, strip: []const u16, dest: []const u16, threads: usize, stats: *Stats) !void {
+    const db = &a.seven.?;
+    const bufs = try gpa.alloc(?[]u8, db.folders.len);
+    defer gpa.free(bufs);
+    @memset(bufs, null);
+    // 按文件夹排序（空文件排最前，放在第一批）
+    std.mem.sort(usize, files, a, struct {
+        fn lt(arc: *const Archive, x: usize, y: usize) bool {
+            const fx = arc.entries[x].src.seven.folder orelse return arc.entries[y].src.seven.folder != null;
+            const fy = arc.entries[y].src.seven.folder orelse return false;
+            return fx < fy;
+        }
+    }.lt);
+    var start: usize = 0;
+    while (start < files.len) {
+        // 这一批：从 start 起，文件夹累计不超过上限（至少一个）
+        var end = start;
+        var total: u64 = 0;
+        var batch: std.ArrayList(u32) = .empty;
+        defer batch.deinit(gpa);
+        while (end < files.len) {
+            const f = a.entries[files[end]].src.seven.folder orelse {
+                end += 1;
+                continue;
+            };
+            if (batch.items.len == 0 or batch.items[batch.items.len - 1] != f) {
+                const size = db.folders[f].unpackSize();
+                if (size > max_unpacked) return error.ArchiveTooBig;
+                if (batch.items.len > 0 and total + size > max_unpacked) break;
+                total += size;
+                try batch.append(gpa, f);
+            }
+            end += 1;
+        }
+        var dctx: DecodeCtx = .{ .gpa = gpa, .a = a, .folders = batch.items, .bufs = bufs };
+        runPool(threads, batch.items.len, DecodeCtx.worker, &dctx);
+        defer for (batch.items) |f| if (bufs[f]) |b| {
+            std.heap.page_allocator.free(b);
+            bufs[f] = null;
+        };
+        const code = dctx.err.load(.monotonic);
+        if (code != 0) return @errorFromInt(code);
+        writeFiles(a, files[start..end], bufs, strip, dest, threads, stats);
+        start = end;
+    }
+}
+
+const DecodeCtx = struct {
+    gpa: Allocator,
+    a: *const Archive,
+    folders: []const u32,
+    bufs: []?[]u8,
+    next: std.atomic.Value(usize) = .init(0),
+    /// 第一个错误（@intFromError，0 = 没有）
+    err: std.atomic.Value(@Int(.unsigned, @bitSizeOf(anyerror))) = .init(0),
+
+    fn worker(c: *DecodeCtx) void {
+        const db = &c.a.seven.?;
+        while (true) {
+            const k = c.next.fetchAdd(1, .monotonic);
+            if (k >= c.folders.len) return;
+            const fi = c.folders[k];
+            const f = db.folders[fi];
+            const buf = std.heap.page_allocator.alloc(u8, @intCast(f.unpackSize())) catch |e| return c.fail(e);
+            core.sevenzip.unpackFolder(c.gpa, c.a.mapped, db.packs, f, buf) catch |e| {
+                std.heap.page_allocator.free(buf);
+                return c.fail(switch (e) {
+                    error.Unsupported => error.UnsupportedArchive,
+                    error.Encrypted => error.EncryptedArchive,
+                    error.TooBig => error.ArchiveTooBig,
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.BadArchive => error.BadArchive,
+                });
+            };
+            c.bufs[fi] = buf;
+        }
+    }
+
+    fn fail(c: *DecodeCtx, e: anyerror) void {
+        _ = c.err.cmpxchgStrong(0, @intFromError(e), .monotonic, .monotonic);
+    }
+};
 
 const Ctx = struct {
     a: *const Archive,
     files: []const usize,
+    /// 7z 解开的文件夹（按文件夹编号）
+    folders: []const ?[]u8,
     strip: []const u16,
     dest: []const u16,
     stats: *Stats,
@@ -303,7 +430,7 @@ const Ctx = struct {
                 _ = c.stats.failed.fetchAdd(1, .monotonic);
                 continue;
             };
-            switch (writeOne(c.a, e, p, &wbuf)) {
+            switch (writeOne(c.a, e, c.folders, p, &wbuf)) {
                 .ok => {
                     _ = c.stats.files.fetchAdd(1, .monotonic);
                     _ = c.stats.bytes.fetchAdd(e.size, .monotonic);
@@ -317,7 +444,7 @@ const Ctx = struct {
 
 const WriteResult = enum { ok, exists, failed };
 
-fn writeOne(a: *const Archive, e: Entry, path: [:0]const u16, buf: []u8) WriteResult {
+fn writeOne(a: *const Archive, e: Entry, folders: []const ?[]u8, path: [:0]const u16, buf: []u8) WriteResult {
     const h = win32.CreateFileW(path, win32.GENERIC_WRITE | 0x00010000, 0, null, win32.CREATE_NEW, win32.FILE_ATTRIBUTE_NORMAL, null); // | DELETE：失败时删掉半截文件
     if (h == win32.INVALID_HANDLE_VALUE) {
         return if (windows.GetLastError() == .FILE_EXISTS) .exists else .failed;
@@ -328,6 +455,16 @@ fn writeOne(a: *const Archive, e: Entry, path: [:0]const u16, buf: []u8) WriteRe
         .zip => |z| if (zip.extract(a.bytes, z, &fw.writer)) true else |_| false,
         .tar => |off| blk: {
             fw.writer.writeAll(a.bytes[off..][0..@intCast(e.size)]) catch break :blk false;
+            fw.writer.flush() catch break :blk false;
+            break :blk true;
+        },
+        .seven => |sv| blk: {
+            if (sv.folder == null) break :blk true; // 空文件
+            const data = folders[sv.folder.?] orelse break :blk false;
+            if (sv.off > data.len or e.size > data.len - sv.off) break :blk false;
+            const bytes = data[@intCast(sv.off)..][0..@intCast(e.size)];
+            if (sv.crc) |c| if (std.hash.Crc32.hash(bytes) != c) break :blk false;
+            fw.writer.writeAll(bytes) catch break :blk false;
             fw.writer.flush() catch break :blk false;
             break :blk true;
         },

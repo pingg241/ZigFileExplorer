@@ -50,7 +50,7 @@ pub fn load(self: *App, zip_len: usize) !void {
         self.zip = ziparchive.Archive.open(self.gpa, zpath) catch |e| {
             self.status = .{ .ok = .{ .elapsed_ns = 0 } };
             switch (e) {
-                error.ArchiveTooBig => self.setNotice("这个压缩包解开后超过 {d} GiB，请先解压出来再看", .{ziparchive.max_unpacked >> 30}, true),
+                error.ArchiveTooBig, error.UnsupportedArchive, error.EncryptedArchive => archiveError(self, e),
                 else => self.setNotice("无法打开压缩包：{t}", .{e}, true),
             }
             try self.resetSelection();
@@ -72,6 +72,16 @@ pub fn load(self: *App, zip_len: usize) !void {
     self.invalidate();
 }
 
+fn archiveError(self: *App, e: anyerror) void {
+    switch (e) {
+        error.ArchiveTooBig => self.setNotice("这个压缩包解开后超过 {d} GiB，请用别的工具解压", .{ziparchive.max_unpacked >> 30}, true),
+        error.UnsupportedArchive => self.setNotice("这个压缩包用了还不支持的压缩方法（7z 支持 LZMA、LZMA2、Deflate、BCJ、Delta 和不压缩）", .{}, true),
+        error.EncryptedArchive => self.setNotice("加了密码的 7z 还打不开", .{}, true),
+        error.BadArchive => self.setNotice("压缩包已损坏", .{}, true),
+        else => self.report(e),
+    }
+}
+
 /// 双击文件：解压到 %TEMP%\zfe-zip\<随机>\ 再打开（资源管理器也是这么做的）。
 pub fn openEntry(self: *App, idx: u32) void {
     const z = self.zip orelse return;
@@ -86,7 +96,7 @@ pub fn openEntry(self: *App, idx: u32) void {
     for (tag) |c| dest.append(self.gpa, c) catch return;
     const name = self.list.name(idx);
     var stats: ziparchive.Stats = .{};
-    ziparchive.extract(self.gpa, z, &.{name}, inner(self), dest.items, 1, &stats) catch |e| return self.report(e);
+    ziparchive.extract(self.gpa, z, &.{name}, inner(self), dest.items, 1, &stats) catch |e| return archiveError(self, e);
     if (stats.files.load(.monotonic) == 0) return self.setNotice("无法解压“{f}”", .{std.unicode.fmtUtf16Le(name)}, true);
     dest.append(self.gpa, '\\') catch return;
     dest.appendSlice(self.gpa, name) catch return;
@@ -114,7 +124,7 @@ pub fn extractHere(self: *App, selection_only: bool) void {
     var stats: ziparchive.Stats = .{};
     const t0 = App.qpc();
     const threads = @min(16, std.Thread.getCpuCount() catch 4);
-    ziparchive.extract(gpa, z, picks.items, inner(self), dest.items, threads, &stats) catch |e| return self.report(e);
+    ziparchive.extract(gpa, z, picks.items, inner(self), dest.items, threads, &stats) catch |e| return archiveError(self, e);
     const ms = @as(f64, @floatFromInt(App.nsSince(t0))) / std.time.ns_per_ms;
     const files = stats.files.load(.monotonic);
     const failed = stats.failed.load(.monotonic);

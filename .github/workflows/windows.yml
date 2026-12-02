@@ -54,6 +54,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "tar.exe 打包失败" }
           "ZFE_BENCH_TGZ=$tgz" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "tar.gz：$((Get-Item $tgz).Length) 字节"
+          # 基准第 21 节：同一批文件用 7-Zip 默认设置（LZMA2、固实）打成 7z
+          $sz = Join-Path $env:RUNNER_TEMP 'zfe-bench.7z'
+          & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 $sz (Join-Path $src '*')
+          if ($LASTEXITCODE -ne 0) { throw "7z.exe 打包失败" }
+          "ZFE_BENCH_7Z=$sz" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "7z：$((Get-Item $sz).Length) 字节"
+          # 基准第 19 节：建一个普通共享，和 Shell 比的是同一批共享
+          New-SmbShare -Name zfebench -Path $src -ReadAccess Everyone | Out-Null
 
       - name: 基准对比：自研 NT 实现 vs Windows 原生 API
         shell: cmd
@@ -84,7 +92,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz）、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -390,6 +398,39 @@ jobs:
           WaitFor { Test-Path (Join-Path $root 'pack2\内层\说明.txt') } '命令面板“全部解压”把 pack2.tar.gz 解到 pack2 文件夹（中文名完好）'
           if ((Get-Content (Join-Path $root 'pack2\内层\说明.txt')) -ne 'hello zip') { Snap "e2e-fail"; throw "tar.gz 解压出来的内容不对" }
           if (-not $p.HasExited) { "✓ 压缩包：打开 tar.gz、全部解压" } else { throw "zfe 退出了" }
+
+          # 7z：7-Zip 打包（带上 zfe.exe，exe 会加 x86 过滤器；7z l 列出实际用的方法），打开、全部解压、和原文件逐字节比
+          Copy-Item zig-out\bin\zfe.exe (Join-Path $root 'zipsrc\内层\程序.exe')
+          $s7 = Join-Path $root 'pack3.7z'
+          & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 $s7 (Join-Path $root 'zipsrc\*')
+          if ($LASTEXITCODE -ne 0) { throw "7z.exe 打包失败" }
+          & "C:\Program Files\7-Zip\7z.exe" l -slt $s7 | Select-String '^(Path|Method|Block) = ' | ForEach-Object { $_.Line }
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($s7 -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 1200
+          Snap "e2e-7z"
+          [System.Windows.Forms.SendKeys]::SendWait('t')
+          Start-Sleep -Milliseconds 300
+          Set-Clipboard -Value 'none'
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          Start-Sleep -Milliseconds 400
+          $ssel = (Get-Clipboard -Raw).Trim().Trim('"')
+          "7z 里键入 t → $ssel"
+          if ($ssel -ne (Join-Path $s7 'top.txt')) { Snap "e2e-fail"; throw "7z 没有像文件夹一样列出 top.txt" }
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('qbjy')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          WaitFor { Test-Path (Join-Path $root 'pack3\内层\程序.exe') } '命令面板“全部解压”把 pack3.7z 解到 pack3 文件夹'
+          Start-Sleep -Milliseconds 500
+          if ((Get-Content (Join-Path $root 'pack3\内层\说明.txt')) -ne 'hello zip') { Snap "e2e-fail"; throw "7z 解压出来的文本不对" }
+          $h1 = (Get-FileHash zig-out\bin\zfe.exe).Hash
+          $h2 = (Get-FileHash (Join-Path $root 'pack3\内层\程序.exe')).Hash
+          "exe 原文件 $h1，从 7z 解出来 $h2"
+          if ($h1 -ne $h2) { Snap "e2e-fail"; throw "7z 里的 exe（BCJ 过滤）解出来不一样" }
+          if (-not $p.HasExited) { "✓ 压缩包：打开 7z、全部解压、exe 逐字节一致" } else { throw "zfe 退出了" }
 
           # 压缩为 ZIP 文件（命令面板，英文别名 compress zip）：把刚解出来的 pack 文件夹压成 pack (2).zip，
           # 再用 .NET 的 Expand-Archive 解开核对内容（换一个实现来读，确认格式没问题）

@@ -137,7 +137,7 @@ pub fn isZip(name: []const u16) bool {
 /// 当文件夹打开的压缩包：返回扩展名（含点）的长度，不是返回 null。
 /// .zip，以及 tar 系列（.tar、.tgz、.tar.gz、.txz、.tar.xz、.tzst、.tar.zst，资源管理器 23H2 起也能打开）。
 pub fn archiveExtLen(name: []const u16) ?usize {
-    const exts = [_][]const u8{ ".tar.gz", ".tar.xz", ".tar.zst", ".zip", ".tar", ".tgz", ".txz", ".tzst" };
+    const exts = [_][]const u8{ ".tar.gz", ".tar.xz", ".tar.zst", ".zip", ".tar", ".7z", ".tgz", ".txz", ".tzst" };
     inline for (exts) |e| {
         if (name.len > e.len and endsFold(name, e)) return e.len;
     }

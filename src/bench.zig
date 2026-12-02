@@ -111,6 +111,7 @@ pub fn main(init: std.process.Init) !void {
     try benchContent(gpa, base_z);
     try benchShares(gpa);
     try benchTar(gpa, base_z);
+    try benchSeven(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -3020,5 +3021,108 @@ fn benchTar(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         try out.print("| Windows 自带 tar.exe（bsdtar / libarchive，资源管理器打开 tar 用的同一个库）{s} | {d:.0} ms | {d} | {d} |\n", .{ if (code != 0) "（报错）" else "", ms, counts[2].files, counts[2].bytes });
     }
     try out.print("\n检查：解出的文件数和字节数{s}。\n", .{if (counts[0].files == counts[2].files and counts[0].bytes == counts[2].bytes and counts[1].files == counts[0].files) "一致" else "不一致"});
+    try out.flush();
+}
+
+/// 第 21 节：7z（7-Zip 默认设置压的，LZMA2 固实）。zfe 自写的 LZMA2 解码器 vs 7-Zip 自己的 7z.exe、Shell。
+fn benchSeven(gpa: std.mem.Allocator, base: [:0]const u16) !void {
+    try out.print("\n### 21. 7z：打开、全部解压\n\n", .{});
+    var envbuf: [1024]u16 = undefined;
+    const n = GetEnvironmentVariableW(L("ZFE_BENCH_7Z"), &envbuf, envbuf.len);
+    if (n == 0 or n >= envbuf.len) {
+        try out.print("（跳过：没有设置 ZFE_BENCH_7Z）\n", .{});
+        return;
+    }
+    envbuf[n] = 0;
+    const sp = envbuf[0..n :0];
+
+    var open_best: f64 = std.math.inf(f64);
+    var total: usize = 0;
+    var root_n: usize = 0;
+    var folders: usize = 0;
+    var unpacked: u64 = 0;
+    for (0..3) |_| {
+        const t0 = qpc();
+        const a = try ziparchive.Archive.open(gpa, sp);
+        var list: core.entries.List = .{};
+        try a.listDir(gpa, &.{}, &list);
+        open_best = @min(open_best, msSince(t0));
+        total = a.entries.len;
+        root_n = list.len();
+        folders = a.seven.?.folders.len;
+        unpacked = 0;
+        for (a.seven.?.folders) |f| unpacked += f.unpackSize();
+        list.deinit(gpa);
+        a.close();
+    }
+    try out.print("压缩包里共 {d} 个条目，{d} 个解压单元（7z 的“文件夹”），解开后 {d} 字节。\n\n", .{ total, folders, unpacked });
+    try out.print("| 打开 7z、列出根文件夹 | 耗时 | 根下条目 |\n|---|---:|---:|\n", .{});
+    try out.print("| **zfe：只读头（头是 LZMA 压缩的，自写解码器解开）** | {d:.2} ms | {d} |\n", .{ open_best, root_n });
+    {
+        var best: f64 = std.math.inf(f64);
+        var cnt: usize = 0;
+        var err: ?anyerror = null;
+        for (0..3) |_| {
+            var list: core.entries.List = .{};
+            defer list.deinit(gpa);
+            const t0 = qpc();
+            enumShell(gpa, sp, &list) catch |e| {
+                err = e;
+                break;
+            };
+            best = @min(best, msSince(t0));
+            cnt = list.len();
+        }
+        if (err) |e| {
+            try out.print("| Shell：IShellFolder 枚举（Windows 11 23H2 起资源管理器能打开 7z） | 这台系统不支持（{t}） | |\n", .{e});
+        } else {
+            try out.print("| Shell：IShellFolder 枚举（Windows 11 23H2 起资源管理器能打开 7z） | {d:.1} ms | {d} |\n", .{ best, cnt });
+        }
+    }
+    try out.flush();
+
+    try out.print("\n| 全部解压 | 耗时 | 文件 | 字节 |\n|---|---:|---:|---:|\n", .{});
+    const cpus = @min(16, std.Thread.getCpuCount() catch 4);
+    var counts: [3]TreeCount = .{ .{}, .{}, .{} };
+    const Variant = struct { name: []const u8, threads: usize, dir: []const u16 };
+    const variants = [_]Variant{
+        .{ .name = "**zfe：自写 LZMA2 解到内存，多线程写文件**", .threads = cpus, .dir = L("7z-ours") },
+        .{ .name = "zfe：单线程", .threads = 1, .dir = L("7z-ours1") },
+    };
+    for (variants, 0..) |v, vi| {
+        var d: PathBuf = .{};
+        _ = d.set(base);
+        d.push(v.dir);
+        const t0 = qpc();
+        const a = try ziparchive.Archive.open(gpa, sp);
+        defer a.close();
+        var stats: ziparchive.Stats = .{};
+        try ziparchive.extract(gpa, a, &.{}, &.{}, d.slice(), v.threads, &stats);
+        const ms = msSince(t0);
+        countTree(gpa, d.slice(), &counts[vi]);
+        try out.print("| {s}（{d} 线程，含打开） | {d:.0} ms | {d} | {d} |\n", .{ v.name, v.threads, ms, counts[vi].files, counts[vi].bytes });
+        try out.flush();
+    }
+    const seven_exe = L("C:\\Program Files\\7-Zip\\7z.exe");
+    if (win32.GetFileAttributesW(seven_exe) == win32.INVALID_FILE_ATTRIBUTES) {
+        try out.print("| 7-Zip 7z.exe | 这台机器没装 | | |\n", .{});
+    } else {
+        var d: PathBuf = .{};
+        _ = d.set(base);
+        d.push(L("7z-7zip"));
+        var cmd: std.ArrayList(u16) = .empty;
+        defer cmd.deinit(gpa);
+        try cmd.appendSlice(gpa, L("\"C:\\Program Files\\7-Zip\\7z.exe\" x -y -bso0 -bsp0 \"-o"));
+        try cmd.appendSlice(gpa, d.slice());
+        try cmd.appendSlice(gpa, L("\" \""));
+        try cmd.appendSlice(gpa, sp);
+        try cmd.appendSlice(gpa, L("\""));
+        const t0 = qpc();
+        const code = runCmd(cmd.items) catch 999;
+        const ms = msSince(t0);
+        countTree(gpa, d.slice(), &counts[2]);
+        try out.print("| 7-Zip 自己的 7z.exe x（默认多线程）{s} | {d:.0} ms | {d} | {d} |\n", .{ if (code != 0) "（报错）" else "", ms, counts[2].files, counts[2].bytes });
+    }
+    try out.print("\n检查：解出的文件数和字节数{s}。\n", .{if (counts[0].files == counts[2].files and counts[0].bytes == counts[2].bytes and counts[1].files == counts[0].files) "和 7-Zip 一致" else "和 7-Zip 不一致"});
     try out.flush();
 }

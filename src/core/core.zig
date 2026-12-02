@@ -15,6 +15,8 @@ pub const index = @import("index.zig");
 pub const pinyin = @import("pinyin.zig");
 pub const zip = @import("zip.zig");
 pub const tar = @import("tar.zig");
+pub const lzma = @import("lzma.zig");
+pub const sevenzip = @import("sevenzip.zig");
 pub const compare = @import("compare.zig");
 
 test {
@@ -33,5 +35,7 @@ test {
     _ = pinyin;
     _ = zip;
     _ = tar;
+    _ = lzma;
+    _ = sevenzip;
     _ = compare;
 }
