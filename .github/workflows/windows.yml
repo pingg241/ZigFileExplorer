@@ -58,7 +58,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -213,6 +213,39 @@ jobs:
           "✓ 没搜到的 other.txt 和 b\keep.txt 还在"
           Start-Sleep -Milliseconds 500
           Snap "e2e-search-deleted"
+
+          # 拼音搜索：ndbg 找到“年度报告”，lvx 找到“旅行”（绿 / 旅 的 ü 写作 v），别的不动
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          $py = New-Item -ItemType Directory -Force (Join-Path $root 'pinyin\sub')
+          Set-Content -Path (Join-Path $root 'pinyin\2024年度报告.txt') -Value 'r'
+          Set-Content -Path (Join-Path $py.FullName '重庆旅行.txt') -Value 't'
+          Set-Content -Path (Join-Path $root 'pinyin\notes.txt') -Value 'n'
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(((Join-Path $root 'pinyin') -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('^f')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('ndbg{ENTER}')
+          Start-Sleep -Milliseconds 1000
+          Snap "e2e-pinyin"
+          [System.Windows.Forms.SendKeys]::SendWait('^a')
+          [System.Windows.Forms.SendKeys]::SendWait('+{DEL}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('y')
+          WaitFor { -not (Test-Path (Join-Path $root 'pinyin\2024年度报告.txt')) } '拼音首字母 ndbg 搜到“2024年度报告.txt”并删掉'
+          if (-not (Test-Path (Join-Path $root 'pinyin\notes.txt')) -or -not (Test-Path (Join-Path $py.FullName '重庆旅行.txt'))) { Snap "e2e-fail"; throw "拼音搜索：没搜到的文件也被删了" }
+          [System.Windows.Forms.SendKeys]::SendWait('^f')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('chongqinglvx{ENTER}')
+          Start-Sleep -Milliseconds 1000
+          [System.Windows.Forms.SendKeys]::SendWait('^a')
+          [System.Windows.Forms.SendKeys]::SendWait('+{DEL}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('y')
+          WaitFor { -not (Test-Path (Join-Path $py.FullName '重庆旅行.txt')) } '全拼 chongqinglvx（多音字“重”）搜到子文件夹里的“重庆旅行.txt”并删掉'
+          if (-not (Test-Path (Join-Path $root 'pinyin\notes.txt'))) { Snap "e2e-fail"; throw "拼音搜索：notes.txt 也被删了" }
+          "✓ 拼音搜索"
 
           # 双栏：Ctrl+\ 打开，Tab 切换当前栏；左栏 Ctrl+A Ctrl+C，切到右栏 Ctrl+V
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')

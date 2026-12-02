@@ -9,6 +9,7 @@ pub const filetype = @import("filetype.zig");
 pub const search = @import("search.zig");
 pub const textsniff = @import("textsniff.zig");
 pub const index = @import("index.zig");
+pub const pinyin = @import("pinyin.zig");
 
 test {
     _ = natural;
@@ -20,4 +21,5 @@ test {
     _ = search;
     _ = textsniff;
     _ = index;
+    _ = pinyin;
 }

@@ -2,17 +2,21 @@
 //!   * 不区分大小写；
 //!   * 空格分开的几个词必须都出现（顺序不限）；
 //!   * 带 `*` 或 `?` 的词按通配符匹配整个文件名（`*.txt`、`IMG_????.jpg`）；
-//!   * 用引号括起来的一段当作一个词（可以包含空格）。
+//!   * 用引号括起来的一段当作一个词（可以包含空格）；
+//!   * 含英文字母的词也按拼音 / 拼音首字母匹配中文名字（pinyin.zig）。
 //! 直接在 UTF-16 上比较，不转码。
 
 const std = @import("std");
+const pinyin = @import("pinyin.zig");
 
 pub const max_terms = 16;
 
-const Term = struct {
+pub const Term = struct {
     /// 已折叠成大写
     text: []const u16,
     glob: bool,
+    /// 含英文字母：名字里有汉字时再按拼音试一次
+    pinyin: bool,
 };
 
 pub const Matcher = struct {
@@ -34,6 +38,7 @@ pub const Matcher = struct {
             if (quoted) i += 1;
             const start = w;
             var glob = false;
+            var letters = false;
             while (i < pattern.len) : (i += 1) {
                 const c = pattern[i];
                 if (quoted and c == '"') {
@@ -43,10 +48,11 @@ pub const Matcher = struct {
                 if (!quoted and c == ' ') break;
                 if (c == '*' or c == '?') glob = true;
                 buf[w] = fold(c);
+                if (buf[w] >= 'A' and buf[w] <= 'Z') letters = true;
                 w += 1;
             }
             if (w > start) {
-                m.terms[m.n] = .{ .text = buf[start..w], .glob = glob };
+                m.terms[m.n] = .{ .text = buf[start..w], .glob = glob, .pinyin = letters and !glob };
                 m.n += 1;
             }
         }
@@ -63,12 +69,18 @@ pub const Matcher = struct {
 
     pub fn matches(m: *const Matcher, name: []align(1) const u16) bool {
         for (m.terms[0..m.n]) |term| {
-            const ok = if (term.glob) globMatch(term.text, name) else contains(name, term.text);
+            const ok = if (term.glob) globMatch(term.text, name) else contains(name, term.text) or
+                (term.pinyin and hasHan(name) and pinyin.contains(name, term.text));
             if (!ok) return false;
         }
         return true;
     }
 };
+
+fn hasHan(name: []align(1) const u16) bool {
+    for (name) |c| if (c >= 0x3400 and pinyin.isHan(c)) return true;
+    return false;
+}
 
 /// 简单大小写折叠（大写）：ASCII、拉丁-1、希腊、西里尔、全角拉丁字母。中日韩文字没有大小写。
 pub fn fold(c: u16) u16 {
@@ -152,5 +164,7 @@ test Matcher {
     try expectMatch("报告", "2024年度报告.pdf", true);
     try expectMatch("ПРИВЕТ", "привет.txt", true);
     try expectMatch("ÉTÉ", "été.jpg", true);
+    try expectMatch("ndbg pdf", "2024年度报告.pdf", true);
+    try expectMatch("ndbg *.docx", "2024年度报告.pdf", false);
     try t.expect((try Matcher.init(t.allocator, L("   "))) == null);
 }

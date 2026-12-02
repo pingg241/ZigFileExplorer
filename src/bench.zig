@@ -83,6 +83,7 @@ pub fn main(init: std.process.Init) !void {
     try benchThumbs(gpa, base_z, scale);
     try benchPreview(gpa, base_z);
     try benchIndex(gpa, base_z);
+    try benchPinyin(gpa);
 }
 
 fn windowsBuild() u32 {
@@ -1753,4 +1754,50 @@ fn benchIndex(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     if (journal) |j| try benchIndexLive(gpa, vol, j, &ix, base);
     try out.print("\n索引里一个文件只有一条（MFT 记录），硬链接只算一个名字；不用索引的枚举按目录项计数、不进入目录联接，" ++
         "所以两边命中数会有差别（WinSxS 里大量硬链接）。索引搜索 C:\\Windows 时按父文件夹链判断范围，不拼字符串。\n", .{});
+}
+
+/// 拼音匹配的额外开销：内存里 20 万个名字（一半带汉字），同一个 Matcher 比较
+/// “词里有英文字母、名字里有汉字时再试拼音”（zfe）和只按字面匹配。
+fn benchPinyin(gpa: std.mem.Allocator) !void {
+    try out.print("\n### 12. 拼音搜索的开销（内存里 20 万个文件名，一半含汉字）\n\n", .{});
+    const n = 200_000;
+    var names: std.ArrayList(u16) = .empty;
+    defer names.deinit(gpa);
+    var ends = try gpa.alloc(u32, n);
+    defer gpa.free(ends);
+    var prng = std.Random.DefaultPrng.init(42);
+    const r = prng.random();
+    for (0..n) |i| {
+        const len = r.intRangeAtMost(usize, 4, 16);
+        for (0..len) |_| {
+            const c: u16 = if (i % 2 == 0) r.intRangeAtMost(u16, 0x4E00, 0x9FA5) else r.intRangeAtMost(u16, 'a', 'z');
+            try names.append(gpa, c);
+        }
+        try names.appendSlice(gpa, L(".txt"));
+        ends[i] = @intCast(names.items.len);
+    }
+    try out.print("| 查询 | 做法 | 耗时 | 命中 |\n|---|---|---:|---:|\n", .{});
+    for ([_][]const u16{ L("wdwj"), L("zhongguo"), L("report") }) |q| {
+        var m = (try core.search.Matcher.init(gpa, q)).?;
+        defer m.deinit(gpa);
+        for ([_]bool{ true, false }) |py| {
+            if (!py) m.terms[0].pinyin = false;
+            var best: f64 = std.math.inf(f64);
+            var hits: usize = 0;
+            for (0..3) |_| {
+                const t0 = qpc();
+                var h: usize = 0;
+                var start: usize = 0;
+                for (ends) |e| {
+                    if (m.matches(names.items[start..e])) h += 1;
+                    start = e;
+                }
+                best = @min(best, msSince(t0));
+                hits = h;
+            }
+            try out.print("| `{f}` | {s} | {d:.1} ms | {d} |\n", .{ std.unicode.fmtUtf16Le(q), if (py) "**字面 + 拼音（zfe）**" else "只按字面", best, hits });
+        }
+    }
+    try out.print("\n名字是随机汉字，所以拼音命中多是巧合；这里只看多花的时间。单线程。\n", .{});
+    try out.flush();
 }
