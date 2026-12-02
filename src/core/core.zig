@@ -21,6 +21,7 @@ pub const xz = @import("xz.zig");
 pub const crc32 = @import("crc32.zig");
 pub const compare = @import("compare.zig");
 pub const lnk = @import("lnk.zig");
+pub const library = @import("library.zig");
 
 test {
     _ = natural;
@@ -44,4 +45,5 @@ test {
     _ = crc32;
     _ = compare;
     _ = lnk;
+    _ = library;
 }

@@ -7,6 +7,7 @@
 //!   回收站
 //!   ──────
 //!   此电脑 → 各个驱动器 → 文件夹树（点箭头展开，展开时才扫描那一级）
+//!   库 → 各个库（platform/win/libraries.zig；点库就是 libview.zig 的合并视图）
 //!
 //! 树按“可见顺序”存成一个扁平数组（深度 + 是否展开），展开就是在后面插入子节点，
 //! 收起就是删掉后面深度更大的节点，绘制和命中测试都只是数组下标运算。
@@ -23,6 +24,8 @@ const binview = @import("binview.zig");
 const quickaccess = @import("../platform/win/quickaccess.zig");
 const cloudroots = @import("../platform/win/cloudroots.zig");
 const recentview = @import("recentview.zig");
+const libview = @import("libview.zig");
+const libraries = @import("../platform/win/libraries.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const Allocator = std.mem.Allocator;
@@ -36,7 +39,7 @@ pub const default_w: f32 = 230;
 /// 拖动调整宽度的热区（右边缘两侧各几 DIP）
 pub const grip: f32 = 4;
 
-pub const Kind = enum { recent, cloud, known, pinned, bin, separator, computer, drive, folder };
+pub const Kind = enum { recent, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library };
 
 pub const Node = struct {
     kind: Kind,
@@ -59,6 +62,8 @@ pub const Pane = struct {
     width: f32 = default_w,
     /// 正在拖动右边缘：鼠标相对边缘的偏移
     drag: ?f32 = null,
+    /// App 里的库列表（“库”节点展开时用）
+    libs: ?*const libraries.Libs = null,
 
     pub fn deinit(pane: *Pane, gpa: Allocator) void {
         for (pane.nodes.items) |n| freeNode(gpa, n);
@@ -121,10 +126,19 @@ pub const Pane = struct {
     /// 展开第 i 个节点：列出它下面的子文件夹（“此电脑”列出驱动器），插在它后面。
     pub fn expand(pane: *Pane, gpa: Allocator, i: usize) !void {
         const node = pane.nodes.items[i];
-        if (node.expanded or node.kind == .separator or node.kind == .bin or node.kind == .recent) return;
+        if (node.expanded or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .library) return;
         const depth = node.depth + 1;
         var at = i + 1;
-        if (node.kind == .computer) {
+        if (node.kind == .libraries) {
+            if (pane.libs) |libs| for (libs.items) |l| {
+                var pb: [300]u16 = undefined;
+                const p = libview.pathOf(&pb, l.label) orelse continue;
+                try pane.add(gpa, at, .library, depth, p, l.label);
+                pane.nodes.items[at].has_children = false;
+                pane.nodes.items[at].icon_path = gpa.dupe(u16, l.file) catch &.{};
+                at += 1;
+            };
+        } else if (node.kind == .computer) {
             const mask = win32.GetLogicalDrives();
             for (0..26) |l| {
                 if (mask & (@as(u32, 1) << @intCast(l)) == 0) continue;
@@ -217,6 +231,14 @@ pub const Pane = struct {
             at += 1;
         }
         pane.add(gpa, at, .separator, 0, &.{}, &.{}) catch {};
+    }
+
+    /// 最下面加“库”（资源管理器里库在“此电脑”后面）。不展开，点箭头才列出各个库。
+    pub fn setLibraries(pane: *Pane, gpa: Allocator, libs: *const libraries.Libs) void {
+        pane.libs = libs;
+        if (libs.items.len == 0) return;
+        pane.add(gpa, pane.nodes.items.len, .libraries, 0, libview.root, L("库")) catch return;
+        pane.nodes.items[pane.nodes.items.len - 1].icon_path = gpa.dupe(u16, libs.dir) catch &.{};
     }
 
     pub fn contentHeight(pane: *const Pane) f32 {
@@ -411,6 +433,14 @@ fn iconAsk(n: Node) @import("icons.zig").Ask {
         .recent => blk: {
             const cut = std.mem.lastIndexOfScalar(u16, n.icon_path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.icon_path[0..cut], .id = n.icon_path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
+        },
+        .libraries => blk: {
+            const cut = std.mem.lastIndexOfScalar(u16, n.icon_path, '\\') orelse break :blk .{ .kind = .folder };
+            break :blk .{ .kind = .file, .dir = n.icon_path[0..cut], .id = n.icon_path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
+        },
+        .library => blk: {
+            const cut = std.mem.lastIndexOfScalar(u16, n.icon_path, '\\') orelse break :blk .{ .kind = .folder };
+            break :blk .{ .kind = .file, .dir = n.icon_path[0..cut], .id = n.icon_path[cut + 1 ..] };
         },
         .known, .pinned => blk: {
             const cut = std.mem.lastIndexOfScalar(u16, n.path, '\\') orelse break :blk .{ .kind = .folder };

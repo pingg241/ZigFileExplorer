@@ -437,7 +437,8 @@ jobs:
           Start-Sleep -Milliseconds 400
           $tsel = (Get-Clipboard -Raw).Trim().Trim('"')
           "tar.gz 里键入 t → $tsel"
-          if ($tsel -ne (Join-Path $tgz 'top.txt')) { Snap "e2e-fail"; throw "tar.gz 没有像文件夹一样列出 top.txt" }
+          # $env:TEMP 在 runner 上是 8.3 短名（RUNNER~1），程序里显示的是长名：只比较压缩包名之后的部分
+          if (-not $tsel.EndsWith('\' + (Split-Path $tgz -Leaf) + '\top.txt', [StringComparison]::OrdinalIgnoreCase)) { Snap "e2e-fail"; throw "tar.gz 没有像文件夹一样列出 top.txt" }
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
           Start-Sleep -Milliseconds 500
           [System.Windows.Forms.SendKeys]::SendWait('qbjy')
@@ -465,7 +466,7 @@ jobs:
           Start-Sleep -Milliseconds 400
           $ssel = (Get-Clipboard -Raw).Trim().Trim('"')
           "7z 里键入 t → $ssel"
-          if ($ssel -ne (Join-Path $s7 'top.txt')) { Snap "e2e-fail"; throw "7z 没有像文件夹一样列出 top.txt" }
+          if (-not $ssel.EndsWith('\' + (Split-Path $s7 -Leaf) + '\top.txt', [StringComparison]::OrdinalIgnoreCase)) { Snap "e2e-fail"; throw "7z 没有像文件夹一样列出 top.txt" }
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
           Start-Sleep -Milliseconds 500
           [System.Windows.Forms.SendKeys]::SendWait('qbjy')

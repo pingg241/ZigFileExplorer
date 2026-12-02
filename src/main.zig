@@ -81,4 +81,5 @@ test {
     _ = @import("platform/win/shell.zig");
     _ = @import("ui/App.zig");
     _ = @import("ui/palette.zig");
+    _ = @import("ui/libview.zig");
 }

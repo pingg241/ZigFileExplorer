@@ -15,6 +15,7 @@ const dirscan = @import("../platform/win/dirscan.zig");
 const App = @import("App.zig");
 const binview = @import("binview.zig");
 const recentview = @import("recentview.zig");
+const libview = @import("libview.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -339,6 +340,7 @@ pub fn commit(self: *App, raw: []u16) void {
     if (std.mem.eql(u16, s, computer)) return self.navigate(&.{}, .push) catch |e| self.report(e);
     if (binview.isBinPath(s)) return self.navigate(binview.path, .push) catch |e| self.report(e);
     if (recentview.isRecentPath(s)) return self.navigate(recentview.path, .push) catch |e| self.report(e);
+    if (libview.isLibPath(s)) return self.navigate(s, .push) catch |e| self.report(e);
 
     // 长路径最长 32767 个字符，几块缓冲区放在堆上，不占 UI 线程的栈
     const n_max = core.path.max_len + 1;

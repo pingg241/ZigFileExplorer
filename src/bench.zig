@@ -38,6 +38,7 @@ const netshare = @import("platform/win/netshare.zig");
 const volinfo = @import("platform/win/volinfo.zig");
 const cloudroots = @import("platform/win/cloudroots.zig");
 const recent = @import("platform/win/recent.zig");
+const libraries = @import("platform/win/libraries.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -121,6 +122,7 @@ pub fn main(init: std.process.Init) !void {
     try benchNewMenu(base_z);
     try benchCloudRoots();
     try benchLnk(base_z);
+    try benchLibraries(base_z);
 }
 
 fn windowsBuild() u32 {
@@ -3519,4 +3521,145 @@ fn msBetween(a: i64, b: i64) f64 {
     var freq: i64 = 1;
     _ = ntdll.RtlQueryPerformanceFrequency(&freq);
     return @as(f64, @floatFromInt(b - a)) * 1000.0 / @as(f64, @floatFromInt(freq));
+}
+
+// ---------------------------------------------------------------- 27. 库（.library-ms）
+
+/// 库：zfe 自己读 .library-ms（core/library.zig）+ SHGetKnownFolderPath / SHLoadIndirectString；
+/// 资源管理器那边是 IShellLibrary::LoadLibraryFromItem + GetFolders（每个位置再 GetDisplayName）。
+/// 先比这台机器上真实的库，再拿一个自己写的库文件（一个 knownfolder: 位置、两个普通路径位置）比，
+/// 确认普通路径的 url 两边理解一致。
+fn benchLibraries(base: [:0]const u16) !void {
+    try out.print("\n### 27. 库（.library-ms）\n\n", .{});
+    try out.flush();
+    const gpa = std.heap.page_allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var libs = try libraries.list(gpa, false);
+    defer libs.deinit();
+    try out.print("这台机器上有 {d} 个库。\n\n| 库 | zfe 的名字 | Shell 的名字 | zfe 的位置 | Shell 的位置 | 一致 |\n|---|---|---|---:|---:|---|\n", .{libs.items.len});
+    var all_same = true;
+    for (libs.items) |l| {
+        const fz = try a.dupeSentinel(u16, l.file, 0);
+        const sl = libraries.shellLabel(a, fz);
+        var sf: std.ArrayList([]u16) = .empty;
+        const sok = libraries.shellFolders(a, fz, &sf);
+        const name_same = sl != null and std.mem.eql(u16, sl.?, l.label);
+        const folders_same = sok and sameSet(l.folders, sf.items);
+        if (!(name_same and folders_same)) all_same = false;
+        const base_name = l.file[(std.mem.lastIndexOfScalar(u16, l.file, '\\') orelse 0) + 1 ..];
+        try out.print("| {f} | {f} | {f} | {d} | {s} | {s} |\n", .{
+            std.unicode.fmtUtf16Le(base_name),
+            std.unicode.fmtUtf16Le(l.label),
+            std.unicode.fmtUtf16Le(sl orelse L("（取不到）")),
+            l.folders.len,
+            if (sok) try std.fmt.allocPrint(a, "{d}", .{sf.items.len}) else "失败",
+            if (name_same and folders_same) "是" else if (!name_same and !folders_same) "名字、位置都不同" else if (!name_same) "名字不同" else "位置不同",
+        });
+        if (!folders_same) {
+            for (l.folders) |f| try out.print("  - zfe：{f}\n", .{std.unicode.fmtUtf16Le(f)});
+            for (sf.items) |f| try out.print("  - Shell：{f}\n", .{std.unicode.fmtUtf16Le(f)});
+        }
+    }
+    try out.print("\n检查：{s}\n\n", .{if (all_same) "每个库的名字和位置两边都一致" else "有不一致的库（见上表）"});
+
+    // 自己写一个库文件：Documents（knownfolder:）+ 两个普通文件夹
+    var dir_buf: PathBuf = .{};
+    _ = dir_buf.set(base);
+    dir_buf.pushAscii("lib27", .{});
+    _ = win32.CreateDirectoryW(dir_buf.z(), null);
+    var fa: PathBuf = .{};
+    _ = fa.set(dir_buf.z());
+    fa.push(L("资料 A"));
+    _ = win32.CreateDirectoryW(fa.z(), null);
+    var fb: PathBuf = .{};
+    _ = fb.set(dir_buf.z());
+    fb.pushAscii("b&c", .{});
+    _ = win32.CreateDirectoryW(fb.z(), null);
+    const a8 = try std.unicode.utf16LeToUtf8Alloc(a, fa.z());
+    const b8 = try std.unicode.utf16LeToUtf8Alloc(a, fb.z());
+    const b8x = try std.mem.replaceOwned(u8, a, b8, "&", "&amp;");
+    const xml = try std.fmt.allocPrint(a,
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<libraryDescription xmlns="http://schemas.microsoft.com/windows/2009/library">
+        \\<name>zfe 测试库</name><version>1</version><isLibraryPinned>true</isLibraryPinned>
+        \\<searchConnectorDescriptionList>
+        \\<searchConnectorDescription><isDefaultSaveLocation>true</isDefaultSaveLocation><simpleLocation><url>knownfolder:{{FDD39AD0-238F-46AF-ADB4-6C85480369C7}}</url></simpleLocation></searchConnectorDescription>
+        \\<searchConnectorDescription><simpleLocation><url>{s}</url></simpleLocation></searchConnectorDescription>
+        \\<searchConnectorDescription><simpleLocation><url>{s}</url></simpleLocation></searchConnectorDescription>
+        \\</searchConnectorDescriptionList>
+        \\</libraryDescription>
+    , .{ a8, b8x });
+    var lf: PathBuf = .{};
+    _ = lf.set(dir_buf.z());
+    lf.pushAscii("test.library-ms", .{});
+    {
+        const h = win32.CreateFileW(lf.z(), win32.GENERIC_WRITE, 0, null, win32.CREATE_ALWAYS, 0, null);
+        if (h == windows.INVALID_HANDLE_VALUE) {
+            try out.print("写测试库文件失败\n", .{});
+            try out.flush();
+            return;
+        }
+        defer _ = windows.CloseHandle(h);
+        var wrote: u32 = 0;
+        _ = win32.WriteFile(h, xml.ptr, @intCast(xml.len), &wrote, null);
+    }
+    var data: [16 * 1024]u8 = undefined;
+    const bytes = recent.readSmall(lf.z(), &data) orelse return;
+    const ours = (try libraries.readOne(a, bytes, L("test.library-ms"))) orelse {
+        try out.print("zfe 解析测试库失败\n", .{});
+        try out.flush();
+        return;
+    };
+    var sf: std.ArrayList([]u16) = .empty;
+    const sok = libraries.shellFolders(a, lf.z(), &sf);
+    try out.print("自己写的测试库：zfe 读到 {d} 个位置，Shell {s} {d} 个；{s}\n", .{
+        ours.folders.len,
+        if (sok) "读到" else "读取失败，",
+        sf.items.len,
+        if (sok and sameSet(ours.folders, sf.items)) "位置一致（含普通路径和 & 实体）" else "位置不一致",
+    });
+    for (ours.folders) |f| try out.print("  - zfe：{f}\n", .{std.unicode.fmtUtf16Le(f)});
+    for (sf.items) |f| try out.print("  - Shell：{f}\n", .{std.unicode.fmtUtf16Le(f)});
+
+    // 计时：读出全部库（导航窗格启动时要做的事）
+    var best_ours: f64 = std.math.inf(f64);
+    var best_shell: f64 = std.math.inf(f64);
+    const rounds = 20;
+    for (0..5) |_| {
+        var t0 = qpc();
+        for (0..rounds) |_| {
+            var ls = try libraries.list(gpa, false);
+            ls.deinit();
+        }
+        best_ours = @min(best_ours, msSince(t0));
+        t0 = qpc();
+        for (0..rounds) |_| {
+            var ar: std.heap.ArenaAllocator = .init(gpa);
+            defer ar.deinit();
+            for (libs.items) |l| {
+                const fz = try ar.allocator().dupeSentinel(u16, l.file, 0);
+                std.mem.doNotOptimizeAway(libraries.shellLabel(ar.allocator(), fz));
+                var tmp: std.ArrayList([]u16) = .empty;
+                std.mem.doNotOptimizeAway(libraries.shellFolders(ar.allocator(), fz, &tmp));
+            }
+        }
+        best_shell = @min(best_shell, msSince(t0));
+    }
+    try out.print("\n| 读出全部 {d} 个库（名字 + 位置） | 每次（{d} 次一轮，5 轮取最快） |\n|---|---:|\n", .{ libs.items.len, rounds });
+    try out.print("| zfe：读 .library-ms 自己解析 | {d:.3} ms |\n", .{best_ours / rounds});
+    try out.print("| IShellLibrary::GetFolders + IShellItem::GetDisplayName | {d:.3} ms |\n", .{best_shell / rounds});
+    try out.flush();
+}
+
+/// 两组路径一样（不分大小写、不管顺序）。
+fn sameSet(x: []const []u16, y: []const []u16) bool {
+    if (x.len != y.len) return false;
+    outer: for (x) |p| {
+        for (y) |q| if (eqlNoCase(p, q)) continue :outer;
+        return false;
+    }
+    return true;
 }
