@@ -4,7 +4,7 @@
 //! * 标题栏深色：DWMWA_USE_IMMERSIVE_DARK_MODE（Windows 11 22000+）。MS 文档原文：
 //!   "For compatibility reasons, all windows default to light mode regardless of the system setting."
 //!   https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
-//! * 标题栏颜色：DWMWA_CAPTION_COLOR（22000+），设成和工具栏同色，标题栏和工具栏看起来是一整块。
+//! * 标题栏颜色：DWMWA_CAPTION_COLOR（22000+），设成和标签栏同色，标题栏和标签栏看起来是一整块。
 //! * 系统是深色还是浅色：MS 文档推荐 WinRT 的 UISettings
 //!   （https://learn.microsoft.com/windows/apps/desktop/modernize/apply-windows-themes）。
 //!   为了不引入 WinRT 激活，这里读“设置”应用写入的注册表值
@@ -24,6 +24,8 @@ pub const Palette = struct {
     /// 标题栏（DWM）和工具栏共用的颜色，COLORREF 格式。
     caption: u32,
     toolbar: ColorF,
+    /// 标签栏（和标题栏同色；当前标签页用 toolbar 色，和工具栏连成一体）
+    tabstrip: ColorF,
     content: ColorF,
     text: ColorF,
     text2: ColorF,
@@ -54,8 +56,9 @@ pub const Palette = struct {
 // 颜色都在编译期从十六进制换算，运行时只是取地址。
 pub const light: Palette = .{
     .dark = false,
-    .caption = win32.colorref(0xF3F3F3),
+    .caption = win32.colorref(0xE8E8E8),
     .toolbar = .rgb(0xF3F3F3),
+    .tabstrip = .rgb(0xE8E8E8),
     .content = .rgb(0xFFFFFF),
     .text = .rgb(0x1A1A1A),
     .text2 = .rgb(0x616161),
@@ -84,8 +87,9 @@ pub const light: Palette = .{
 
 pub const dark: Palette = .{
     .dark = true,
-    .caption = win32.colorref(0x202020),
+    .caption = win32.colorref(0x141414),
     .toolbar = .rgb(0x202020),
+    .tabstrip = .rgb(0x141414),
     .content = .rgb(0x191919),
     .text = .rgb(0xFFFFFF),
     .text2 = .rgb(0xC8C8C8),

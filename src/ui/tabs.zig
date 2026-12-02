@@ -1,0 +1,258 @@
+//! 标签页（Windows 11 资源管理器的用法）：
+//!   Ctrl+T 新标签页、Ctrl+W 关闭、Ctrl+Tab / Ctrl+Shift+Tab 切换、Ctrl+1…9 跳到第几个；
+//!   中键点文件夹在新标签页打开；中键或 × 关闭标签页；关掉最后一个就关窗口。
+//!
+//! 做法：当前标签页的状态就是 App 里的那些字段，其余标签页把同样的字段存在 `State` 里。
+//! 切换时用 comptime 遍历 `State` 的字段，和 App 的同名字段逐个交换（只交换指针和长度，
+//! 不拷贝列表）。后台标签页不监视目录，切回来时静默重扫一遍（保留选中项和滚动位置），
+//! 所以内容总是最新的，也不会有一堆监视线程。
+
+const std = @import("std");
+const core = @import("core");
+const d2d = @import("../platform/win/d2d.zig");
+const win32 = @import("../platform/win/win32.zig");
+const App = @import("App.zig");
+
+const L = std.unicode.utf8ToUtf16LeStringLiteral;
+
+pub const height: f32 = 38;
+const tab_max_w: f32 = 240;
+const tab_min_w: f32 = 72;
+const new_w: f32 = 36;
+const x0: f32 = 6;
+
+/// 一个标签页的全部状态（和 App 里的同名字段一一对应，类型必须相同）。
+pub const State = struct {
+    path: std.ArrayList(u16) = .empty,
+    back: std.ArrayList([]u16) = .empty,
+    forward: std.ArrayList([]u16) = .empty,
+    list: core.entries.List = .{},
+    sort_key: core.entries.SortKey = .name,
+    sort_dir: core.entries.Direction = .asc,
+    focus: ?u32 = null,
+    anchor: ?u32 = null,
+    selected: std.DynamicBitSetUnmanaged = .{},
+    select_after_load: std.ArrayList(u16) = .empty,
+    keep_selected: std.ArrayList([]u16) = .empty,
+    keep_scroll: ?f32 = null,
+    rename_after_load: bool = false,
+    scroll: f32 = 0,
+    scroll_target: f32 = 0,
+    status: App.Status = .idle,
+
+    fn deinit(s: *State, gpa: std.mem.Allocator) void {
+        s.path.deinit(gpa);
+        for (s.back.items) |p| gpa.free(p);
+        s.back.deinit(gpa);
+        for (s.forward.items) |p| gpa.free(p);
+        s.forward.deinit(gpa);
+        s.list.deinit(gpa);
+        s.selected.deinit(gpa);
+        s.select_after_load.deinit(gpa);
+        for (s.keep_selected.items) |n| gpa.free(n);
+        s.keep_selected.deinit(gpa);
+    }
+};
+
+/// 把 App 的当前标签页字段和 `s` 交换。
+fn swap(self: *App, s: *State) void {
+    const info = @typeInfo(State).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        std.mem.swap(T, &@field(self, name), &@field(s, name));
+    }
+}
+
+pub const Tabs = struct {
+    /// 当前标签页对应的那一项是空的（数据在 App 里）。
+    items: std.ArrayList(State) = .empty,
+    active: usize = 0,
+
+    pub fn init(t: *Tabs, gpa: std.mem.Allocator) !void {
+        try t.items.append(gpa, .{});
+    }
+};
+
+/// 标签页的标题：文件夹名（根目录显示 “C:”，UNC 显示 “\\server\share”）。
+fn titleOf(path: []const u16) []const u16 {
+    if (path.len == 0) return L("此电脑");
+    var it = core.path.crumbs(path);
+    var last: []const u16 = path;
+    while (it.next()) |c| last = path[c.label_start..c.label_end];
+    return last;
+}
+
+fn tabPath(self: *const App, i: usize) []const u16 {
+    return if (i == self.tabs.active) self.path.items else self.tabs.items.items[i].path.items;
+}
+
+pub fn count(self: *const App) usize {
+    return self.tabs.items.items.len;
+}
+
+/// 切到第 i 个标签页。
+pub fn activate(self: *App, i: usize) void {
+    if (i == self.tabs.active or i >= count(self)) return;
+    self.endRename(false);
+    self.loader.invalidate(); // 丢弃正在进行的扫描结果
+    self.stopWatcher();
+    self.notice.clearRetainingCapacity();
+    swap(self, &self.tabs.items.items[self.tabs.active]);
+    self.tabs.active = i;
+    swap(self, &self.tabs.items.items[i]);
+    afterSwitch(self);
+}
+
+/// 切过来以后：更新标题和地址栏，重新监视目录，静默重扫（期间文件夹可能变了）。
+fn afterSwitch(self: *App) void {
+    self.updateTitle();
+    @import("address.zig").rebuild(self);
+    if (self.path.items.len == 0) {
+        self.loadDrives() catch |e| self.report(e);
+    } else {
+        self.restartWatcher();
+        if (self.list.len() == 0) self.status = .loading;
+        self.refreshSilent();
+    }
+    self.invalidate();
+}
+
+/// 在当前标签页后面打开一个新标签页并切过去。
+pub fn open(self: *App, path: []const u16) void {
+    const at = self.tabs.active + 1;
+    var fresh: State = .{};
+    fresh.path.appendSlice(self.gpa, path) catch return;
+    self.tabs.items.insert(self.gpa, at, fresh) catch {
+        fresh.deinit(self.gpa);
+        return;
+    };
+    self.endRename(false);
+    self.loader.invalidate();
+    self.stopWatcher();
+    self.notice.clearRetainingCapacity();
+    swap(self, &self.tabs.items.items[self.tabs.active]);
+    self.tabs.active = at;
+    swap(self, &self.tabs.items.items[at]);
+    self.updateTitle();
+    @import("address.zig").rebuild(self);
+    const p = self.gpa.dupe(u16, self.path.items) catch return;
+    defer self.gpa.free(p);
+    self.navigate(p, .no_history) catch |e| self.report(e);
+    self.invalidate();
+}
+
+/// 关闭第 i 个标签页。关掉最后一个就关窗口。
+pub fn close(self: *App, i: usize) void {
+    if (count(self) <= 1) {
+        _ = win32.PostMessageW(self.hwnd, win32.WM_CLOSE, 0, 0);
+        return;
+    }
+    if (i == self.tabs.active) {
+        // 切到右边那个（没有就左边），再关掉原来的
+        const next = if (i + 1 < count(self)) i + 1 else i - 1;
+        activate(self, next);
+    }
+    var s = self.tabs.items.orderedRemove(i);
+    s.deinit(self.gpa);
+    if (self.tabs.active > i) self.tabs.active -= 1;
+    self.invalidate();
+}
+
+pub fn cycle(self: *App, delta: isize) void {
+    const n: isize = @intCast(count(self));
+    const i = @mod(@as(isize, @intCast(self.tabs.active)) + delta, n);
+    activate(self, @intCast(i));
+}
+
+// ---------------------------------------------------------------- 几何、命中、绘制
+
+fn tabWidth(self: *const App) f32 {
+    const n: f32 = @floatFromInt(count(self));
+    const avail = self.width - x0 - new_w - 140; // 右边留出拖动窗口的空白
+    return std.math.clamp(avail / n, tab_min_w, tab_max_w);
+}
+
+fn tabRect(self: *const App, i: usize) d2d.RectF {
+    const w = tabWidth(self);
+    const l = x0 + @as(f32, @floatFromInt(i)) * w;
+    return .{ .left = l, .top = 6, .right = l + w, .bottom = height };
+}
+
+fn closeRect(tab: d2d.RectF) d2d.RectF {
+    const c = (tab.top + tab.bottom) / 2;
+    return .{ .left = tab.right - 30, .top = c - 12, .right = tab.right - 6, .bottom = c + 12 };
+}
+
+fn newRect(self: *const App) d2d.RectF {
+    const l = x0 + @as(f32, @floatFromInt(count(self))) * tabWidth(self) + 4;
+    const c = (6 + height) / 2;
+    return .{ .left = l, .top = c - 14, .right = l + 28, .bottom = c + 14 };
+}
+
+fn inRect(r: d2d.RectF, x: f32, y: f32) bool {
+    return x >= r.left and x < r.right and y >= r.top and y < r.bottom;
+}
+
+pub fn hitTest(self: *const App, x: f32, y: f32) App.Hit {
+    for (0..count(self)) |i| {
+        const r = tabRect(self, i);
+        if (!inRect(r, x, y)) continue;
+        if (inRect(closeRect(r), x, y)) return .{ .tab_close = @intCast(i) };
+        return .{ .tab = @intCast(i) };
+    }
+    if (inRect(newRect(self), x, y)) return .tab_new;
+    return .none;
+}
+
+pub fn onMouseDown(self: *App, hit: App.Hit) void {
+    switch (hit) {
+        .tab => |i| activate(self, i),
+        .tab_close => |i| close(self, i),
+        .tab_new => openCurrent(self),
+        else => {},
+    }
+}
+
+/// 新标签页打开当前文件夹（和资源管理器的 Ctrl+T 一样）。
+pub fn openCurrent(self: *App) void {
+    const p = self.gpa.dupe(u16, self.path.items) catch return;
+    defer self.gpa.free(p);
+    open(self, p);
+}
+
+pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
+    const pal = self.pal;
+    p.fill(.{ .left = 0, .top = 0, .right = self.width, .bottom = height }, pal.tabstrip);
+    for (0..count(self)) |i| {
+        const r = tabRect(self, i);
+        const active = i == self.tabs.active;
+        const hovered = (hit == .tab and hit.tab == i) or (hit == .tab_close and hit.tab_close == i);
+        if (active) {
+            // 当前标签页和下面的工具栏同色，连成一体
+            p.fillRound(.{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom + 8 }, 8, pal.toolbar);
+        } else {
+            if (hovered) p.fillRound(App.insetRect(.{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom - 3 }, 1), 6, pal.hover);
+            // 相邻的非当前标签页之间一条短竖线
+            const next_active = i + 1 == self.tabs.active;
+            if (i + 1 < count(self) and !next_active) p.vline(r.right - 0.5, r.top + 9, r.bottom - 9, pal.line);
+        }
+        App.drawFolderIcon(p, pal, r.left + 12, (r.top + r.bottom) / 2);
+        const cr = closeRect(r);
+        p.text(titleOf(tabPath(self, i)), self.gfx.text, .{ .left = r.left + 36, .top = r.top, .right = cr.left - 2, .bottom = r.bottom }, pal.text);
+        if (active or hovered) {
+            if (hit == .tab_close and hit.tab_close == i) p.fillRound(cr, App.corner, pal.hover);
+            glyph(self, p, 0xE711, L("×"), cr, pal.text2); // Cancel
+        }
+    }
+    const nr = newRect(self);
+    if (hit == .tab_new) p.fillRound(nr, App.corner, pal.hover);
+    glyph(self, p, 0xE710, L("+"), nr, pal.text2); // Add
+}
+
+fn glyph(self: *App, p: App.Painter, code: u16, fallback: []const u16, r: d2d.RectF, c: d2d.ColorF) void {
+    if (self.gfx.chevron) |f| {
+        const g = [1]u16{code};
+        p.text(&g, f, r, c);
+    } else {
+        p.text(fallback, self.gfx.hint, r, c);
+    }
+}

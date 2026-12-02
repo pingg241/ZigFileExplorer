@@ -137,6 +137,32 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
           Start-Sleep -Milliseconds 300
           Snap "e2e-breadcrumb"
+
+          # 标签页：Ctrl+T 新标签页并跳到 deep；Ctrl+Tab 回到第一个；Ctrl+W 关掉它。每一步在“当前”文件夹新建一个文件夹来确认
+          $typed = Join-Path $root 'typed'
+          [System.Windows.Forms.SendKeys]::SendWait('^t')
+          Start-Sleep -Milliseconds 600
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('deep{ENTER}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('^+n')
+          WaitFor { Test-Path (Join-Path $deep '新建文件夹 (2)') } 'Ctrl+T 打开新标签页，在里面跳到了 deep'
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 300
+          Snap "e2e-tabs"
+          [System.Windows.Forms.SendKeys]::SendWait('^{TAB}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('^+n')
+          WaitFor { Test-Path (Join-Path $typed '新建文件夹 (2)') } 'Ctrl+Tab 回到第一个标签页（typed）'
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^w')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('^+n')
+          WaitFor { Test-Path (Join-Path $deep '新建文件夹 (3)') } 'Ctrl+W 关掉当前标签页后回到 deep 那个'
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 300
           if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }
           Stop-Process -Id $p.Id
 

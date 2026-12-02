@@ -217,7 +217,7 @@ fn driveLabel(buf: *[80]u16, letter: u16) []const u16 {
 // ---------------------------------------------------------------- 几何、命中、绘制
 
 pub fn top() f32 {
-    return App.toolbar_h;
+    return App.chrome_h;
 }
 
 pub fn bottom(self: *const App) f32 {

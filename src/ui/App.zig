@@ -26,6 +26,7 @@ const watcher_mod = @import("../platform/win/watcher.zig");
 const benchmode = @import("../benchmode.zig");
 const addressbar = @import("address.zig");
 const navpane = @import("navpane.zig");
+const tabs_mod = @import("tabs.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -35,7 +36,11 @@ const ntdll = std.os.windows.ntdll;
 const App = @This();
 
 // ---- 布局（DIP，1/96 英寸）
+/// 最上面的标签栏
+pub const tabs_h: f32 = tabs_mod.height;
 pub const toolbar_h: f32 = 48;
+/// 标签栏 + 工具栏，下面是导航窗格和文件列表
+pub const chrome_h: f32 = tabs_h + toolbar_h;
 const header_h: f32 = 32;
 const row_h: f32 = 28;
 pub const status_h: f32 = 28;
@@ -48,7 +53,7 @@ const scroll_area_w: f32 = 14;
 const btn_size: f32 = 32;
 const btn_gap: f32 = 4;
 const btn_x0: f32 = 8;
-const btn_y: f32 = (toolbar_h - btn_size) / 2;
+const btn_y: f32 = tabs_h + (toolbar_h - btn_size) / 2;
 pub const corner: f32 = 4;
 /// 平滑滚动的时间常数（秒）：大约 3 倍时间常数后到位。
 const scroll_tau: f32 = 0.06;
@@ -96,6 +101,10 @@ pub const Hit = union(enum) {
     nav_toggle: u32,
     nav_blank,
     splitter,
+    /// 标签栏：标签页 / 它的关闭按钮 / “+”
+    tab: u16,
+    tab_close: u16,
+    tab_new,
     header: Column,
     row: u32,
     scrollbar,
@@ -104,7 +113,7 @@ pub const Hit = union(enum) {
 
 pub const EditKind = enum { rename, address };
 
-const Status = union(enum) {
+pub const Status = union(enum) {
     idle,
     loading,
     ok: struct { elapsed_ns: u64, sort_ns: u64 = 0 },
@@ -159,6 +168,8 @@ crumbs: std.ArrayList(addressbar.Crumb) = .empty,
 menu_crumb: ?u16 = null,
 /// 左侧导航窗格（见 navpane.zig）
 nav: navpane.Pane = .{},
+/// 标签页（见 tabs.zig）：当前标签页的状态就是上面那些字段
+tabs: tabs_mod.Tabs = .{},
 /// 正在后台进行的永久删除。
 del_job: ?*DeleteJob = null,
 /// `--bench startup`：第一帧和第一次完整列出文件夹后记录时间并退出
@@ -198,6 +209,7 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.gfx = try Gfx.init();
     errdefer self.gfx.deinit();
     try self.nav.init(gpa);
+    try self.tabs.init(gpa);
 
     const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null) orelse return error.NoModule);
     const class_name = L("ZigFileExplorer");
@@ -290,13 +302,13 @@ pub fn navigate(self: *App, target: []const u16, mode: HistoryMode) !void {
     self.invalidate();
 }
 
-fn stopWatcher(self: *App) void {
+pub fn stopWatcher(self: *App) void {
     if (self.watcher) |w| w.destroy();
     self.watcher = null;
     self.watch_tag +%= 1;
 }
 
-fn restartWatcher(self: *App) void {
+pub fn restartWatcher(self: *App) void {
     self.stopWatcher();
     var buf: [core.path.max_len + 1]u16 = undefined;
     const p = self.path.items;
@@ -314,7 +326,7 @@ fn clearKeep(self: *App) void {
 }
 
 /// 静默重扫当前目录：记下选中项（按名字）、焦点和滚动位置，扫完后恢复。
-fn refreshSilent(self: *App) void {
+pub fn refreshSilent(self: *App) void {
     if (self.path.items.len == 0) return;
     self.clearKeep();
     var it = self.selected.iterator(.{});
@@ -442,7 +454,23 @@ fn openSelected(self: *App) !void {
     }
 }
 
-fn loadDrives(self: *App) !void {
+/// 中键点文件夹：在新标签页打开（资源管理器的行为）。文件不处理。
+fn openRowInNewTab(self: *App, row: u32) void {
+    const idx = self.rowIdx(row);
+    if (!self.list.items.items(.attrs)[idx].DIRECTORY) return;
+    const buf = self.gpa.alloc(u16, core.path.max_len) catch return;
+    defer self.gpa.free(buf);
+    const name = self.list.name(idx);
+    const full = if (self.path.items.len == 0) blk: {
+        buf[0] = name[0];
+        buf[1] = ':';
+        buf[2] = '\\';
+        break :blk buf[0..3];
+    } else core.path.join(buf, self.path.items, name) catch return;
+    tabs_mod.open(self, full);
+}
+
+pub fn loadDrives(self: *App) !void {
     self.list.deinit(self.gpa);
     self.list = .{};
     const mask = win32.GetLogicalDrives();
@@ -565,7 +593,7 @@ fn setSort(self: *App, key: entries.SortKey) void {
     self.invalidate();
 }
 
-fn updateTitle(self: *App) void {
+pub fn updateTitle(self: *App) void {
     var buf: [core.path.max_len + 16]u16 = undefined;
     const prefix = L("zfe — ");
     @memcpy(buf[0..prefix.len], prefix);
@@ -591,7 +619,7 @@ fn rowCount(self: *const App) u32 {
 }
 
 fn listTop() f32 {
-    return toolbar_h + header_h;
+    return chrome_h + header_h;
 }
 
 fn listHeight(self: *const App) f32 {
@@ -660,7 +688,8 @@ fn thumbRect(self: *const App, wide: bool) ?d2d.RectF {
 
 fn hitTest(self: *const App, x: f32, y: f32) Hit {
     if (x < 0 or y < 0 or x >= self.width or y >= self.height) return .none;
-    if (y < toolbar_h) {
+    if (y < tabs_h) return tabs_mod.hitTest(self, x, y);
+    if (y < chrome_h) {
         inline for (comptime std.enums.values(Button)) |b| {
             const r = b.rect();
             if (x >= r.left and x < r.right and y >= r.top and y < r.bottom) return .{ .button = b };
@@ -808,6 +837,11 @@ fn onKey(self: *App, vk: usize) !void {
         'X' => return self.invokeOnSelection("cut"),
         'V' => return self.pasteHere(),
         'L' => return addressbar.beginEdit(self),
+        'T' => return tabs_mod.openCurrent(self),
+        'W' => return tabs_mod.close(self, self.tabs.active),
+        win32.VK_TAB => return tabs_mod.cycle(self, if (shift) -1 else 1),
+        '1'...'8' => return tabs_mod.activate(self, vk - '1'),
+        '9' => return tabs_mod.activate(self, tabs_mod.count(self) - 1),
         'N' => if (shift) return self.newFolder(),
         ' ' => if (self.focus) |row| {
             self.selected.toggle(self.rowIdx(row));
@@ -947,6 +981,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
             _ = win32.SetCapture(self.hwnd);
         },
         .nav_blank => {},
+        .tab, .tab_close, .tab_new => tabs_mod.onMouseDown(self, hit),
         .none => {},
     }
     self.invalidate();
@@ -982,7 +1017,7 @@ fn onWheel(self: *App, delta: i16) void {
     self.endRename(true); // 编辑框不跟着滚动，和资源管理器一样先提交
     var lines: u32 = 3;
     _ = win32.SystemParametersInfoW(win32.SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
-    if (self.mouse_in and self.mouse_x < self.nav.width and self.mouse_y > toolbar_h) {
+    if (self.mouse_in and self.mouse_x < self.nav.width and self.mouse_y > chrome_h) {
         return navpane.onWheel(self, @as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA * @as(f32, @floatFromInt(lines)));
     }
     self.scroll_target -= @as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA * @as(f32, @floatFromInt(lines)) * row_h;
@@ -1744,6 +1779,20 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             }
             return 0;
         },
+        win32.WM_MBUTTONUP => {
+            const hit = self.hitTest(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
+            switch (hit) {
+                .tab, .tab_close => |i| tabs_mod.close(self, i),
+                .row => |row| self.openRowInNewTab(row),
+                .nav_row => |i| {
+                    const p = self.gpa.dupe(u16, self.nav.nodes.items[i].path) catch return 0;
+                    defer self.gpa.free(p);
+                    tabs_mod.open(self, p);
+                },
+                else => {},
+            }
+            return 0;
+        },
         win32.WM_XBUTTONUP => {
             const which = win32.hiword(@as(isize, @bitCast(wp)));
             (if (which == win32.XBUTTON1) self.goBack() else self.goForward()) catch |e| self.report(e);
@@ -1956,6 +2005,7 @@ fn paint(self: *App) void {
     rt.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_DEFAULT);
     rt.clear(pal.content);
 
+    tabs_mod.paint(self, p, hit);
     self.paintToolbar(p, hit);
     navpane.paint(self, p, hit);
     self.paintHeader(p, hit);
@@ -1991,7 +2041,7 @@ fn benchAfterPaint(self: *App, b: *benchmode.Startup) void {
 
 fn paintToolbar(self: *App, p: Painter, hit: Hit) void {
     const pal = self.pal;
-    p.fill(.{ .left = 0, .top = 0, .right = self.width, .bottom = toolbar_h }, pal.toolbar);
+    p.fill(.{ .left = 0, .top = tabs_h, .right = self.width, .bottom = chrome_h }, pal.toolbar);
 
     // ---- 后退 / 前进 / 上一级 / 刷新
     inline for (comptime std.enums.values(Button)) |b| {
@@ -2021,12 +2071,12 @@ fn paintToolbar(self: *App, p: Painter, hit: Hit) void {
 
     addressbar.paint(self, p, hit);
 
-    p.hline(0, self.width, toolbar_h - 0.5, pal.line);
+    p.hline(0, self.width, chrome_h - 0.5, pal.line);
 }
 
 fn paintHeader(self: *App, p: Painter, hit: Hit) void {
     const pal = self.pal;
-    const top = toolbar_h;
+    const top = chrome_h;
     const bottom = top + header_h;
     const nr = self.nameRight();
     const cr = self.contentRight();
