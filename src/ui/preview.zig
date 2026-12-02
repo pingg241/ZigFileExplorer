@@ -4,6 +4,8 @@
 //! 读盘和解码都在后台线程，结果用 WM_PREVIEW 投递回来，过期的直接丢弃：
 //!   * 文本：读前 64 KiB，自己判断编码（core/textsniff.zig）转成 UTF-16，用 DirectWrite 等宽字体排版；
 //!   * 图片、视频、PDF 等有缩略图处理程序的：IShellItemImageFactory 按窗格大小取缩略图；
+//!   * PDF、Office 文档等注册了系统预览处理程序的：交给处理程序（prevhost.zig），它在一个子窗口里自己画；
+//!     创建和 DoPreview 可能要几百毫秒，放在专门的线程里做，界面不等它；
 //!   * 其他（文件夹、没有缩略图的二进制文件）：系统大图标 + 名称、大小、修改时间。
 
 const std = @import("std");
@@ -13,12 +15,16 @@ const d2d = @import("../platform/win/d2d.zig");
 const dwrite = @import("../platform/win/dwrite.zig");
 const nt = @import("../platform/win/nt.zig");
 const shell = @import("../platform/win/shell.zig");
+const com = @import("../platform/win/com.zig");
+const prevhost = @import("../platform/win/prevhost.zig");
 const icons = @import("icons.zig");
 const App = @import("App.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
 pub const WM_PREVIEW = win32.WM_APP + 9;
+/// 预览处理程序打开完了（wParam = 代号，lParam = 1 成功 / 0 失败）
+pub const WM_PREVIEW_HOSTED = win32.WM_APP + 10;
 pub const timer_preview: usize = 6;
 const settle_ms = 60;
 
@@ -39,6 +45,8 @@ pub const Content = union(enum) {
     text: struct { chars: []u16, truncated: bool, enc: []const u8 },
     /// `icon`：是系统图标（按原始像素大小画），不是缩略图
     image: struct { img: icons.Image, icon: bool },
+    /// 交给系统预览处理程序（CLSID）
+    handler: com.GUID,
     failed,
 
     pub fn deinit(c: *Content, gpa: std.mem.Allocator) void {
@@ -78,8 +86,10 @@ pub const Preview = struct {
     layout_w: f32 = 0,
     layout_h: f32 = 0,
     scroll: f32 = 0,
+    host: Host = .{},
 
     pub fn deinit(pv: *Preview, gpa: std.mem.Allocator) void {
+        pv.host.shutdown();
         pv.dropVisuals();
         pv.content.deinit(gpa);
         pv.path.deinit(gpa);
@@ -93,6 +103,7 @@ pub const Preview = struct {
     }
 
     fn reset(pv: *Preview, gpa: std.mem.Allocator) void {
+        pv.host.close();
         pv.dropVisuals();
         pv.content.deinit(gpa);
         pv.path.clearRetainingCapacity();
@@ -185,7 +196,11 @@ pub fn paintButton(self: *App, p: App.Painter, hit: App.Hit) void {
 /// 每帧画之前调用：焦点项变了就安排去取（只比较路径，不读盘）。
 pub fn sync(self: *App) void {
     const pv = &self.preview;
-    if (paneWidth(self) == 0) return;
+    if (paneWidth(self) == 0) {
+        // 窗口太窄、窗格让出去了：处理程序的子窗口也得藏起来，不然盖在文件列表上
+        pv.host.hide();
+        return;
+    }
     var buf: [core.path.max_len + 1]u16 = undefined;
     var dir = false;
     const want: []const u16 = blk: {
@@ -251,6 +266,18 @@ pub fn onDone(self: *App, job: *Job) void {
     pv.content = job.out;
     pv.pending = false;
     pv.scroll = 0;
+    if (pv.content == .handler) pv.host.open(self, pv.content.handler, job.path, pv.gen, bodyRect(self));
+    self.invalidate();
+}
+
+/// 处理程序打开完了：失败就退回图标；它要是把键盘焦点抢走了，拿回来（文件列表还要接着用方向键）。
+pub fn onHosted(self: *App, gen: u32, ok: bool) void {
+    const pv = &self.preview;
+    if (gen != pv.gen) return;
+    pv.host.state = if (ok) .ok else .failed;
+    if (!ok) pv.host.hide();
+    const f = win32.GetFocus();
+    if (f != self.hwnd and (self.edit == null or f != self.edit.?)) _ = win32.SetFocus(self.hwnd);
     self.invalidate();
 }
 
@@ -284,6 +311,7 @@ pub fn loadPath(gpa: std.mem.Allocator, path: [:0]const u16, dir: bool, px: i32)
     const media = kind == .image or kind == .video or kind == .audio;
     if (media) if (thumbOf(gpa, &dc, path, px)) |c| return c;
     if (!media) if (textOf(gpa, path)) |c| return c;
+    if (prevhost.clsidFor(path)) |clsid| return .{ .handler = clsid };
     if (!media) if (thumbOf(gpa, &dc, path, px)) |c| return c;
     return iconOf(gpa, &dc, path);
 }
@@ -363,7 +391,7 @@ pub fn paint(self: *App, p: App.Painter) void {
         p.text(L("选择要预览的文件"), self.gfx.hint, inner, pal.text3);
         return;
     }
-    const body: d2d.RectF = .{ .left = inner.left, .top = inner.top, .right = inner.right, .bottom = inner.bottom - info_h };
+    const body = bodyRect(self);
     paintInfo(self, p, .{ .left = inner.left, .top = body.bottom + 8, .right = inner.right, .bottom = inner.bottom });
 
     if (self.gfx.target_gen != pv.bmp_target) {
@@ -376,8 +404,22 @@ pub fn paint(self: *App, p: App.Painter) void {
         .none => if (!pv.pending) p.text(L("没有预览"), self.gfx.hint, body, pal.text3),
         .failed => p.text(L("没有预览"), self.gfx.hint, body, pal.text3),
         .image => |im| paintImage(self, p, body, im.img, im.icon),
+        .handler => {
+            pv.host.place(self, body);
+            switch (pv.host.state) {
+                .loading => p.text(L("正在加载预览…"), self.gfx.hint, body, pal.text3),
+                .failed => p.text(L("没有预览"), self.gfx.hint, body, pal.text3),
+                else => {},
+            }
+        },
         .text => |t| paintText(self, p, body, t.chars, t.truncated),
     }
+}
+
+/// 预览内容的区域（下面留出文件信息）。
+fn bodyRect(self: *const App) d2d.RectF {
+    const r = rect(self);
+    return .{ .left = r.left + pad, .top = r.top + pad, .right = r.right - pad, .bottom = r.bottom - pad - info_h };
 }
 
 fn paintImage(self: *App, p: App.Painter, box: d2d.RectF, img: icons.Image, icon: bool) void {
@@ -466,4 +508,192 @@ fn paintInfo(self: *App, p: App.Painter, r: d2d.RectF) void {
         else => {},
     }
     p.text(line[0..n], self.gfx.text, .{ .left = r.left, .top = r.top + 26, .right = r.right, .bottom = r.top + 48 }, pal.text2);
+}
+
+// ---------------------------------------------------------------- 系统预览处理程序
+
+const cmd_open = win32.WM_APP + 1;
+const cmd_rect = win32.WM_APP + 2;
+const cmd_close = win32.WM_APP + 3;
+
+/// 宿主线程的线程 ID（0 = 还没启动）和它该打开的最新代号。全局：一个进程一个主窗口。
+var host_tid: std.atomic.Value(u32) = .init(0);
+var host_gen: std.atomic.Value(u32) = .init(0);
+var host_brush: ?win32.HBRUSH = null;
+var host_brush_color: u32 = 0xFFFFFFFF;
+
+const OpenReq = struct {
+    gpa: std.mem.Allocator,
+    notify: win32.HWND,
+    child: win32.HWND,
+    clsid: com.GUID,
+    path: [:0]u16,
+    gen: u32,
+    w: i32,
+    h: i32,
+};
+
+pub const Host = struct {
+    /// 处理程序画在这个子窗口里（它自己的窗口再挂在下面）
+    child: ?win32.HWND = null,
+    visible: bool = false,
+    state: enum { idle, loading, ok, failed } = .idle,
+    /// 子窗口当前的位置（物理像素）
+    at: win32.RECT = .{ .left = 0, .top = 0, .right = 0, .bottom = 0 },
+
+    fn ensureThread() ?u32 {
+        const tid = host_tid.load(.acquire);
+        if (tid != 0) return tid;
+        const t = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, hostThread, .{}) catch return null;
+        t.detach();
+        while (host_tid.load(.acquire) == 0) std.Thread.yield() catch {};
+        return host_tid.load(.acquire);
+    }
+
+    fn ensureChild(h: *Host, self: *App) ?win32.HWND {
+        if (h.child) |c| return c;
+        const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null).?);
+        const S = struct {
+            var registered = false;
+        };
+        if (!S.registered) {
+            _ = win32.RegisterClassExW(&.{ .style = 0, .lpfnWndProc = childProc, .hInstance = hinst, .lpszClassName = L("zfePreviewHost") });
+            S.registered = true;
+        }
+        h.child = win32.CreateWindowExW(0, L("zfePreviewHost"), L(""), win32.WS_CHILD | win32.WS_CLIPCHILDREN | 0x04000000, 0, 0, 1, 1, self.hwnd, null, hinst, null);
+        return h.child;
+    }
+
+    fn pxRect(self: *const App, r: d2d.RectF) win32.RECT {
+        const k = self.dpi / 96.0;
+        return .{ .left = @intFromFloat(@round(r.left * k)), .top = @intFromFloat(@round(r.top * k)), .right = @intFromFloat(@round(r.right * k)), .bottom = @intFromFloat(@round(r.bottom * k)) };
+    }
+
+    fn open(h: *Host, self: *App, clsid: com.GUID, path: []const u16, gen: u32, body: d2d.RectF) void {
+        const tid = ensureThread() orelse return;
+        const child = h.ensureChild(self) orelse return;
+        if (host_brush == null or host_brush_color != self.pal.edit_back) {
+            if (host_brush) |b| _ = win32.DeleteObject(b);
+            host_brush = win32.CreateSolidBrush(self.pal.edit_back);
+            host_brush_color = self.pal.edit_back;
+        }
+        h.at = pxRect(self, body);
+        _ = win32.MoveWindow(child, h.at.left, h.at.top, h.at.right - h.at.left, h.at.bottom - h.at.top, .TRUE);
+        _ = win32.ShowWindow(child, win32.SW_SHOWNA);
+        h.visible = true;
+        h.state = .loading;
+        const gpa = self.gpa;
+        const req = gpa.create(OpenReq) catch return;
+        req.* = .{
+            .gpa = gpa,
+            .notify = self.hwnd,
+            .child = child,
+            .clsid = clsid,
+            .path = gpa.dupeSentinel(u16, path, 0) catch {
+                gpa.destroy(req);
+                return;
+            },
+            .gen = gen,
+            .w = h.at.right - h.at.left,
+            .h = h.at.bottom - h.at.top,
+        };
+        host_gen.store(gen, .release);
+        if (!win32.PostThreadMessageW(tid, cmd_open, 0, @bitCast(@intFromPtr(req))).toBool()) {
+            gpa.free(req.path);
+            gpa.destroy(req);
+        }
+    }
+
+    /// 每帧：窗格大小或位置变了就挪子窗口、告诉处理程序新的大小。
+    fn place(h: *Host, self: *App, body: d2d.RectF) void {
+        const child = h.child orelse return;
+        if (h.state == .idle or h.state == .failed) return;
+        if (!h.visible) {
+            _ = win32.ShowWindow(child, win32.SW_SHOWNA);
+            h.visible = true;
+        }
+        const r = pxRect(self, body);
+        if (std.meta.eql(r, h.at)) return;
+        h.at = r;
+        const w = r.right - r.left;
+        const ht = r.bottom - r.top;
+        _ = win32.MoveWindow(child, r.left, r.top, w, ht, .TRUE);
+        const tid = host_tid.load(.acquire);
+        if (tid != 0) _ = win32.PostThreadMessageW(tid, cmd_rect, @intCast(@as(u32, @bitCast(w))), @intCast(ht));
+    }
+
+    fn hide(h: *Host) void {
+        if (h.child) |c| _ = win32.ShowWindow(c, win32.SW_HIDE);
+        h.visible = false;
+    }
+
+    /// 换文件或关掉预览窗格：卸载处理程序。
+    fn close(h: *Host) void {
+        if (h.state == .idle and !h.visible) return;
+        h.hide();
+        h.state = .idle;
+        host_gen.store(host_gen.load(.monotonic) +% 1, .release); // 还在排队的打开请求作废
+        const tid = host_tid.load(.acquire);
+        if (tid != 0) _ = win32.PostThreadMessageW(tid, cmd_close, 0, 0);
+    }
+
+    fn shutdown(h: *Host) void {
+        h.close();
+        const tid = host_tid.load(.acquire);
+        if (tid != 0) _ = win32.PostThreadMessageW(tid, win32.WM_QUIT, 0, 0);
+    }
+};
+
+fn childProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callconv(.winapi) win32.LRESULT {
+    if (msg == win32.WM_ERASEBKGND) {
+        if (host_brush) |b| {
+            var rc: win32.RECT = undefined;
+            _ = win32.GetClientRect(hwnd, &rc);
+            _ = win32.FillRect(@ptrFromInt(@as(usize, wp)), &rc, b);
+        }
+        return 1;
+    }
+    return win32.DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/// 宿主线程：STA，自己的消息循环（进程内的处理程序会在这个线程上建窗口）。
+fn hostThread() void {
+    const co = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
+    defer if (co >= 0) win32.CoUninitialize();
+    var msg: win32.MSG = undefined;
+    _ = win32.PeekMessageW(&msg, null, 0, 0, win32.PM_NOREMOVE); // 建立消息队列
+    host_tid.store(win32.GetCurrentThreadId(), .release);
+    var cur: ?*prevhost.Handler = null;
+    defer if (cur) |c| c.release();
+    while (win32.GetMessageW(&msg, null, 0, 0).toBool()) {
+        switch (msg.message) {
+            cmd_open => {
+                const req: *OpenReq = @ptrFromInt(@as(usize, @bitCast(msg.lParam)));
+                defer {
+                    req.gpa.free(req.path);
+                    req.gpa.destroy(req);
+                }
+                if (cur) |c| c.release();
+                cur = null;
+                // 排队期间用户又换了文件：这个不用打开了
+                if (req.gen != host_gen.load(.acquire)) continue;
+                cur = prevhost.open(req.clsid, req.path, req.child, .{ .left = 0, .top = 0, .right = req.w, .bottom = req.h }) catch null;
+                if (cur != null and req.gen != host_gen.load(.acquire)) {
+                    cur.?.release();
+                    cur = null;
+                    continue;
+                }
+                _ = win32.PostMessageW(req.notify, WM_PREVIEW_HOSTED, req.gen, @intFromBool(cur != null));
+            },
+            cmd_rect => if (cur) |c| c.setRect(.{ .left = 0, .top = 0, .right = @intCast(msg.wParam), .bottom = @intCast(msg.lParam) }),
+            cmd_close => {
+                if (cur) |c| c.release();
+                cur = null;
+            },
+            else => {
+                _ = win32.TranslateMessage(&msg);
+                _ = win32.DispatchMessageW(&msg);
+            },
+        }
+    }
 }

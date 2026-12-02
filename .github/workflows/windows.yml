@@ -284,6 +284,12 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait('photo2')
           Start-Sleep -Milliseconds 2000
           Snap "e2e-preview-image"
+          # 字体：系统的字体预览处理程序（在它自己的子窗口里画）
+          Copy-Item C:\Windows\Fonts\arial.ttf (Join-Path $pics 'arial.ttf')
+          Start-Sleep -Milliseconds 1200
+          [System.Windows.Forms.SendKeys]::SendWait('arial')
+          Start-Sleep -Milliseconds 3000
+          Snap "e2e-preview-handler"
           if ($p.HasExited) { throw "zfe.exe 打开预览窗格后退出，代码 $($p.ExitCode)" }
           "✓ 预览窗格"
           if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }

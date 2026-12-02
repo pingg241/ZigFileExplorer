@@ -1951,6 +1951,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             }
             return 0;
         },
+        preview_mod.WM_PREVIEW_HOSTED => {
+            preview_mod.onHosted(self, @truncate(wp), lp != 0);
+            return 0;
+        },
         preview_mod.WM_PREVIEW => {
             preview_mod.onDone(self, @ptrFromInt(@as(usize, @bitCast(lp))));
             return 0;

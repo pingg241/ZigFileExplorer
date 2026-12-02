@@ -443,6 +443,15 @@ pub extern "user32" fn CallWindowProcW(WNDPROC, HWND, u32, WPARAM, LPARAM) callc
 pub extern "user32" fn SetFocus(?HWND) callconv(.winapi) ?HWND;
 pub extern "user32" fn GetFocus() callconv(.winapi) ?HWND;
 pub extern "user32" fn GetWindowTextW(HWND, [*]u16, i32) callconv(.winapi) i32;
+// 预览处理程序宿主线程：线程消息队列
+pub const WM_QUIT = 0x0012;
+pub const PM_NOREMOVE = 0;
+pub const SW_HIDE = 0;
+pub const SW_SHOWNA = 8;
+pub extern "user32" fn PostThreadMessageW(u32, u32, WPARAM, LPARAM) callconv(.winapi) BOOL;
+pub extern "user32" fn PeekMessageW(*MSG, ?HWND, u32, u32, u32) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
+pub extern "user32" fn FillRect(HDC, *const RECT, HBRUSH) callconv(.winapi) i32;
 pub extern "user32" fn MoveWindow(HWND, i32, i32, i32, i32, BOOL) callconv(.winapi) BOOL;
 pub extern "user32" fn GetParent(HWND) callconv(.winapi) ?HWND;
 
