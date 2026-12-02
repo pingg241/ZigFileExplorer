@@ -50,8 +50,23 @@ jobs:
           # 基准第 20 节：同一批文件用系统自带的 tar.exe（bsdtar）打成 tar.gz
           $tgz = Join-Path $env:RUNNER_TEMP 'zfe-bench.tar.gz'
           # 写全路径：PATH 里 Git 带的 GNU tar 排在前面，它把 D:\... 当成远程主机名
-          & "$env:SystemRoot\System32\tar.exe" -czf $tgz -C $src . 2>&1
-          if ($LASTEXITCODE -ne 0) { throw "tar.exe 打包失败" }
+          # 打 tar（再可选 gzip）：先用系统的 tar.exe；它失败就打印退出码和输出，改用 7-Zip 打包
+          function Make-Tar([string]$out, [string]$dir, [bool]$gz) {
+            $flag = if ($gz) { '-czf' } else { '-cf' }
+            $o = & "$env:SystemRoot\System32\tar.exe" $flag $out -C $dir . 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) { return }
+            "tar.exe 退出码 $LASTEXITCODE，输出：$o，改用 7-Zip 打包"
+            Remove-Item -Force -ErrorAction SilentlyContinue $out
+            $t = if ($gz) { "$out.tmp.tar" } else { $out }
+            & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -ttar $t (Join-Path $dir '*')
+            if ($LASTEXITCODE -ne 0) { throw "7z.exe 打 tar 失败" }
+            if ($gz) {
+              & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -tgzip $out $t
+              if ($LASTEXITCODE -ne 0) { throw "7z.exe 压 gzip 失败" }
+              Remove-Item -Force $t
+            }
+          }
+          Make-Tar $tgz $src $true
           "ZFE_BENCH_TGZ=$tgz" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "tar.gz：$((Get-Item $tgz).Length) 字节"
           # 基准第 21 节：同一批文件用 7-Zip 默认设置（LZMA2、固实）打成 7z
@@ -63,8 +78,7 @@ jobs:
           # 基准第 22 节：同一批文件先打成 tar，再用 7-Zip 多线程压成 xz（多个块）
           $tar = Join-Path $env:RUNNER_TEMP 'zfe-bench.tar'
           $txz = "$tar.xz"
-          & "$env:SystemRoot\System32\tar.exe" -cf $tar -C $src . 2>&1
-          if ($LASTEXITCODE -ne 0) { throw "tar.exe 打包失败" }
+          Make-Tar $tar $src $false
           & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -txz -mmt=4 $txz $tar
           if ($LASTEXITCODE -ne 0) { throw "7z.exe 压 xz 失败" }
           "ZFE_BENCH_TXZ=$txz" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -384,8 +398,23 @@ jobs:
 
           # tar.gz：同一批文件用系统的 tar.exe 打包，地址栏打开、键入选中“内层”文件夹、全部解压到 pack2
           $tgz = Join-Path $root 'pack2.tar.gz'
-          & "$env:SystemRoot\System32\tar.exe" -czf $tgz -C (Join-Path $root 'zipsrc') . 2>&1
-          if ($LASTEXITCODE -ne 0) { throw "tar.exe 打包失败" }
+          # 打 tar（再可选 gzip）：先用系统的 tar.exe；它失败就打印退出码和输出，改用 7-Zip 打包
+          function Make-Tar([string]$out, [string]$dir, [bool]$gz) {
+            $flag = if ($gz) { '-czf' } else { '-cf' }
+            $o = & "$env:SystemRoot\System32\tar.exe" $flag $out -C $dir . 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0) { return }
+            "tar.exe 退出码 $LASTEXITCODE，输出：$o，改用 7-Zip 打包"
+            Remove-Item -Force -ErrorAction SilentlyContinue $out
+            $t = if ($gz) { "$out.tmp.tar" } else { $out }
+            & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -ttar $t (Join-Path $dir '*')
+            if ($LASTEXITCODE -ne 0) { throw "7z.exe 打 tar 失败" }
+            if ($gz) {
+              & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -tgzip $out $t
+              if ($LASTEXITCODE -ne 0) { throw "7z.exe 压 gzip 失败" }
+              Remove-Item -Force $t
+            }
+          }
+          Make-Tar $tgz (Join-Path $root 'zipsrc') $true
           [System.Windows.Forms.SendKeys]::SendWait('^l')
           Start-Sleep -Milliseconds 300
           [System.Windows.Forms.SendKeys]::SendWait(($tgz -replace '~', '{~}') + '{ENTER}')
