@@ -171,7 +171,6 @@ src/ui/
   cloudview.zig    云盘里的“状态”列
   recentview.zig   “最近使用的文件”视图
   libview.zig      库视图（“库”和某个库里合并的内容）
-  networkview.zig  “网络”视图（局域网里的计算机）
   history.zig      后退 / 前进按钮的最近位置列表
   detailspane.zig  详细信息窗格
   viewmem.zig      每个文件夹记住视图、排序和分组
