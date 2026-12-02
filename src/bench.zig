@@ -2918,6 +2918,36 @@ fn benchShares(gpa: std.mem.Allocator) !void {
 
 // ---------------------------------------------------------------- 20. tar.gz
 
+/// 第 1 次的耗时和之后几次里最快的（Shell 打开压缩包会在进程里缓存，只看最快的不公平）。
+const FirstBest = struct {
+    first: f64 = 0,
+    best: f64 = std.math.inf(f64),
+    n: usize = 0,
+
+    fn add(fb: *FirstBest, ms: f64) void {
+        if (fb.n == 0) fb.first = ms else fb.best = @min(fb.best, ms);
+        fb.n += 1;
+    }
+};
+
+/// 表格里 Shell 打开压缩包那一行：第 1 次 + 之后 3 次里最快的。
+fn shellOpenRow(gpa: std.mem.Allocator, path: [:0]const u16, kind: []const u8) !void {
+    var t: FirstBest = .{};
+    var cnt: usize = 0;
+    for (0..4) |_| {
+        var list: core.entries.List = .{};
+        defer list.deinit(gpa);
+        const t0 = qpc();
+        enumShell(gpa, path, &list) catch |e| {
+            try out.print("| Shell：IShellFolder 枚举（Windows 11 23H2 起资源管理器能打开 {s}） | 这台系统不支持（{t}） | | |\n", .{ kind, e });
+            return;
+        };
+        t.add(msSince(t0));
+        cnt = list.len();
+    }
+    try out.print("| Shell：IShellFolder 枚举（Windows 11 23H2 起资源管理器能打开 {s}） | {d:.1} ms | {d:.1} ms | {d} |\n", .{ kind, t.first, t.best, cnt });
+}
+
 const PROCESS_INFORMATION = extern struct { hProcess: windows.HANDLE, hThread: windows.HANDLE, dwProcessId: u32, dwThreadId: u32 };
 extern "kernel32" fn CreateProcessW(?[*:0]const u16, [*:0]u16, ?*anyopaque, ?*anyopaque, win32.BOOL, u32, ?*anyopaque, ?[*:0]const u16, *windows.STARTUPINFOW, *PROCESS_INFORMATION) callconv(.winapi) win32.BOOL;
 extern "kernel32" fn WaitForSingleObject(windows.HANDLE, u32) callconv(.winapi) u32;
@@ -2954,43 +2984,24 @@ fn benchTar(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     envbuf[n] = 0;
     const tp = envbuf[0..n :0];
 
-    var open_best: f64 = std.math.inf(f64);
+    var open_t: FirstBest = .{};
     var total: usize = 0;
     var root_n: usize = 0;
-    for (0..3) |_| {
+    for (0..4) |_| {
         const t0 = qpc();
         const a = try ziparchive.Archive.open(gpa, tp);
         var list: core.entries.List = .{};
         try a.listDir(gpa, &.{}, &list);
-        open_best = @min(open_best, msSince(t0));
+        open_t.add(msSince(t0));
         total = a.entries.len;
         root_n = list.len();
         list.deinit(gpa);
         a.close();
     }
-    try out.print("压缩包里共 {d} 个条目。\n\n| 打开 tar.gz、列出根文件夹 | 耗时 | 根下条目 |\n|---|---:|---:|\n", .{total});
-    try out.print("| **zfe：整个解到内存（Zig 标准库 gzip）+ std.tar 解析条目头** | {d:.1} ms | {d} |\n", .{ open_best, root_n });
-    {
-        var best: f64 = std.math.inf(f64);
-        var cnt: usize = 0;
-        var err: ?anyerror = null;
-        for (0..3) |_| {
-            var list: core.entries.List = .{};
-            defer list.deinit(gpa);
-            const t0 = qpc();
-            enumShell(gpa, tp, &list) catch |e| {
-                err = e;
-                break;
-            };
-            best = @min(best, msSince(t0));
-            cnt = list.len();
-        }
-        if (err) |e| {
-            try out.print("| Shell：IShellFolder 枚举（Windows 11 23H2 起资源管理器能打开 tar） | 这台系统不支持（{t}） | |\n", .{e});
-        } else {
-            try out.print("| Shell：IShellFolder 枚举（Windows 11 23H2 起资源管理器能打开 tar） | {d:.1} ms | {d} |\n", .{ best, cnt });
-        }
-    }
+    try out.print("压缩包里共 {d} 个条目。Shell 打开压缩包会在进程里留缓存，所以第 1 次和之后分开列。\n\n", .{total});
+    try out.print("| 打开 tar.gz、列出根文件夹 | 第 1 次 | 之后最快（3 次） | 根下条目 |\n|---|---:|---:|---:|\n", .{});
+    try out.print("| **zfe：整个解到内存（Zig 标准库 gzip）+ std.tar 解析条目头** | {d:.1} ms | {d:.1} ms | {d} |\n", .{ open_t.first, open_t.best, root_n });
+    try shellOpenRow(gpa, tp, "tar");
     try out.flush();
 
     try out.print("\n| 全部解压 | 耗时 | 文件 | 字节 |\n|---|---:|---:|---:|\n", .{});
@@ -3049,17 +3060,17 @@ fn benchSeven(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     envbuf[n] = 0;
     const sp = envbuf[0..n :0];
 
-    var open_best: f64 = std.math.inf(f64);
+    var open_t: FirstBest = .{};
     var total: usize = 0;
     var root_n: usize = 0;
     var folders: usize = 0;
     var unpacked: u64 = 0;
-    for (0..3) |_| {
+    for (0..4) |_| {
         const t0 = qpc();
         const a = try ziparchive.Archive.open(gpa, sp);
         var list: core.entries.List = .{};
         try a.listDir(gpa, &.{}, &list);
-        open_best = @min(open_best, msSince(t0));
+        open_t.add(msSince(t0));
         total = a.entries.len;
         root_n = list.len();
         folders = a.seven.?.folders.len;
@@ -3069,29 +3080,9 @@ fn benchSeven(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         a.close();
     }
     try out.print("压缩包里共 {d} 个条目，{d} 个解压单元（7z 的“文件夹”），解开后 {d} 字节。\n\n", .{ total, folders, unpacked });
-    try out.print("| 打开 7z、列出根文件夹 | 耗时 | 根下条目 |\n|---|---:|---:|\n", .{});
-    try out.print("| **zfe：只读头（头是 LZMA 压缩的，自写解码器解开）** | {d:.2} ms | {d} |\n", .{ open_best, root_n });
-    {
-        var best: f64 = std.math.inf(f64);
-        var cnt: usize = 0;
-        var err: ?anyerror = null;
-        for (0..3) |_| {
-            var list: core.entries.List = .{};
-            defer list.deinit(gpa);
-            const t0 = qpc();
-            enumShell(gpa, sp, &list) catch |e| {
-                err = e;
-                break;
-            };
-            best = @min(best, msSince(t0));
-            cnt = list.len();
-        }
-        if (err) |e| {
-            try out.print("| Shell：IShellFolder 枚举（Windows 11 23H2 起资源管理器能打开 7z） | 这台系统不支持（{t}） | |\n", .{e});
-        } else {
-            try out.print("| Shell：IShellFolder 枚举（Windows 11 23H2 起资源管理器能打开 7z） | {d:.1} ms | {d} |\n", .{ best, cnt });
-        }
-    }
+    try out.print("| 打开 7z、列出根文件夹 | 第 1 次 | 之后最快（3 次） | 根下条目 |\n|---|---:|---:|---:|\n", .{});
+    try out.print("| **zfe：只读头（头是 LZMA 压缩的，自写解码器解开）** | {d:.2} ms | {d:.2} ms | {d} |\n", .{ open_t.first, open_t.best, root_n });
+    try shellOpenRow(gpa, sp, "7z");
     try out.flush();
 
     try out.print("\n| 全部解压 | 耗时 | 文件 | 字节 |\n|---|---:|---:|---:|\n", .{});
