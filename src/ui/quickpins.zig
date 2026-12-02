@@ -57,9 +57,12 @@ pub fn onDone(self: *App, lp: win32.LPARAM) void {
     // 存一份路径给主文件夹；正开着主文件夹就重新列一遍（保留选中和滚动位置）
     for (self.quick_paths.items) |q| self.gpa.free(q);
     self.quick_paths.clearRetainingCapacity();
+    for (self.fav_paths.items) |q| self.gpa.free(q);
+    self.fav_paths.clearRetainingCapacity();
     for (r.items) |it| {
         const q = self.gpa.dupe(u16, it.path) catch break;
-        self.quick_paths.append(self.gpa, q) catch {
+        const dst = if (it.favorite) &self.fav_paths else &self.quick_paths;
+        dst.append(self.gpa, q) catch {
             self.gpa.free(q);
             break;
         };
@@ -68,7 +71,8 @@ pub fn onDone(self: *App, lp: win32.LPARAM) void {
     self.invalidate();
 }
 
-/// 把选中的文件夹（没选文件夹时是当前文件夹）固定到快速访问 / 取消固定。
+/// 把选中的文件夹固定到快速访问、选中的文件添加到收藏夹（Windows 11 主文件夹里的“收藏”）/ 取消；
+/// 什么都没选时是当前文件夹。资源管理器里两者用的是同一个 Shell 动词（pintohome / unpinfromhome）。
 pub fn pin(self: *App, on: bool) void {
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
@@ -79,30 +83,40 @@ pub fn pin(self: *App, on: bool) void {
     const buf = self.gpa.create([core.path.max_len + 1]u16) catch return;
     defer self.gpa.destroy(buf);
     const attrs = self.list.items.items(.attrs);
+    var files: usize = 0;
     var it = self.selected.iterator(.{});
     while (it.next()) |idx| {
-        if (!attrs[idx].DIRECTORY) continue;
         const p = self.fullPathZ(buf, @intCast(idx)) orelse continue;
+        if (!attrs[idx].DIRECTORY) files += 1;
         set.add(self.gpa, p) catch return;
         paths.append(arena, arena.dupe(u16, p) catch return) catch return;
     }
     if (set.pidls.items.len == 0) {
         const p = self.path.items;
-        if (p.len == 0 or p.len >= buf.len) return self.setNotice("选一个文件夹再固定", .{}, true);
+        if (p.len == 0 or p.len >= buf.len) return self.setNotice("选一个文件夹或文件再固定", .{}, true);
         @memcpy(buf[0..p.len], p);
         buf[p.len] = 0;
         set.add(self.gpa, buf[0..p.len :0]) catch return;
         paths.append(arena, p) catch return;
     }
-    const what = if (on) "固定到快速访问" else "从快速访问取消固定";
+    const only_files = files == paths.items.len;
+    if (only_files) {
+        const what = if (on) "添加到收藏夹" else "从收藏夹中删除";
+        // 文件的“添加到收藏夹”是另一个动词 pintohomefile（文件夹的 pintohome 不挂在文件菜单上）
+        return pinWith(self, &set, paths.items, on, what, "pintohomefile");
+    }
+    pinWith(self, &set, paths.items, on, if (on) "固定到快速访问" else "从快速访问取消固定", "pintohome");
+}
+
+fn pinWith(self: *App, set: *shell.ItemSet, paths: []const []const u16, on: bool, what: []const u8, comptime verb: [:0]const u8) void {
     if (on) {
         const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed(what, e);
         defer cm.release();
-        shell.invokeVerb(cm, self.hwnd, "pintohome", 0) catch |e| return self.shellFailed(what, e);
+        shell.invokeVerb(cm, self.hwnd, verb, 0) catch |e| return self.shellFailed(what, e);
     } else {
         // 取消固定要用快速访问里那一项自己的菜单
-        _ = quickaccess.unpin(self.gpa, self.hwnd, paths.items) catch |e| {
-            if (e == error.NotPinned) return self.setNotice("快速访问里没有这个文件夹", .{}, true);
+        _ = quickaccess.unpin(self.gpa, self.hwnd, paths) catch |e| {
+            if (e == error.NotPinned) return self.setNotice("快速访问和收藏夹里都没有它", .{}, true);
             return self.shellFailed(what, e);
         };
     }

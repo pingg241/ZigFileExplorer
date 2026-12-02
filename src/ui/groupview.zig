@@ -122,9 +122,9 @@ pub fn rankItems(self: *App, key: Key, order: []const u32, ranks: []u16) ?usize 
             n_ranks = (groups.distinctRanks(gpa, vals, ranks) catch return null) orelse return null;
         },
         .section => {
-            // 主文件夹：前 home_quick 项是快速访问的文件夹，其余是最近使用的文件
-            n_ranks = 2;
-            for (order, ranks) |idx, *r| r.* = if (idx < self.home_quick) 0 else 1;
+            // 主文件夹：前 home_quick 项是快速访问的文件夹，接着 home_fav 项是收藏，其余是最近使用的文件
+            n_ranks = 3;
+            for (order, ranks) |idx, *r| r.* = if (idx < self.home_quick) 0 else if (idx < self.home_quick + self.home_fav) 1 else 2;
         },
         .type => {
             // 类型名（和“类型”列一样）去重后按自然顺序编号；文件夹总是第一组
@@ -225,7 +225,11 @@ pub fn rankLabel(self: *App, key: Key, rank: u16, idx: u32, buf: *[40]u16) []con
             const a = self.list.items.items(.attrs)[idx];
             break :blk self.type_names.get(self.list.baseName(idx), a.DIRECTORY);
         },
-        .section => if (rank == 0) L("快速访问") else L("最近使用的文件"),
+        .section => switch (rank) {
+            0 => L("快速访问"),
+            1 => L("收藏"),
+            else => L("最近使用的文件"),
+        },
         .month => groups.monthLabel(groups.monthOf(self.list.items.items(.mtime)[idx], win32.searchClock().bias), buf),
         .dimensions, .duration, .authors, .title, .tags, .rating => unreachable, // 上面处理了
     };

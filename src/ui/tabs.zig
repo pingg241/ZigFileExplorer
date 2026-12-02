@@ -46,6 +46,7 @@ pub const State = struct {
     /// 最近使用的文件 / 主文件夹的条目（recentview.zig），主文件夹前面有几项是快速访问的文件夹
     recent: ?@import("../platform/win/recent.zig").Items = null,
     home_quick: u32 = 0,
+    home_fav: u32 = 0,
     /// 哪些子文件夹的大小已经算好（放在 list 的 size 列里）
     dir_known: std.DynamicBitSetUnmanaged = .{},
     /// 分组依据和分好的组（groupview.zig）

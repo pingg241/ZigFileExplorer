@@ -127,7 +127,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络、文件夹选项
+      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络、文件夹选项、主文件夹收藏
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -984,24 +984,33 @@ jobs:
             if (-not (Test-Path $qaDir.FullName)) { throw "主文件夹里按 Delete 把文件夹本身删了" }
             "✓ 主文件夹：快速访问那一组列出固定的文件夹，Delete 只取消固定"
 
-            # 诊断（不判失败）：Windows 11 的“添加到收藏夹”（文件的 pintohomefile 动词）在这台机器上有没有、
-            # 收藏的文件会不会出现在快速访问文件夹里
-            try {
-              $favFile = Join-Path $root 'fav-probe.txt'
-              Set-Content -Path $favFile -Value 'fav'
-              $favItem = $qaShell.Namespace($root).ParseName('fav-probe.txt')
-              "诊断：fav-probe.txt 的动词：" + ((@($favItem.Verbs()) | ForEach-Object { $_.Name }) -join ' | ')
-              $favItem.InvokeVerb('pintohomefile')
-              Start-Sleep -Milliseconds 1500
-              foreach ($it in @($qaShell.Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items())) {
-                "诊断：快速访问里：IsFolder=$($it.IsFolder) Path=$($it.Path) Name=$($it.Name)"
-              }
-              $hit = @($qaShell.Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | Where-Object { $_.Path -ieq $favFile })
-              if ($hit.Count -gt 0) {
-                "诊断：收藏的文件在快速访问里的动词：" + ((@($hit[0].Verbs()) | ForEach-Object { $_.Name }) -join ' | ')
-                $hit[0].InvokeVerb('unpinfromhome')
-              }
-            } catch { "诊断：收藏探测出错：$_" }
+            # 主文件夹的“收藏”（Windows 11 文件右键“添加到收藏夹”，动词 pintohomefile）：
+            # 收藏一个文件，F5 刷新主文件夹，在“收藏”那组选中它按 Delete，应该只从收藏夹中删除（文件还在）。
+            # 是不是收藏看文件自己的右键菜单里是“添加到收藏夹”还是“从收藏夹中删除”。
+            $favFile = Join-Path $root 'fav-probe.txt'
+            Set-Content -Path $favFile -Value 'fav'
+            function FavVerbs { (@($qaShell.Namespace($root).ParseName('fav-probe.txt').Verbs()) | ForEach-Object { $_.Name }) -join ' | ' }
+            $qaShell.Namespace($root).ParseName('fav-probe.txt').InvokeVerb('pintohomefile')
+            for ($i = 0; $i -lt 20; $i++) { if ((FavVerbs) -like '*Remove from*Favorites*') { break }; Start-Sleep -Milliseconds 250 }
+            "诊断：收藏后 fav-probe.txt 的动词：" + (FavVerbs)
+            foreach ($it in @($qaShell.Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items())) {
+              if (-not $it.IsFolder -and $it.Name -like 'fav-probe*') { "诊断：快速访问里：Path=$($it.Path) Home.IsPinned=$($it.ExtendedProperty('System.Home.IsPinned'))" }
+            }
+            if ((FavVerbs) -like '*Remove from*Favorites*') {
+              Start-Sleep -Milliseconds 2500
+              [System.Windows.Forms.SendKeys]::SendWait('{F5}')
+              Start-Sleep -Milliseconds 2500
+              SelectByName 'fav-probe.txt'
+              Snap "e2e-home-favorites"
+              [System.Windows.Forms.SendKeys]::SendWait('{DELETE}')
+              $gone = $false
+              for ($i = 0; $i -lt 20; $i++) { if ((FavVerbs) -notlike '*Remove from*Favorites*') { $gone = $true; break }; Start-Sleep -Milliseconds 250 }
+              if (-not $gone) { Snap "e2e-fail"; throw "主文件夹「收藏」里按 Delete 没有从收藏夹中删除（可能没认出它是收藏）" }
+              if (-not (Test-Path $favFile)) { throw "主文件夹「收藏」里按 Delete 把文件本身删了" }
+              "✓ 主文件夹：收藏的文件列在「收藏」组，Delete 只从收藏夹中删除"
+            } else {
+              "::warning::这台 Windows 上「添加到收藏夹」没有生效，跳过主文件夹收藏这一项"
+            }
           } else {
             "::warning::这台 Windows 上固定到快速访问没有生效（快速访问里没出现 $($qaDir.FullName)），跳过这一项"
           }

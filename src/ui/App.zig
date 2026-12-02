@@ -326,10 +326,12 @@ drop_target: ?*dragdrop.Target = null,
 bin_items: binview.Items = .empty,
 /// “最近使用的文件”视图的条目（recentview.zig），下标和列表条目一一对应
 recent: ?recent_mod.Items = null,
-/// 主文件夹里前面几项是快速访问的文件夹（recentview.zig）
+/// 主文件夹里前面几项是快速访问的文件夹，再后面几项是收藏的文件（recentview.zig）
 home_quick: u32 = 0,
-/// 快速访问里的文件夹（quickpins.zig 读完存一份，主文件夹用）
+home_fav: u32 = 0,
+/// 快速访问里的文件夹和收藏的文件（quickpins.zig 读完存一份，主文件夹用）
 quick_paths: std.ArrayList([]u16) = .empty,
+fav_paths: std.ArrayList([]u16) = .empty,
 /// 所有的库（libraries.zig，启动时读一次；导航窗格和库视图共用）
 libs: libraries.Libs = .{ .arena = .init(std.heap.page_allocator) },
 /// 当前打开的压缩包（zipview.zig）
@@ -784,6 +786,8 @@ fn goForward(self: *App) !void {
 }
 
 pub fn refresh(self: *App) !void {
+    // 主文件夹：快速访问 / 收藏可能在资源管理器里改过，重新读一遍（读完会再列一次主文件夹）
+    if (recentview.home(self)) quickpins.refresh(self, true);
     var name_buf: [256]u16 = undefined;
     var name: []const u16 = &.{};
     if (self.focus) |row| {
@@ -4079,6 +4083,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             recentview.clear(self);
             for (self.quick_paths.items) |q| self.gpa.free(q);
             self.quick_paths.deinit(self.gpa);
+            for (self.fav_paths.items) |q| self.gpa.free(q);
+            self.fav_paths.deinit(self.gpa);
             zipview.close(self);
             self.ext_cache.deinit();
             self.undo.deinit(self.gpa);

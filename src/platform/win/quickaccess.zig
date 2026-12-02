@@ -8,6 +8,11 @@
 //! 参考：https://projects.blender.org/blender/blender/pulls/108431/files
 //!       https://woshub.com/add-remove-pinned-folders-quick-access-powershell-gpo/
 //!
+//!
+//! Windows 11 主文件夹的“收藏”（右键文件“添加到收藏夹”）也在这个文件夹里：是文件（不是文件夹），
+//! 并且 System.Home.IsPinned（propkey.h PKEY_Home_IsPinned）为真；只看这个属性，
+//! 不把快速访问里可能出现的“最近使用的文件”当成收藏。添加和移除用的也是 pintohome / unpinfromhome。
+//!
 //! Shell 命名空间要加载 shell32 的不少东西（首次几十毫秒），所以调用方放在后台线程里做。
 
 const std = @import("std");
@@ -22,6 +27,10 @@ pub const folder = L("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
 const BHID_EnumItems = com.GUID.parse("{94f60519-2850-4924-aa5a-d15e84868039}");
 const BHID_SFUIObject = com.GUID.parse("{3981e225-f559-11d3-8e3a-00c04f6837d5}"); // shlguid.h
 const IID_IEnumShellItems = com.GUID.parse("{70629033-e363-4a28-a567-0db78006e6d7}");
+const IID_IShellItem2 = com.GUID.parse("{7e9fb0d3-919f-4307-ab2e-9b1860310c93}"); // shobjidl.h
+const PROPERTYKEY = extern struct { fmtid: com.GUID, pid: u32 };
+/// propkey.h：DEFINE_PROPERTYKEY(PKEY_Home_IsPinned, 0x30c8eef4,0xa832,0x41e2,…, 4)
+const PKEY_Home_IsPinned: PROPERTYKEY = .{ .fmtid = com.GUID.parse("{30c8eef4-a832-41e2-ab32-e3c3ca28fd29}"), .pid = 4 };
 
 // shobjidl.h
 const SIGDN_NORMALDISPLAY: u32 = 0;
@@ -31,18 +40,23 @@ const SFGAO_FILESYSTEM: u32 = 0x40000000;
 
 extern "ole32" fn CoTaskMemFree(?*anyopaque) callconv(.winapi) void;
 
-pub const Item = struct { path: []u16, label: []u16 };
+pub const Item = struct {
+    path: []u16,
+    label: []u16,
+    /// 主文件夹“收藏”里的文件（不是快速访问的文件夹）
+    favorite: bool = false,
+};
 
-/// 列出快速访问里的文件夹（按资源管理器里的顺序）。字符串分配在 `arena` 里。
+/// 列出快速访问里的文件夹和收藏的文件（按资源管理器里的顺序）。字符串分配在 `arena` 里。
 /// 调用线程要已经初始化过 COM。
 pub fn list(arena: std.mem.Allocator) ![]Item {
     var out: std.ArrayList(Item) = .empty;
     try walk(struct {
         out: *std.ArrayList(Item),
         arena: std.mem.Allocator,
-        fn each(c: @This(), it: *anyopaque, path: []u16) !void {
+        fn each(c: @This(), it: *anyopaque, path: []u16, favorite: bool) !void {
             const label = displayName(c.arena, it, SIGDN_NORMALDISPLAY) orelse path;
-            try c.out.append(c.arena, .{ .path = path, .label = label });
+            try c.out.append(c.arena, .{ .path = path, .label = label, .favorite = favorite });
         }
     }{ .out = &out, .arena = arena }, arena);
     return out.items;
@@ -63,7 +77,8 @@ pub fn unpin(gpa: std.mem.Allocator, hwnd: win32.HWND, paths: []const []const u1
         hits: *std.ArrayList(*anyopaque),
         arena: std.mem.Allocator,
         paths: []const []const u16,
-        fn each(c: @This(), it: *anyopaque, path: []u16) !void {
+        fn each(c: @This(), it: *anyopaque, path: []u16, favorite: bool) !void {
+            _ = favorite;
             for (c.paths) |want| {
                 if (!eqlPath(path, want)) continue;
                 _ = com.addRef(it);
@@ -108,7 +123,7 @@ fn eqlPath(a: []const u16, b: []const u16) bool {
     return true;
 }
 
-/// 枚举快速访问里的真实文件夹，对每一项调 `ctx.each(item, 文件系统路径)`。
+/// 枚举快速访问里的真实文件夹和收藏的文件，对每一项调 `ctx.each(item, 文件系统路径, 是不是收藏)`。
 fn walk(ctx: anytype, arena: std.mem.Allocator) !void {
     const qa = try shell.IShellItem.fromPath(folder);
     defer qa.release();
@@ -129,10 +144,23 @@ fn walk(ctx: anytype, arena: std.mem.Allocator) !void {
         // IShellItem::GetAttributes（槽 6）：两个属性都有才返回 S_OK
         var attrs: u32 = 0;
         _ = com.call(fn (*anyopaque, u32, *u32) callconv(.winapi) com.HRESULT, it, 6, .{ SFGAO_FOLDER | SFGAO_FILESYSTEM, &attrs });
-        if (attrs & SFGAO_FOLDER == 0 or attrs & SFGAO_FILESYSTEM == 0) continue;
+        if (attrs & SFGAO_FILESYSTEM == 0) continue;
+        const favorite = attrs & SFGAO_FOLDER == 0;
+        if (favorite and !isPinned(it)) continue;
         const path = displayName(arena, it, SIGDN_FILESYSPATH) orelse continue;
-        try ctx.each(it, path);
+        try ctx.each(it, path, favorite);
     }
+}
+
+/// System.Home.IsPinned（IShellItem2::GetBool，槽 20）。属性不存在（旧系统）就当不是。
+fn isPinned(it: *anyopaque) bool {
+    var raw: ?*anyopaque = null;
+    if (!com.queryInterface(it, &IID_IShellItem2, &raw)) return false;
+    const it2 = raw orelse return false;
+    defer com.release(it2);
+    var v: i32 = 0; // BOOL
+    if (com.call(fn (*anyopaque, *const PROPERTYKEY, *i32) callconv(.winapi) com.HRESULT, it2, 20, .{ &PKEY_Home_IsPinned, &v }) < 0) return false;
+    return v != 0;
 }
 
 fn displayName(arena: std.mem.Allocator, it: *anyopaque, sigdn: u32) ?[]u16 {

@@ -221,6 +221,7 @@ pub const Pane = struct {
             if (n.kind == .known) at = k + 1;
         }
         outer: for (items) |it| {
+            if (it.favorite) continue; // 收藏的文件只在主文件夹里显示（资源管理器的导航窗格也没有）
             if (core.path.kind(it.path) == null) continue;
             for (pane.nodes.items) |n| {
                 if ((n.kind == .known or n.kind == .pinned) and eqlIgnoreCase(n.path, it.path)) continue :outer;

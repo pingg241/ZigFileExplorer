@@ -202,8 +202,8 @@ pub fn info(c: Cmd) Info {
         .gallery => .{ .label = L("打开图库"), .keys = L(""), .alias = L("gallery photos pictures") },
         .new_library => .{ .label = L("新建库"), .keys = L(""), .alias = L("new library") },
         .manage_library => .{ .label = L("管理库"), .keys = L(""), .alias = L("manage library locations") },
-        .pin_quick => .{ .label = L("固定到快速访问"), .keys = L(""), .alias = L("pin to quick access home favorite bookmark") },
-        .unpin_quick => .{ .label = L("从快速访问取消固定"), .keys = L(""), .alias = L("unpin from quick access home favorite bookmark") },
+        .pin_quick => .{ .label = L("固定到快速访问 / 添加到收藏夹"), .keys = L(""), .alias = L("pin to quick access home add to favorites bookmark 收藏") },
+        .unpin_quick => .{ .label = L("从快速访问取消固定 / 从收藏夹中删除"), .keys = L(""), .alias = L("unpin from quick access home remove from favorites bookmark 收藏") },
         .compare_panes => .{ .label = L("比较两栏"), .keys = L(""), .alias = L("compare folders diff sync") },
     };
 }

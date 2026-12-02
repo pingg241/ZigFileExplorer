@@ -47,10 +47,16 @@ pub fn isQuick(self: *const App, idx: u32) bool {
     return home(self) and idx < self.home_quick;
 }
 
+/// 主文件夹里第 `idx` 项是不是“收藏”里的文件。
+pub fn isFav(self: *const App, idx: u32) bool {
+    return home(self) and idx >= self.home_quick and idx < self.home_quick + self.home_fav;
+}
+
 pub fn clear(self: *App) void {
     if (self.recent) |*r| r.deinit();
     self.recent = null;
     self.home_quick = 0;
+    self.home_fav = 0;
 }
 
 pub fn load(self: *App) !void {
@@ -59,16 +65,12 @@ pub fn load(self: *App) !void {
     self.list = .{ .show_all = true };
     if (home(self)) {
         // 快速访问的文件夹在前（条目下标 0 .. home_quick），时间列是文件夹的修改时间
-        var zbuf: [core.path.max_len + 1]u16 = undefined;
+        // 再后面是“收藏”的文件（Windows 11 的“添加到收藏夹”），时间列也是修改时间
         for (self.quick_paths.items) |q| {
-            if (q.len >= zbuf.len) continue;
-            @memcpy(zbuf[0..q.len], q);
-            zbuf[q.len] = 0;
-            var fa: win32.WIN32_FILE_ATTRIBUTE_DATA = undefined;
-            if (!win32.GetFileAttributesExW(zbuf[0..q.len :0], win32.GetFileExInfoStandard, &fa).toBool()) continue;
-            const mt: i64 = @bitCast(@as(u64, fa.ftLastWriteTime[1]) << 32 | fa.ftLastWriteTime[0]);
-            try self.list.append(self.gpa, q, .{ .attrs = @bitCast(fa.dwFileAttributes), .size = 0, .mtime = mt });
-            self.home_quick += 1;
+            if (try appendPath(self, q)) self.home_quick += 1;
+        }
+        for (self.fav_paths.items) |q| {
+            if (try appendPath(self, q)) self.home_fav += 1;
         }
     }
     // 文件夹选项“隐私 → 显示最近使用的文件”关掉时，主文件夹里不列最近使用的文件（资源管理器也是）
@@ -85,10 +87,26 @@ pub fn load(self: *App) !void {
     self.invalidate();
 }
 
+/// 按路径读属性加进列表；文件不在了（拔掉的盘、删掉的文件）就跳过。
+fn appendPath(self: *App, q: []const u16) !bool {
+    var zbuf: [core.path.max_len + 1]u16 = undefined;
+    if (q.len >= zbuf.len) return false;
+    @memcpy(zbuf[0..q.len], q);
+    zbuf[q.len] = 0;
+    var fa: win32.WIN32_FILE_ATTRIBUTE_DATA = undefined;
+    if (!win32.GetFileAttributesExW(zbuf[0..q.len :0], win32.GetFileExInfoStandard, &fa).toBool()) return false;
+    const mt: i64 = @bitCast(@as(u64, fa.ftLastWriteTime[1]) << 32 | fa.ftLastWriteTime[0]);
+    const attrs: core.entries.Attributes = @bitCast(fa.dwFileAttributes);
+    const size: u64 = if (attrs.DIRECTORY) 0 else @as(u64, fa.nFileSizeHigh) << 32 | fa.nFileSizeLow;
+    try self.list.append(self.gpa, q, .{ .attrs = attrs, .size = size, .mtime = mt });
+    return true;
+}
+
 fn lnkOf(self: *const App, idx: u32) ?[]const u16 {
     const r = self.recent orelse return null;
-    if (idx < self.home_quick) return null;
-    const i = idx - self.home_quick;
+    const first = self.home_quick + self.home_fav;
+    if (idx < first) return null;
+    const i = idx - first;
     if (i >= r.items.len) return null;
     return r.items[i].lnk;
 }
@@ -102,10 +120,19 @@ fn quickSelected(self: *const App) bool {
     return false;
 }
 
+/// 选中的项里有没有收藏的文件（主文件夹里）。
+fn favSelected(self: *const App) bool {
+    var it = self.selected.iterator(.{});
+    while (it.next()) |idx| {
+        if (isFav(self, @intCast(idx))) return true;
+    }
+    return false;
+}
+
 /// 从最近使用中删除：删掉记录它的 .lnk（目标文件不动）。
 /// 主文件夹里选中的是快速访问的文件夹：从快速访问取消固定（快速访问读完会再刷新这一页）。
 pub fn forgetSelection(self: *App) void {
-    if (quickSelected(self)) return quickpins.pin(self, false);
+    if (quickSelected(self) or favSelected(self)) return quickpins.pin(self, false);
     var n: usize = 0;
     var it = self.selected.iterator(.{});
     var buf: [core.path.max_len + 1]u16 = undefined;
@@ -151,6 +178,8 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
         _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
         if (quickSelected(self))
             _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, L("从快速访问取消固定(&U)"))
+        else if (favSelected(self))
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, L("从收藏夹中删除(&F)"))
         else
             _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, L("从最近使用中删除(&D)"));
         _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_copy_path, L("复制路径(&A)"));
