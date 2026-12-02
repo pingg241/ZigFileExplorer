@@ -542,6 +542,7 @@ pub const VK_F4 = 0x73;
 pub const MF_STRING = 0x0000;
 pub const MF_GRAYED = 0x0001;
 pub const MF_SEPARATOR = 0x0800;
+pub const MF_DEFAULT = 0x1000; // winuser.h
 pub const TPM_LEFTALIGN = 0x0000;
 pub const TPM_TOPALIGN = 0x0000;
 pub extern "user32" fn AppendMenuW(HMENU, u32, usize, ?[*:0]const u16) callconv(.winapi) BOOL;

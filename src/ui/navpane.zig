@@ -1,5 +1,6 @@
 //! 左侧导航窗格，布局和 Windows 11 资源管理器一样：
-//!   云盘（OneDrive 等，platform/win/cloudroots.zig；没有就不显示这一组）
+//!   最近使用的文件（recentview.zig）
+//!   云盘（OneDrive 等，platform/win/cloudroots.zig）
 //!   ──────
 //!   桌面 / 下载 / 文档 / 图片 / 音乐 / 视频（已知文件夹，SHGetKnownFolderPath）
 //!   快速访问里固定的其他文件夹（和资源管理器共用，后台读出来后再插进来）
@@ -21,6 +22,7 @@ const App = @import("App.zig");
 const binview = @import("binview.zig");
 const quickaccess = @import("../platform/win/quickaccess.zig");
 const cloudroots = @import("../platform/win/cloudroots.zig");
+const recentview = @import("recentview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const Allocator = std.mem.Allocator;
@@ -34,7 +36,7 @@ pub const default_w: f32 = 230;
 /// 拖动调整宽度的热区（右边缘两侧各几 DIP）
 pub const grip: f32 = 4;
 
-pub const Kind = enum { cloud, known, pinned, bin, separator, computer, drive, folder };
+pub const Kind = enum { recent, cloud, known, pinned, bin, separator, computer, drive, folder };
 
 pub const Node = struct {
     kind: Kind,
@@ -47,6 +49,8 @@ pub const Node = struct {
     label: []u16,
     /// 云盘节点的“::{CLSID}”（拿系统图标用；指向 App.cloud 里的字符串）
     shell_id: []const u16 = &.{},
+    /// “最近使用的文件”节点：拿哪个文件夹的系统图标（自己分配的）
+    icon_path: []const u16 = &.{},
 };
 
 pub const Pane = struct {
@@ -97,6 +101,7 @@ pub const Pane = struct {
     fn freeNode(gpa: Allocator, n: Node) void {
         gpa.free(n.path);
         gpa.free(n.label);
+        if (n.icon_path.len > 0) gpa.free(n.icon_path);
     }
 
     pub fn toggle(pane: *Pane, gpa: Allocator, i: usize) void {
@@ -116,7 +121,7 @@ pub const Pane = struct {
     /// 展开第 i 个节点：列出它下面的子文件夹（“此电脑”列出驱动器），插在它后面。
     pub fn expand(pane: *Pane, gpa: Allocator, i: usize) !void {
         const node = pane.nodes.items[i];
-        if (node.expanded or node.kind == .separator or node.kind == .bin) return;
+        if (node.expanded or node.kind == .separator or node.kind == .bin or node.kind == .recent) return;
         const depth = node.depth + 1;
         var at = i + 1;
         if (node.kind == .computer) {
@@ -199,10 +204,13 @@ pub const Pane = struct {
         }
     }
 
-    /// 云盘放在最上面一组，后面一条分隔线（资源管理器里 OneDrive 和“主文件夹”在同一组）。
-    pub fn setCloud(pane: *Pane, gpa: Allocator, roots: []const cloudroots.Root) void {
-        if (roots.len == 0) return;
-        var at: usize = 0;
+    /// 最上面一组：“最近使用的文件”和云盘，后面一条分隔线（资源管理器里 OneDrive 和“主文件夹”在同一组）。
+    /// `recent_dir` 是“最近使用的项目”文件夹的真实路径（拿它的系统图标）。
+    pub fn setTop(pane: *Pane, gpa: Allocator, recent_dir: []const u16, roots: []const cloudroots.Root) void {
+        pane.add(gpa, 0, .recent, 0, recentview.path, L("最近使用的文件")) catch return;
+        pane.nodes.items[0].has_children = false;
+        pane.nodes.items[0].icon_path = gpa.dupe(u16, recent_dir) catch &.{};
+        var at: usize = 1;
         for (roots) |*r| {
             pane.add(gpa, at, .cloud, 0, r.path, r.label) catch return;
             pane.nodes.items[at].shell_id = r.shellId();
@@ -400,6 +408,10 @@ fn iconAsk(n: Node) @import("icons.zig").Ask {
         .computer => .{ .kind = .shell, .id = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") },
         .bin => .{ .kind = .shell, .id = L("::{645FF040-5081-101B-9F08-00AA002F954E}") },
         .cloud => .{ .kind = .shell, .id = n.shell_id },
+        .recent => blk: {
+            const cut = std.mem.lastIndexOfScalar(u16, n.icon_path, '\\') orelse break :blk .{ .kind = .folder };
+            break :blk .{ .kind = .file, .dir = n.icon_path[0..cut], .id = n.icon_path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
+        },
         .known, .pinned => blk: {
             const cut = std.mem.lastIndexOfScalar(u16, n.path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.path[0..cut], .id = n.path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };

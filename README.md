@@ -40,6 +40,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 - **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级、新窗口；
   导航窗格显示快速访问里固定的文件夹，“固定到快速访问”/“取消固定”和资源管理器共用同一份列表（后台读，不拖慢启动）
 - **云盘**：OneDrive、Dropbox 这类同步文件夹按它们在注册表里的登记显示在导航窗格最上面（和资源管理器读同一份，基准第 25 节）；进到云盘里自动加“状态”列：云 = 仅联机可用，空心绿勾 = 在此设备上可用，实心绿勾 = 始终保留在此设备上（从目录枚举的属性里直接读，不另外查）
+- **最近使用的文件**：导航窗格最上面一项，按使用时间从新到旧列出系统记下的最近打开的文件和文件夹，同一个文件只留一条；目标路径、大小、属性都直接从快捷方式里读（自己按 MS-SHLLINK 规范解析，不逐个访问目标，目标在断开的网络盘上也不卡），和系统 IShellLink 的对比见基准第 26 节；右键可以打开文件所在的位置、从最近使用中删除（只删记录）
 - **此电脑**：驱动器显示成“卷标 (C:)”，平铺视图有容量条（用掉超过 90% 变红）和“X 可用，共 Y”，详细信息视图有“可用空间”“总大小”两列；卷标和容量在后台线程里取，断开的网络盘不卡界面（基准第 23 节和系统 API 对比）
 - **标签页**：Ctrl+T / Ctrl+W / Ctrl+Tab、中键关闭、拖动换位置；右键菜单有复制标签页、在新窗口中打开、
   关闭其他 / 右侧的标签页、重新打开关闭的标签页（Ctrl+Shift+T，记最近 20 个）
@@ -121,6 +122,7 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   pinyin.zig       拼音匹配；pinyin.bin 由 tools/gen_pinyin.py 从 pypinyin 的数据生成（MIT，见 THIRD_PARTY.md）
   textsniff.zig    文本编码判断（预览窗格）
   compare.zig      比较两个文件夹（双栏“比较两栏”）
+  lnk.zig          解析 .lnk 快捷方式（按 MS-SHLLINK 规范取目标路径、属性、大小）
   index.zig        整卷文件名索引（按列存储、父文件夹链判断范围、多线程搜索、增量更新）
   dirinfo.zig path.zig format.zig filetype.zig
 src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文件核对过）
@@ -135,6 +137,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
   netshare.zig     列出服务器上的共享（NetShareEnum），映射 / 断开网络驱动器对话框
   volinfo.zig      卷标、总容量、可用空间（打开根目录一次查两次，基准第 23 节）
   cloudroots.zig   导航窗格的云盘（读云存储提供程序的注册表登记，基准第 25 节）
+  recent.zig       最近使用的文件（列“最近使用的项目”文件夹里的 .lnk，自己解析，解析不了才用 IShellLink，基准第 26 节）
   contentsearch.zig 搜文件内容：相对父目录句柄打开文件，256 KiB 分块读，跳过媒体 / 压缩包 / 可执行文件
   quickaccess.zig  快速访问（读 Shell 的快速访问文件夹，pintohome / unpinfromhome）
   dragdrop.zig     拖出（SHDoDragDrop）和放置目标（转给目标文件夹的 Shell 放置目标）
@@ -157,6 +160,7 @@ src/ui/
   fullscreen.zig   F11 全屏
   drivesview.zig   此电脑：卷标、容量条、可用空间（后台线程取）
   cloudview.zig    云盘里的“状态”列
+  recentview.zig   “最近使用的文件”视图
   viewmem.zig      每个文件夹记住视图、排序和分组
   tabs.zig split.zig grid.zig preview.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig

@@ -37,6 +37,7 @@ const contentsearch = @import("platform/win/contentsearch.zig");
 const netshare = @import("platform/win/netshare.zig");
 const volinfo = @import("platform/win/volinfo.zig");
 const cloudroots = @import("platform/win/cloudroots.zig");
+const recent = @import("platform/win/recent.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -119,6 +120,7 @@ pub fn main(init: std.process.Init) !void {
     try benchVolumes();
     try benchNewMenu(base_z);
     try benchCloudRoots();
+    try benchLnk(base_z);
 }
 
 fn windowsBuild() u32 {
@@ -3411,6 +3413,106 @@ fn shellNavItems(names: ?*std.ArrayList(u8)) !usize {
         }
     }
     return n;
+}
+
+// ---------------------------------------------------------------- 26. 快捷方式（.lnk）解析
+
+/// “最近使用的文件”要把一堆 .lnk 解析成目标路径。zfe 按 MS-SHLLINK 自己解析（core/lnk.zig）；
+/// 资源管理器那边是 IShellLink：CoCreateInstance + IPersistFile::Load + GetPath。
+/// 先用 Shell 自己建 300 个快捷方式（一半中文名），两种做法各解析一遍，比结果、比耗时。
+fn benchLnk(base: [:0]const u16) !void {
+    try out.print("\n### 26. 快捷方式（.lnk）解析：最近使用的文件\n\n", .{});
+    try out.flush();
+    const gpa = std.heap.page_allocator;
+    var dir_buf: PathBuf = .{};
+    _ = dir_buf.set(base);
+    dir_buf.pushAscii("lnk26", .{});
+    const dir = dir_buf.z();
+    _ = win32.CreateDirectoryW(dir, null);
+
+    const n = 300;
+    var lnks: std.ArrayList([:0]u16) = .empty;
+    defer {
+        for (lnks.items) |l| gpa.free(l);
+        lnks.deinit(gpa);
+    }
+    var targets: std.ArrayList([]u16) = .empty;
+    defer {
+        for (targets.items) |t| gpa.free(t);
+        targets.deinit(gpa);
+    }
+    for (0..n) |i| {
+        var name_buf: [64]u8 = undefined;
+        const tname = if (i % 2 == 0)
+            std.fmt.bufPrint(&name_buf, "年度报告_{d}.txt", .{i}) catch unreachable
+        else
+            std.fmt.bufPrint(&name_buf, "file_{d}.txt", .{i}) catch unreachable;
+        var tp: PathBuf = .{};
+        _ = tp.set(dir);
+        var tw: [64]u16 = undefined;
+        tp.push(tw[0 .. std.unicode.utf8ToUtf16Le(&tw, tname) catch unreachable]);
+        const h = win32.CreateFileW(tp.z(), win32.GENERIC_WRITE, 0, null, win32.CREATE_ALWAYS, 0, null);
+        if (h != std.os.windows.INVALID_HANDLE_VALUE) _ = windows.CloseHandle(h);
+        var lp: PathBuf = .{};
+        _ = lp.set(dir);
+        lp.pushAscii("link_{d}.lnk", .{i});
+        if (!recent.createShell(lp.z(), tp.z())) {
+            try out.print("Shell 建快捷方式失败（第 {d} 个）\n", .{i});
+            try out.flush();
+            return;
+        }
+        try lnks.append(gpa, try gpa.dupeSentinel(u16, lp.z(), 0));
+        try targets.append(gpa, try gpa.dupe(u16, tp.z()));
+    }
+
+    const data = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(data);
+    var out_a: [core.path.max_len]u16 = undefined;
+    var out_b: [core.path.max_len]u16 = undefined;
+    // 先比结果
+    var same: usize = 0;
+    var ours_ok: usize = 0;
+    var shell_ok: usize = 0;
+    for (lnks.items, targets.items) |l, t| {
+        const a: ?[]const u16 = if (recent.readSmall(l, data)) |bytes| (if (core.lnk.parse(bytes, &out_a, recent.ansi)) |r| r.path else null) else null;
+        const b = recent.resolveShell(l, &out_b);
+        if (a != null) ours_ok += 1;
+        if (b != null) shell_ok += 1;
+        if (a != null and b != null and eqlNoCase(a.?, b.?) and eqlNoCase(a.?, t)) same += 1;
+    }
+    var best_ours: f64 = std.math.inf(f64);
+    var best_shell: f64 = std.math.inf(f64);
+    for (0..5) |_| {
+        var t0 = qpc();
+        for (lnks.items) |l| {
+            if (recent.readSmall(l, data)) |bytes| std.mem.doNotOptimizeAway(core.lnk.parse(bytes, &out_a, recent.ansi));
+        }
+        best_ours = @min(best_ours, msSince(t0));
+        t0 = qpc();
+        for (lnks.items) |l| std.mem.doNotOptimizeAway(recent.resolveShell(l, &out_b));
+        best_shell = @min(best_shell, msSince(t0));
+    }
+    try out.print("| {d} 个快捷方式（Shell 建的，一半中文名） | 耗时（5 轮取最快） | 解析出 | 相对 zfe |\n|---|---:|---:|---:|\n", .{n});
+    try out.print("| **zfe：读文件 + 按 MS-SHLLINK 解析** | {d:.2} ms | {d} | 1.0× |\n", .{ best_ours, ours_ok });
+    try out.print("| IShellLinkW：CoCreateInstance + IPersistFile::Load + GetPath | {d:.2} ms | {d} | {d:.1}× |\n", .{ best_shell, shell_ok, best_shell / best_ours });
+    try out.print("\n检查：{d} / {d} 个两边解析出的路径一致，也和建快捷方式时给的目标一致。\n", .{ same, n });
+
+    // 这台机器上真实的“最近使用的项目”
+    const t0 = qpc();
+    var items = try recent.list(gpa, true);
+    defer items.deinit();
+    try out.print("\n这台机器的“最近使用的项目”：列出 {d} 项（其中 {d} 个自己解析不了、退回了 IShellLink），用时 {d:.2} ms。\n", .{ items.items.len, items.shell_fallbacks, msSince(t0) });
+    try out.flush();
+}
+
+fn eqlNoCase(a: []const u16, b: []const u16) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        const lx = if (x >= 'A' and x <= 'Z') x + 32 else x;
+        const ly = if (y >= 'A' and y <= 'Z') y + 32 else y;
+        if (lx != ly) return false;
+    }
+    return true;
 }
 
 fn msBetween(a: i64, b: i64) f64 {

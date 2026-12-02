@@ -20,6 +20,7 @@ pub const sevenzip = @import("sevenzip.zig");
 pub const xz = @import("xz.zig");
 pub const crc32 = @import("crc32.zig");
 pub const compare = @import("compare.zig");
+pub const lnk = @import("lnk.zig");
 
 test {
     _ = natural;
@@ -42,4 +43,5 @@ test {
     _ = xz;
     _ = crc32;
     _ = compare;
+    _ = lnk;
 }
