@@ -42,6 +42,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 - **云盘**：OneDrive、Dropbox 这类同步文件夹按它们在注册表里的登记显示在导航窗格最上面（和资源管理器读同一份，基准第 25 节）；进到云盘里自动加“状态”列：云 = 仅联机可用，空心绿勾 = 在此设备上可用，实心绿勾 = 始终保留在此设备上（从目录枚举的属性里直接读，不另外查）
 - **最近使用的文件**：导航窗格最上面一项，按使用时间从新到旧列出系统记下的最近打开的文件和文件夹，同一个文件只留一条；目标路径、大小、属性都直接从快捷方式里读（自己按 MS-SHLLINK 规范解析，不逐个访问目标，目标在断开的网络盘上也不卡），和系统 IShellLink 的对比见基准第 26 节；右键可以打开文件所在的位置、从最近使用中删除（只删记录）
 - **库**：导航窗格最下面的“库”展开就是文档、图片、音乐、视频等库，点进去把库里所有文件夹的内容合在一起列出（名称旁边显示所在文件夹）；库的定义自己从 .library-ms 读，和系统 IShellLibrary 的结果、速度对比见基准第 27 节
+- **网络**：导航窗格的“网络”在局域网里找计算机：自己发 WS-Discovery 探测（Windows 的“网络发现”用的同一个协议），等 2 秒收回复，名字反查；双击进去就是那台计算机的共享（和系统“网络”文件夹的对比见基准第 28 节）
 - **此电脑**：驱动器显示成“卷标 (C:)”，平铺视图有容量条（用掉超过 90% 变红）和“X 可用，共 Y”，详细信息视图有“可用空间”“总大小”两列；卷标和容量在后台线程里取，断开的网络盘不卡界面（基准第 23 节和系统 API 对比）
 - **标签页**：Ctrl+T / Ctrl+W / Ctrl+Tab、中键关闭、拖动换位置；右键菜单有复制标签页、在新窗口中打开、
   关闭其他 / 右侧的标签页、重新打开关闭的标签页（Ctrl+Shift+T，记最近 20 个）
@@ -124,6 +125,7 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   textsniff.zig    文本编码判断（预览窗格）
   compare.zig      比较两个文件夹（双栏“比较两栏”）
   library.zig      解析库的描述文件（.library-ms）
+  wsd.zig          WS-Discovery 报文（拼 Probe、解析 ProbeMatches）
   lnk.zig          解析 .lnk 快捷方式（按 MS-SHLLINK 规范取目标路径、属性、大小）
   index.zig        整卷文件名索引（按列存储、父文件夹链判断范围、多线程搜索、增量更新）
   dirinfo.zig path.zig format.zig filetype.zig
@@ -136,6 +138,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
   zipcreate.zig    新建 zip：多个线程各自压缩，按预留的偏移直接写进同一个文件
   foldersize.zig   文件夹大小：所有子文件夹的目录放进同一个任务栈多线程枚举，每个子文件夹算完就通知界面
   propgroups.zig   读系统属性 System.Size 的分组档位（PSGetPropertyDescription）
+  netdiscover.zig  在局域网里找计算机（WS-Discovery 组播 + 反查名字，基准第 28 节）
   netshare.zig     列出服务器上的共享（NetShareEnum），映射 / 断开网络驱动器对话框
   volinfo.zig      卷标、总容量、可用空间（打开根目录一次查两次，基准第 23 节）
   cloudroots.zig   导航窗格的云盘（读云存储提供程序的注册表登记，基准第 25 节）
@@ -150,6 +153,7 @@ src/ui/
   App.zig          窗口、输入、绘制
   binview.zig      回收站视图
   netview.zig      `\\服务器` 视图：后台取共享列表
+  networkview.zig  “网络”视图：局域网里的计算机
   palette.zig      命令面板
   zipview.zig      压缩包视图
   settings.zig     显示设置（隐藏项、扩展名，与资源管理器共用）和主题

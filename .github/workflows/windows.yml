@@ -124,7 +124,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库、网络
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -1030,6 +1030,40 @@ jobs:
           Snap "e2e-preview-handler"
           if ($p.HasExited) { throw "zfe.exe 打开预览窗格后退出，代码 $($p.ExitCode)" }
           "✓ 预览窗格"
+
+          # 库：地址栏输入 shell:Libraries，键入 doc 选中“文档”库进去，选中放在“文档”文件夹里的测试文件，复制路径
+          $docs = [Environment]::GetFolderPath('MyDocuments')
+          $libFile = Join-Path $docs 'zfelibtest.txt'
+          Set-Content -Path $libFile -Value 'library'
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('shell:Libraries{ENTER}')
+          Start-Sleep -Milliseconds 1200
+          Snap "e2e-libraries"
+          [System.Windows.Forms.SendKeys]::SendWait('doc')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 1500
+          [System.Windows.Forms.SendKeys]::SendWait('zfelib')
+          Start-Sleep -Milliseconds 300
+          Snap "e2e-library-docs"
+          Set-Clipboard -Value 'none'
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          Start-Sleep -Milliseconds 400
+          $lsel = (Get-Clipboard -Raw).Trim().Trim('"')
+          "文档库里键入 zfelib → $lsel"
+          Remove-Item $libFile -ErrorAction SilentlyContinue
+          if ($lsel -ine $libFile) { Snap "e2e-fail"; throw "文档库里没有列出“文档”文件夹里的 zfelibtest.txt" }
+          "✓ 库：shell:Libraries → 文档库，列出了文档文件夹里的文件"
+
+          # 网络：在局域网里找计算机（runner 上多半找不到，只确认不崩、能显示）
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('shell:NetworkPlacesFolder{ENTER}')
+          Start-Sleep -Milliseconds 3000
+          Snap "e2e-network"
+          if ($p.HasExited) { throw "zfe.exe 打开“网络”后退出，代码 $($p.ExitCode)" }
+          "✓ 网络视图"
           if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }
           Stop-Process -Id $p.Id
 

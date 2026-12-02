@@ -39,6 +39,7 @@ const volinfo = @import("platform/win/volinfo.zig");
 const cloudroots = @import("platform/win/cloudroots.zig");
 const recent = @import("platform/win/recent.zig");
 const libraries = @import("platform/win/libraries.zig");
+const netdiscover = @import("platform/win/netdiscover.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -123,6 +124,7 @@ pub fn main(init: std.process.Init) !void {
     try benchCloudRoots();
     try benchLnk(base_z);
     try benchLibraries(base_z);
+    try benchNetwork();
 }
 
 fn windowsBuild() u32 {
@@ -3662,4 +3664,78 @@ fn sameSet(x: []const []u16, y: []const []u16) bool {
         return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------- 28. 网络里的计算机
+
+/// “网络”：zfe 自己发 WS-Discovery Probe（platform/win/netdiscover.zig，等 2 秒收回复）；
+/// 资源管理器那边是“网络”文件夹（CLSID_NetworkExplorerFolder）的 EnumObjects（Function Discovery）。
+/// 两边找到的计算机比一比；Shell 第一次枚举可能只返回它已经缓存的结果，所以连着枚举两次。
+fn benchNetwork() !void {
+    try out.print("\n### 28. 网络里的计算机（WS-Discovery）\n\n", .{});
+    try out.flush();
+    const gpa = std.heap.page_allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const t0 = qpc();
+    const r = netdiscover.discover(a, 2000) catch |e| {
+        try out.print("zfe 发现失败：{t}\n", .{e});
+        try out.flush();
+        return;
+    };
+    const ours_ms = msSince(t0);
+    try out.print("zfe：从 {d} 块网卡发 Probe，等回复 {d:.0} ms，反查名字 {d:.1} ms；找到 {d} 台计算机，另有 {d} 个别的设备", .{ r.interfaces, r.wait_ms, r.names_ms, r.computers.items.len, r.other_devices });
+    for (r.computers.items, 0..) |c, i| try out.print("{s}{f}（{f}）", .{ if (i == 0) "：" else "、", std.unicode.fmtUtf16Le(c.name), std.unicode.fmtUtf16Le(c.ip) });
+    try out.print("\n\n", .{});
+
+    var shell_names: [2]std.ArrayList([]u16) = .{ .empty, .empty };
+    var shell_ms: [2]f64 = .{ 0, 0 };
+    for (0..2) |k| {
+        const t1 = qpc();
+        shellNetwork(a, &shell_names[k]) catch |e| {
+            try out.print("Shell 枚举“网络”失败：{t}\n", .{e});
+            try out.flush();
+            return;
+        };
+        shell_ms[k] = msSince(t1);
+    }
+    for (0..2) |k| {
+        try out.print("Shell 第 {d} 次枚举：{d:.1} ms，{d} 项", .{ k + 1, shell_ms[k], shell_names[k].items.len });
+        for (shell_names[k].items, 0..) |n, i| try out.print("{s}{f}", .{ if (i == 0) "：" else "、", std.unicode.fmtUtf16Le(n) });
+        try out.print("\n", .{});
+    }
+    // Shell 的“网络”里除了计算机还有媒体设备、路由器等；只看 zfe 找到的计算机在不在 Shell 的列表里
+    var missing: usize = 0;
+    outer: for (r.computers.items) |c| {
+        for (shell_names[1].items) |n| if (eqlNoCase(n, c.name)) continue :outer;
+        missing += 1;
+    }
+    try out.print("\n| 做法 | 耗时 | 计算机 |\n|---|---:|---:|\n", .{});
+    try out.print("| zfe：WS-Discovery Probe + GetNameInfoW | {d:.0} ms | {d} |\n", .{ ours_ms, r.computers.items.len });
+    try out.print("| Shell：网络文件夹 EnumObjects（第二次） | {d:.0} ms | {d} 项（含非计算机设备） |\n\n", .{ shell_ms[1], shell_names[1].items.len });
+    try out.print("检查：zfe 找到的计算机里有 {d} 台不在 Shell 的列表里\n", .{missing});
+    try out.flush();
+}
+
+fn shellNetwork(a: std.mem.Allocator, names: *std.ArrayList([]u16)) !void {
+    const folder = try shell.IShellFolder.fromPath(L("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"));
+    defer folder.release();
+    const e = try folder.enumObjects(shell.SHCONTF_FOLDERS | shell.SHCONTF_NONFOLDERS);
+    defer e.release();
+    var buf: [16]?*shell.ITEMIDLIST = undefined;
+    while (true) {
+        const got = e.next(&buf);
+        if (got == 0) break;
+        for (buf[0..got]) |pidl| {
+            defer win32.CoTaskMemFree(pidl);
+            var sr: shell.STRRET = undefined;
+            folder.getDisplayNameOf(pidl.?, shell.SHGDN_NORMAL, &sr) catch continue;
+            var str: ?[*:0]u16 = null;
+            if (shell.StrRetToStrW(&sr, pidl, &str) < 0) continue;
+            defer win32.CoTaskMemFree(str);
+            try names.append(a, try a.dupe(u16, std.mem.span(str.?)));
+        }
+    }
 }

@@ -8,6 +8,7 @@
 //!   ──────
 //!   此电脑 → 各个驱动器 → 文件夹树（点箭头展开，展开时才扫描那一级）
 //!   库 → 各个库（platform/win/libraries.zig；点库就是 libview.zig 的合并视图）
+//!   网络（networkview.zig：局域网里找到的计算机）
 //!
 //! 树按“可见顺序”存成一个扁平数组（深度 + 是否展开），展开就是在后面插入子节点，
 //! 收起就是删掉后面深度更大的节点，绘制和命中测试都只是数组下标运算。
@@ -25,6 +26,7 @@ const quickaccess = @import("../platform/win/quickaccess.zig");
 const cloudroots = @import("../platform/win/cloudroots.zig");
 const recentview = @import("recentview.zig");
 const libview = @import("libview.zig");
+const networkview = @import("networkview.zig");
 const libraries = @import("../platform/win/libraries.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -39,7 +41,7 @@ pub const default_w: f32 = 230;
 /// 拖动调整宽度的热区（右边缘两侧各几 DIP）
 pub const grip: f32 = 4;
 
-pub const Kind = enum { recent, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library };
+pub const Kind = enum { recent, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library, network };
 
 pub const Node = struct {
     kind: Kind,
@@ -126,7 +128,7 @@ pub const Pane = struct {
     /// 展开第 i 个节点：列出它下面的子文件夹（“此电脑”列出驱动器），插在它后面。
     pub fn expand(pane: *Pane, gpa: Allocator, i: usize) !void {
         const node = pane.nodes.items[i];
-        if (node.expanded or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .library) return;
+        if (node.expanded or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .library or node.kind == .network) return;
         const depth = node.depth + 1;
         var at = i + 1;
         if (node.kind == .libraries) {
@@ -239,6 +241,12 @@ pub const Pane = struct {
         if (libs.items.len == 0) return;
         pane.add(gpa, pane.nodes.items.len, .libraries, 0, libview.root, L("库")) catch return;
         pane.nodes.items[pane.nodes.items.len - 1].icon_path = gpa.dupe(u16, libs.dir) catch &.{};
+    }
+
+    /// 最后一项“网络”（点它才在局域网里找计算机，不展开）。
+    pub fn addNetwork(pane: *Pane, gpa: Allocator) void {
+        pane.add(gpa, pane.nodes.items.len, .network, 0, networkview.path, L("网络")) catch return;
+        pane.nodes.items[pane.nodes.items.len - 1].has_children = false;
     }
 
     pub fn contentHeight(pane: *const Pane) f32 {
@@ -430,6 +438,8 @@ fn iconAsk(n: Node) @import("icons.zig").Ask {
         .computer => .{ .kind = .shell, .id = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") },
         .bin => .{ .kind = .shell, .id = L("::{645FF040-5081-101B-9F08-00AA002F954E}") },
         .cloud => .{ .kind = .shell, .id = n.shell_id },
+        // CLSID_NetworkExplorerFolder（shobjidl.h）
+        .network => .{ .kind = .shell, .id = L("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}") },
         .recent => blk: {
             const cut = std.mem.lastIndexOfScalar(u16, n.icon_path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.icon_path[0..cut], .id = n.icon_path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
