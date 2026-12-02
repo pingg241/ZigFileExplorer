@@ -724,3 +724,7 @@ pub extern "user32" fn GetAncestor(HWND, u32) callconv(.winapi) ?HWND;
 pub extern "user32" fn GetClassNameW(HWND, [*]u16, i32) callconv(.winapi) i32;
 pub extern "user32" fn SendMessageTimeoutW(HWND, u32, WPARAM, LPARAM, u32, u32, ?*usize) callconv(.winapi) LRESULT;
 pub extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) BOOL;
+
+// 覆盖图标（shlobj.h）
+pub const IDO_SHGIOI_LINK: i32 = 0x0ffffffe;
+pub extern "shell32" fn SHGetIconOverlayIndexW(?[*:0]const u16, i32) callconv(.winapi) i32;

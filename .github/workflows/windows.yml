@@ -620,6 +620,9 @@ jobs:
           New-Item -ItemType Directory -Force $tchk | Out-Null
           tar.exe -xzf $newtgz -C $tchk
           "tar.exe 解开 pack.tar.gz 的退出码 $LASTEXITCODE"
+          # tar.exe（libarchive）在非 UTF-8 代码页下把 PAX 里的中文路径当成“读不出来的文件名”跳过并返回 1；
+          # 中文名改用下面的 TarReader 核对。这里清掉退出码，免得成为整个步骤的退出码
+          $global:LASTEXITCODE = 0
           $tlen = (Get-Item $tchk).FullName.Length
           Get-ChildItem -Recurse $tchk | ForEach-Object { '  tar.exe 解出：' + $_.FullName.Substring($tlen) }
           if (-not (Test-Path (Join-Path $tchk 'pack\top.txt'))) { Snap "e2e-fail"; throw "tar.exe 没从 pack.tar.gz 解出 top.txt" }

@@ -47,6 +47,8 @@ pub const Ask = struct {
     dir: []const u16 = &.{},
     /// 只对 .file 有意义：文件属性（取不到时用来推断）
     attrs: u32 = 0,
+    /// 叠上快捷方式箭头（系统图像列表里的覆盖图，SHGetIconOverlayIndex(NULL, IDO_SHGIOI_LINK)）
+    link: bool = false,
 };
 
 /// 序号表或像素表超过这个数就整体清空重来（每个像素图 16×16 时 1 KiB，32×32 时 4 KiB）。
@@ -70,6 +72,7 @@ pub const Request = struct {
     px: u32,
     thumb: bool = false,
     ext_hash: u64 = 0,
+    link: bool = false,
 };
 
 pub const Image = struct {
@@ -253,6 +256,8 @@ pub const Cache = struct {
             try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(&[_]u16{0}));
         }
         try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(ask.id));
+        // 带箭头的和不带的分开缓存（UTF-16 内容里不会出现 0xFFFF）
+        if (ask.link) try c.scratch.appendSlice(c.gpa, &.{ 0xFF, 0xFF });
         return c.scratch.items;
     }
 
@@ -291,6 +296,7 @@ pub const Cache = struct {
             .px = c.px,
             .thumb = ask.kind == .thumb,
             .ext_hash = if (ask.kind == .thumb) extHash(ask.id) else 0,
+            .link = ask.link and ask.kind != .thumb,
         };
         win32.AcquireSRWLockExclusive(&sh.lock);
         const ok = if (sh.queue.append(c.gpa, req)) true else |_| false;
@@ -459,6 +465,8 @@ pub const Worker = struct {
     bits: ?[*]u8 = null,
     dib_size: [2]i32 = .{ 0, 0 },
     thumb_seq: u32 = 0,
+    /// 快捷方式箭头的覆盖序号（从 1 起；0 = 还没取，-1 = 取不到）
+    link_overlay: i32 = 0,
 
     pub fn deinit(w: *Worker) void {
         w.dropDib();
@@ -524,10 +532,13 @@ pub const Worker = struct {
         return true;
     }
 
-    /// 取序号 `index` 的像素：黑底、白底各画一次，算出预乘 BGRA。
-    fn pixels(w: *Worker, index: i32) ?Image {
+    /// 取序号 `index` 的像素：黑底、白底各画一次，算出预乘 BGRA。`overlay` 不为 0 时
+    /// 让图像列表把这个覆盖图叠上去（IImageList::GetIcon 的 flags 带 INDEXTOOVERLAYMASK(overlay)，
+    /// 即 overlay << 8，commctrl.h）。
+    fn pixels(w: *Worker, index: i32, overlay: i32) ?Image {
         const l = w.list orelse return null;
-        const hicon = l.getIcon(index, win32.ILD_TRANSPARENT) orelse return null;
+        const flags: u32 = win32.ILD_TRANSPARENT | (@as(u32, @intCast(overlay & 0xF)) << 8);
+        const hicon = l.getIcon(index, flags) orelse return null;
         defer _ = win32.DestroyIcon(hicon);
         if (!w.ensureDib()) return null;
         const n: usize = @intCast(w.size[0] * w.size[1] * 4);
@@ -570,6 +581,15 @@ pub const Worker = struct {
         return hbitmapPixels(w.gpa, &w.dc, hbmp);
     }
 
+    /// 快捷方式箭头的覆盖序号（1…15），取不到返回 0。
+    fn linkOverlay(w: *Worker) i32 {
+        if (w.link_overlay == 0) {
+            const ov = win32.SHGetIconOverlayIndexW(null, win32.IDO_SHGIOI_LINK);
+            w.link_overlay = if (ov >= 1 and ov <= 15) ov else -1;
+        }
+        return @max(w.link_overlay, 0);
+    }
+
     pub fn handle(w: *Worker, req: Request) Result {
         defer w.gpa.free(req.path);
         if (req.thumb) return w.thumb(req);
@@ -583,12 +603,16 @@ pub const Worker = struct {
         var flags: u32 = win32.SHGFI_SYSICONINDEX | win32.SHGFI_SMALLICON;
         if (req.use_attrs) flags |= win32.SHGFI_USEFILEATTRIBUTES;
         if (win32.SHGetFileInfoW(req.path.ptr, req.attrs, &info, @sizeOf(win32.SHFILEINFOW), flags) == 0) return res;
-        res.index = info.iIcon;
-        const gop = w.have.getOrPut(w.gpa, info.iIcon) catch return res;
+        if (info.iIcon < 0 or info.iIcon >= 1 << 24) return res;
+        // 带箭头的图：序号的高位放覆盖序号（1…15），和不带箭头的同一图标分开
+        const ov: i32 = if (req.link) w.linkOverlay() else 0;
+        const index = info.iIcon | (ov << 24);
+        res.index = index;
+        const gop = w.have.getOrPut(w.gpa, index) catch return res;
         if (!gop.found_existing) {
-            res.image = w.pixels(info.iIcon);
+            res.image = w.pixels(info.iIcon, ov);
             if (res.image == null) {
-                _ = w.have.remove(info.iIcon);
+                _ = w.have.remove(index);
                 res.index = -1;
             }
         }

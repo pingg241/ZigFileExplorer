@@ -4434,7 +4434,7 @@ fn paintStatus(self: *App, p: Painter) void {
 
 /// 列表里一行该用哪个系统图标。
 /// `name` 是列表里的名字（搜索结果里是相对路径），`base` 是最后一段。
-pub fn iconAsk(self: *const App, name_in: []const u16, base: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16) icons_mod.Ask {
+pub fn iconAsk(self: *App, name_in: []const u16, base: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16) icons_mod.Ask {
     if (drives_view) return .{ .kind = .drive, .id = name_in };
     // 最近使用的文件：名字是完整路径，拆成所在文件夹 + 名字
     var dir: []const u16 = self.path.items;
@@ -4455,9 +4455,10 @@ pub fn iconAsk(self: *const App, name_in: []const u16, base: []const u16, a: cor
         if (a.READONLY or a.SYSTEM) return .{ .kind = .file, .id = name, .dir = dir, .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
         return .{ .kind = .folder };
     }
+    const link = self.ext_cache.isShortcut(name);
     return switch (core.filetype.iconKey(ebuf, base)) {
-        .per_file => .{ .kind = .file, .id = name, .dir = dir, .attrs = win32.FILE_ATTRIBUTE_NORMAL },
-        .ext => |e| .{ .kind = .ext, .id = e },
+        .per_file => .{ .kind = .file, .id = name, .dir = dir, .attrs = win32.FILE_ATTRIBUTE_NORMAL, .link = link },
+        .ext => |e| .{ .kind = .ext, .id = e, .link = link },
     };
 }
 

@@ -157,8 +157,12 @@ pub fn writeFolderSizes(on: bool) void {
 
 pub const ExtKind = enum(u8) { unknown_type, known, never_show, always_show };
 
+/// 一个扩展名在注册表里的登记：显不显示扩展名，是不是快捷方式类型（ProgID 下有 IsShortcut 值，
+/// 例如 lnkfile；这类文件的图标叠一个快捷方式箭头）。
+pub const ExtInfo = struct { kind: ExtKind, shortcut: bool = false };
+
 pub const ExtCache = struct {
-    map: std.HashMapUnmanaged([]const u16, ExtKind, Ctx, 80) = .empty,
+    map: std.HashMapUnmanaged([]const u16, ExtInfo, Ctx, 80) = .empty,
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
 
     pub fn deinit(c: *ExtCache) void {
@@ -167,7 +171,17 @@ pub const ExtCache = struct {
     }
 
     pub fn kind(c: *ExtCache, ext: []const u16) ExtKind {
-        if (ext.len == 0 or ext.len > 40) return .unknown_type;
+        return c.info(ext).kind;
+    }
+
+    /// 文件名 `name` 的类型是不是快捷方式。
+    pub fn isShortcut(c: *ExtCache, name: []const u16) bool {
+        const ext = core.entries.extension(name);
+        return ext.len > 0 and c.info(ext).shortcut;
+    }
+
+    pub fn info(c: *ExtCache, ext: []const u16) ExtInfo {
+        if (ext.len == 0 or ext.len > 40) return .{ .kind = .unknown_type };
         var low: [40]u16 = undefined;
         for (ext, low[0..ext.len]) |ch, *o| o.* = if (ch >= 'A' and ch <= 'Z') ch + 32 else ch;
         const key = low[0..ext.len];
@@ -193,22 +207,23 @@ const Ctx = struct {
     }
 };
 
-fn lookup(ext: []const u16) ExtKind {
+fn lookup(ext: []const u16) ExtInfo {
     var name: [48:0]u16 = undefined;
     name[0] = '.';
     @memcpy(name[1..][0..ext.len], ext);
     name[1 + ext.len] = 0;
     const dot = name[0 .. 1 + ext.len :0];
     var hk: ?win32.HKEY = null;
-    if (win32.RegOpenKeyExW(win32.HKEY_CLASSES_ROOT, dot, 0, win32.KEY_QUERY_VALUE, &hk) != 0) return .unknown_type;
+    if (win32.RegOpenKeyExW(win32.HKEY_CLASSES_ROOT, dot, 0, win32.KEY_QUERY_VALUE, &hk) != 0) return .{ .kind = .unknown_type };
     defer _ = win32.RegCloseKey(hk.?);
     var prog: [260]u16 = undefined;
     var cb: u32 = @sizeOf(@TypeOf(prog));
-    if (win32.RegGetValueW(hk.?, null, null, win32.RRF_RT_REG_SZ, null, &prog, &cb) != 0 or cb < 4) return .known;
+    if (win32.RegGetValueW(hk.?, null, null, win32.RRF_RT_REG_SZ, null, &prog, &cb) != 0 or cb < 4) return .{ .kind = .known };
     const pz: [*:0]const u16 = @ptrCast(&prog);
-    if (win32.RegGetValueW(win32.HKEY_CLASSES_ROOT, pz, L("NeverShowExt"), win32.RRF_RT_ANY, null, null, null) == 0) return .never_show;
-    if (win32.RegGetValueW(win32.HKEY_CLASSES_ROOT, pz, L("AlwaysShowExt"), win32.RRF_RT_ANY, null, null, null) == 0) return .always_show;
-    return .known;
+    const shortcut = win32.RegGetValueW(win32.HKEY_CLASSES_ROOT, pz, L("IsShortcut"), win32.RRF_RT_ANY, null, null, null) == 0;
+    if (win32.RegGetValueW(win32.HKEY_CLASSES_ROOT, pz, L("NeverShowExt"), win32.RRF_RT_ANY, null, null, null) == 0) return .{ .kind = .never_show, .shortcut = shortcut };
+    if (win32.RegGetValueW(win32.HKEY_CLASSES_ROOT, pz, L("AlwaysShowExt"), win32.RRF_RT_ANY, null, null, null) == 0) return .{ .kind = .always_show, .shortcut = shortcut };
+    return .{ .kind = .known, .shortcut = shortcut };
 }
 
 /// 要显示的名字：按设置去掉扩展名（文件夹、没有扩展名的不动）。
