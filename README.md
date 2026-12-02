@@ -2,7 +2,7 @@
 
 目标：打开任何目录都“瞬间”出结果，滚动百万级条目不卡。做法是绕开系统资源管理器里慢的那一层
 （Shell 命名空间、逐条 FindNextFileW、GDI、同步图标提取），只在真正好用的地方复用 Windows API。
-具体取舍和依据见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+具体取舍和依据见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；和 Windows 11 资源管理器逐项对照的功能清单见 [docs/PARITY.md](docs/PARITY.md)。
 
 ## 版本锁定
 
