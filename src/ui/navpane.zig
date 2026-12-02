@@ -1,5 +1,5 @@
 //! 左侧导航窗格，布局和 Windows 11 资源管理器一样：
-//!   最近使用的文件（recentview.zig）
+//!   主文件夹：快速访问的文件夹 + 最近使用的文件（recentview.zig）
 //!   云盘（OneDrive 等，platform/win/cloudroots.zig）
 //!   ──────
 //!   桌面 / 下载 / 文档 / 图片 / 音乐 / 视频（已知文件夹，SHGetKnownFolderPath）
@@ -225,10 +225,10 @@ pub const Pane = struct {
         }
     }
 
-    /// 最上面一组：“最近使用的文件”和云盘，后面一条分隔线（资源管理器里 OneDrive 和“主文件夹”在同一组）。
+    /// 最上面一组：“主文件夹”和云盘，后面一条分隔线（资源管理器里 OneDrive 和“主文件夹”在同一组）。
     /// `recent_dir` 是“最近使用的项目”文件夹的真实路径（拿它的系统图标）。
     pub fn setTop(pane: *Pane, gpa: Allocator, recent_dir: []const u16, roots: []const cloudroots.Root) void {
-        pane.add(gpa, 0, .recent, 0, recentview.path, L("最近使用的文件")) catch return;
+        pane.add(gpa, 0, .recent, 0, recentview.home_path, L("主文件夹")) catch return;
         pane.nodes.items[0].has_children = false;
         pane.nodes.items[0].icon_path = gpa.dupe(u16, recent_dir) catch &.{};
         var at: usize = 1;

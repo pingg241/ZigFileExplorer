@@ -25,6 +25,8 @@ pub const Key = enum(u8) {
     title,
     tags,
     rating,
+    /// 主文件夹的“快速访问 / 最近使用的文件”（只在主文件夹里有）
+    section,
 
     pub fn label(k: Key) []const u8 {
         return switch (k) {
@@ -41,12 +43,13 @@ pub const Key = enum(u8) {
             .title => "标题",
             .tags => "标记",
             .rating => "分级",
+            .section => "位置",
         };
     }
 
     /// 是不是按属性列分组（值要后台读）。
     pub fn isProp(k: Key) bool {
-        return @backingInt(k) >= @backingInt(Key.dimensions);
+        return @backingInt(k) >= @backingInt(Key.dimensions) and @backingInt(k) <= @backingInt(Key.rating);
     }
 };
 

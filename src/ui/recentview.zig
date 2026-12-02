@@ -1,5 +1,9 @@
-//! “最近使用的文件”视图（导航窗格最上面那一项）：列出系统“最近使用的项目”里记的文件和文件夹，
+//! “主文件夹”和“最近使用的文件”视图：列出系统“最近使用的项目”里记的文件和文件夹，
 //! 按使用时间从新到旧（platform/win/recent.zig）。
+//!
+//! “主文件夹”（导航窗格最上面那一项，Windows 11 资源管理器的 Home）在前面再加上快速访问里的文件夹
+//! （和导航窗格的固定项同一份，见 quickpins.zig），按“快速访问 / 最近使用的文件”两组分开显示；
+//! 在快速访问那一组里按 Delete 是从快速访问取消固定。
 //!
 //! 列表里每一项的名字是目标的完整路径（和回收站、搜索结果一样，名称列再分出“所在文件夹”），
 //! “修改日期”列显示最近使用的时间。
@@ -12,29 +16,61 @@ const core = @import("core");
 const win32 = @import("../platform/win/win32.zig");
 const recent = @import("../platform/win/recent.zig");
 const App = @import("App.zig");
+const quickpins = @import("quickpins.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
 /// 在 `App.path` 里的写法（不是合法的文件系统路径）。
 pub const path = L("最近使用的文件");
 
+pub const home_path = L("主文件夹");
+
 pub fn isRecentPath(p: []const u16) bool {
     return std.mem.eql(u16, p, path) or App.eqlIgnoreCase(p, L("shell:Recent"));
 }
 
+pub fn isHomePath(p: []const u16) bool {
+    return std.mem.eql(u16, p, home_path);
+}
+
+/// “最近使用的文件”或者“主文件夹”。
 pub fn active(self: *const App) bool {
-    return std.mem.eql(u16, self.path.items, path);
+    return std.mem.eql(u16, self.path.items, path) or home(self);
+}
+
+pub fn home(self: *const App) bool {
+    return std.mem.eql(u16, self.path.items, home_path);
+}
+
+/// 主文件夹里第 `idx` 项（条目下标）是不是快速访问里的文件夹。
+pub fn isQuick(self: *const App, idx: u32) bool {
+    return home(self) and idx < self.home_quick;
 }
 
 pub fn clear(self: *App) void {
     if (self.recent) |*r| r.deinit();
     self.recent = null;
+    self.home_quick = 0;
 }
 
 pub fn load(self: *App) !void {
     clear(self);
     self.list.deinit(self.gpa);
     self.list = .{ .show_all = true };
+    if (home(self)) {
+        // 快速访问的文件夹在前（条目下标 0 .. home_quick），时间列是文件夹的修改时间
+        var zbuf: [core.path.max_len + 1]u16 = undefined;
+        for (self.quick_paths.items) |q| {
+            if (q.len >= zbuf.len) continue;
+            @memcpy(zbuf[0..q.len], q);
+            zbuf[q.len] = 0;
+            var fa: win32.WIN32_FILE_ATTRIBUTE_DATA = undefined;
+            if (!win32.GetFileAttributesExW(zbuf[0..q.len :0], win32.GetFileExInfoStandard, &fa).toBool()) continue;
+            const mt: i64 = @bitCast(@as(u64, fa.ftLastWriteTime[1]) << 32 | fa.ftLastWriteTime[0]);
+            try self.list.append(self.gpa, q, .{ .attrs = @bitCast(fa.dwFileAttributes), .size = 0, .mtime = mt });
+            self.home_quick += 1;
+        }
+    }
     self.recent = try recent.list(self.gpa, true);
     for (self.recent.?.items) |it| {
         try self.list.append(self.gpa, it.target, .{ .attrs = @bitCast(it.attrs), .size = it.size, .mtime = it.used });
@@ -48,12 +84,25 @@ pub fn load(self: *App) !void {
 
 fn lnkOf(self: *const App, idx: u32) ?[]const u16 {
     const r = self.recent orelse return null;
-    if (idx >= r.items.len) return null;
-    return r.items[idx].lnk;
+    if (idx < self.home_quick) return null;
+    const i = idx - self.home_quick;
+    if (i >= r.items.len) return null;
+    return r.items[i].lnk;
+}
+
+/// 选中的项里有没有快速访问的文件夹（主文件夹里）。
+fn quickSelected(self: *const App) bool {
+    var it = self.selected.iterator(.{});
+    while (it.next()) |idx| {
+        if (isQuick(self, @intCast(idx))) return true;
+    }
+    return false;
 }
 
 /// 从最近使用中删除：删掉记录它的 .lnk（目标文件不动）。
+/// 主文件夹里选中的是快速访问的文件夹：从快速访问取消固定（快速访问读完会再刷新这一页）。
 pub fn forgetSelection(self: *App) void {
+    if (quickSelected(self)) return quickpins.pin(self, false);
     var n: usize = 0;
     var it = self.selected.iterator(.{});
     var buf: [core.path.max_len + 1]u16 = undefined;
@@ -97,7 +146,10 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
         _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_DEFAULT, cmd_open, L("打开(&O)"));
         _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_location, L("打开文件所在的位置(&I)"));
         _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, L("从最近使用中删除(&D)"));
+        if (quickSelected(self))
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, L("从快速访问取消固定(&U)"))
+        else
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, L("从最近使用中删除(&D)"));
         _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_copy_path, L("复制路径(&A)"));
         _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
         _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_properties, L("属性(&R)"));

@@ -303,6 +303,10 @@ drop_target: ?*dragdrop.Target = null,
 bin_items: binview.Items = .empty,
 /// “最近使用的文件”视图的条目（recentview.zig），下标和列表条目一一对应
 recent: ?recent_mod.Items = null,
+/// 主文件夹里前面几项是快速访问的文件夹（recentview.zig）
+home_quick: u32 = 0,
+/// 快速访问里的文件夹（quickpins.zig 读完存一份，主文件夹用）
+quick_paths: std.ArrayList([]u16) = .empty,
 /// 所有的库（libraries.zig，启动时读一次；导航窗格和库视图共用）
 libs: libraries.Libs = .{ .arena = .init(std.heap.page_allocator) },
 /// 当前打开的压缩包（zipview.zig）
@@ -430,6 +434,8 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
         binview.path
     else if (recentview.isRecentPath(target_in))
         recentview.path
+    else if (recentview.isHomePath(target_in))
+        recentview.home_path
     else if (libview.isLibPath(target_in))
         libview.normalize(target_in)
     else if (networkview.isNetworkPath(target_in))
@@ -472,9 +478,10 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
                 self.sort_dir = sv.sort_dir;
                 self.group_by = sv.group;
             } else {
+                // 主文件夹默认分成“快速访问 / 最近使用的文件”两组
                 self.sort_key = .modified;
                 self.sort_dir = .desc;
-                self.group_by = .none;
+                self.group_by = if (recentview.home(self)) .section else .none;
             }
         }
         try recentview.load(self);
@@ -3156,6 +3163,8 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .view_content => grid.setView(self, .content),
         .view_list => grid.setView(self, .list),
         .recycle_bin => try self.navigate(binview.path, .push),
+        .home => try self.navigate(recentview.home_path, .push),
+        .recent => try self.navigate(recentview.path, .push),
         .empty_bin => {
             if (!binview.active(self)) try self.navigate(binview.path, .push);
             binview.empty(self);
@@ -3812,6 +3821,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.drop_target = null;
             binview.clear(self);
             recentview.clear(self);
+            for (self.quick_paths.items) |q| self.gpa.free(q);
+            self.quick_paths.deinit(self.gpa);
             zipview.close(self);
             self.ext_cache.deinit();
             self.undo.deinit(self.gpa);
@@ -4187,7 +4198,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         else switch (self.status) {
             .loading => L("正在读取…"),
             .failed => |e| errorText(e),
-            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机（对方要打开“网络发现”）") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
+            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.home(self)) L("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机（对方要打开“网络发现”）") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
             .idle => null,
         };
         if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = pr, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
@@ -4363,7 +4374,7 @@ pub fn flatView(self: *const App) bool {
 
 /// 不是文件系统路径的视图（回收站、最近使用的文件、库、网络）。
 pub fn isVirtualPath(p: []const u16) bool {
-    return binview.isBinPath(p) or recentview.isRecentPath(p) or libview.isLibPath(p) or networkview.isNetworkPath(p);
+    return binview.isBinPath(p) or recentview.isRecentPath(p) or recentview.isHomePath(p) or libview.isLibPath(p) or networkview.isNetworkPath(p);
 }
 
 /// 名称列再分出一列（搜索结果的“所在文件夹”、回收站的“原位置”、最近使用的文件和库里的“所在文件夹”）。
@@ -4381,6 +4392,7 @@ pub fn colLabel(self: *const App, k: columns_mod.Kind) []const u16 {
     if (drivesview.active(self)) {
         if (drivesview.columnLabel(k)) |l| return l;
     }
+    if (recentview.home(self) and k == .modified) return L("日期");
     if (recentview.active(self) and k == .modified) return L("使用日期");
     return columns_mod.label(k, binview.active(self));
 }

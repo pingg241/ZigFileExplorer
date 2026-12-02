@@ -341,6 +341,7 @@ pub fn commit(self: *App, raw: []u16) void {
     if (std.mem.eql(u16, s, computer)) return self.navigate(&.{}, .push) catch |e| self.report(e);
     if (binview.isBinPath(s)) return self.navigate(binview.path, .push) catch |e| self.report(e);
     if (recentview.isRecentPath(s)) return self.navigate(recentview.path, .push) catch |e| self.report(e);
+    if (recentview.isHomePath(s)) return self.navigate(recentview.home_path, .push) catch |e| self.report(e);
     if (libview.isLibPath(s)) return self.navigate(s, .push) catch |e| self.report(e);
     if (networkview.isNetworkPath(s)) return self.navigate(networkview.path, .push) catch |e| self.report(e);
 

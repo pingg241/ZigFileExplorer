@@ -8,6 +8,7 @@ const shell = @import("../platform/win/shell.zig");
 const quickaccess = @import("../platform/win/quickaccess.zig");
 const core = @import("core");
 const App = @import("App.zig");
+const recentview = @import("recentview.zig");
 
 pub const WM_QUICK_DONE = win32.WM_APP + 12;
 const min_interval_ms: u64 = 2000;
@@ -53,6 +54,17 @@ pub fn onDone(self: *App, lp: win32.LPARAM) void {
         self.gpa.destroy(r);
     }
     self.nav.setPinned(self.gpa, r.items);
+    // 存一份路径给主文件夹；正开着主文件夹就重新列一遍（保留选中和滚动位置）
+    for (self.quick_paths.items) |q| self.gpa.free(q);
+    self.quick_paths.clearRetainingCapacity();
+    for (r.items) |it| {
+        const q = self.gpa.dupe(u16, it.path) catch break;
+        self.quick_paths.append(self.gpa, q) catch {
+            self.gpa.free(q);
+            break;
+        };
+    }
+    if (recentview.home(self)) self.navigate(recentview.home_path, .silent) catch |e| self.report(e);
     self.invalidate();
 }
 
