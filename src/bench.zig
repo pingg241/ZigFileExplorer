@@ -3006,48 +3006,94 @@ fn benchTar(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     try shellOpenRow(gpa, tp, "tar");
     try out.flush();
 
-    try out.print("\n| 全部解压 | 耗时 | 文件 | 字节 |\n|---|---:|---:|---:|\n", .{});
     const cpus = @min(16, std.Thread.getCpuCount() catch 4);
     var counts: [3]TreeCount = .{ .{}, .{}, .{} };
-    const Variant = struct { name: []const u8, threads: usize, dir: []const u16 };
-    const variants = [_]Variant{
+    const ok = try extractRounds(gpa, base, tp, &.{
         .{ .name = "**zfe：解到内存后多线程写文件**", .threads = cpus, .dir = L("tgz-ours") },
         .{ .name = "zfe：单线程", .threads = 1, .dir = L("tgz-ours1") },
-    };
-    for (variants, 0..) |v, vi| {
-        var d: PathBuf = .{};
-        _ = d.set(base);
-        d.push(v.dir);
-        const t0 = qpc();
-        const a = try ziparchive.Archive.open(gpa, tp);
-        defer a.close();
-        var stats: ziparchive.Stats = .{};
-        try ziparchive.extract(gpa, a, &.{}, &.{}, d.slice(), v.threads, &stats);
-        const ms = msSince(t0);
-        countTree(gpa, d.slice(), &counts[vi]);
-        try out.print("| {s}（{d} 线程，含打开） | {d:.0} ms | {d} | {d} |\n", .{ v.name, v.threads, ms, counts[vi].files, counts[vi].bytes });
-        try out.flush();
-    }
-    {
-        var d: PathBuf = .{};
-        _ = d.set(base);
-        d.push(L("tgz-bsdtar"));
-        _ = win32.CreateDirectoryW(d.z(), null);
-        var cmd: std.ArrayList(u16) = .empty;
-        defer cmd.deinit(gpa);
-        try cmd.appendSlice(gpa, L("tar.exe -xzf \""));
-        try cmd.appendSlice(gpa, tp);
-        try cmd.appendSlice(gpa, L("\" -C \""));
-        try cmd.appendSlice(gpa, d.slice());
-        try cmd.appendSlice(gpa, L("\""));
-        const t0 = qpc();
-        const code = runCmd(cmd.items) catch 999;
-        const ms = msSince(t0);
-        countTree(gpa, d.slice(), &counts[2]);
-        try out.print("| Windows 自带 tar.exe（bsdtar / libarchive，资源管理器打开 tar 用的同一个库）{s} | {d:.0} ms | {d} | {d} |\n", .{ if (code != 0) "（报错）" else "", ms, counts[2].files, counts[2].bytes });
-    }
-    try out.print("\n检查：解出的文件数和字节数{s}。\n", .{if (counts[0].files == counts[2].files and counts[0].bytes == counts[2].bytes and counts[1].files == counts[0].files) "一致" else "不一致"});
+        .{ .name = "Windows 自带 tar.exe（bsdtar / libarchive，资源管理器打开 tar 用的同一个库）", .threads = 0, .dir = L("tgz-bsdtar") },
+    }, tarCmd, &counts);
+    try out.print("\n检查：解出的文件数和字节数{s}。\n", .{if (ok) "一致" else "不一致"});
     try out.flush();
+}
+
+const ExtractVariant = struct {
+    name: []const u8,
+    /// 0 = 外部命令（tar.exe / 7z.exe）
+    threads: usize,
+    dir: []const u16,
+};
+
+fn tarCmd(gpa: std.mem.Allocator, cmd: *std.ArrayList(u16), arc: []const u16, dir: []const u16) !void {
+    try cmd.appendSlice(gpa, L("tar.exe -xzf \""));
+    try cmd.appendSlice(gpa, arc);
+    try cmd.appendSlice(gpa, L("\" -C \""));
+    try cmd.appendSlice(gpa, dir);
+    try cmd.appendSlice(gpa, L("\""));
+}
+
+fn sevenCmd(gpa: std.mem.Allocator, cmd: *std.ArrayList(u16), arc: []const u16, dir: []const u16) !void {
+    try cmd.appendSlice(gpa, L("\"C:\\Program Files\\7-Zip\\7z.exe\" x -y -bso0 -bsp0 \"-o"));
+    try cmd.appendSlice(gpa, dir);
+    try cmd.appendSlice(gpa, L("\" \""));
+    try cmd.appendSlice(gpa, arc);
+    try cmd.appendSlice(gpa, L("\""));
+}
+
+/// 全部解压的对比：每种做法轮流跑 3 轮（每轮先把上一轮解出来的删掉，不计时），
+/// 报第 1 次和之后最快的一次。只跑一次的话，先跑的那个吃亏（压缩包还没进缓存、杀毒软件刚开始扫）。
+/// 返回解出的文件数、字节数是否都和最后一个（外部工具）一致。
+fn extractRounds(
+    gpa: std.mem.Allocator,
+    base: [:0]const u16,
+    arc: [:0]const u16,
+    variants: []const ExtractVariant,
+    comptime buildCmd: fn (std.mem.Allocator, *std.ArrayList(u16), []const u16, []const u16) anyerror!void,
+    counts: []TreeCount,
+) !bool {
+    try out.print("\n| 全部解压 | 第 1 次 | 之后最快（2 次） | 文件 | 字节 |\n|---|---:|---:|---:|---:|\n", .{});
+    var times: [4]FirstBest = @splat(.{});
+    var failed: [4]bool = @splat(false);
+    for (0..3) |round| {
+        for (variants, 0..) |v, vi| {
+            var d: PathBuf = .{};
+            _ = d.set(base);
+            d.push(v.dir);
+            if (round > 0) {
+                counts[vi] = .{};
+                if (win32.GetFileAttributesW(d.z()) != win32.INVALID_FILE_ATTRIBUTES) delZfe(0, .posix)(gpa, d.z()) catch {};
+            }
+            if (v.threads == 0) {
+                _ = win32.CreateDirectoryW(d.z(), null); // tar.exe -C 要求目录已经存在
+                var cmd: std.ArrayList(u16) = .empty;
+                defer cmd.deinit(gpa);
+                try buildCmd(gpa, &cmd, arc, d.slice());
+                const t0 = qpc();
+                const code = runCmd(cmd.items) catch 999;
+                times[vi].add(msSince(t0));
+                if (code != 0) failed[vi] = true;
+            } else {
+                const t0 = qpc();
+                const a = try ziparchive.Archive.open(gpa, arc);
+                defer a.close();
+                var stats: ziparchive.Stats = .{};
+                try ziparchive.extract(gpa, a, &.{}, &.{}, d.slice(), v.threads, &stats);
+                times[vi].add(msSince(t0));
+            }
+            if (round == 2) countTree(gpa, d.slice(), &counts[vi]);
+        }
+    }
+    for (variants, 0..) |v, vi| {
+        var tb: [16]u8 = undefined;
+        const thr = if (v.threads == 0) "" else std.fmt.bufPrint(&tb, "（{d} 线程，含打开）", .{v.threads}) catch "";
+        try out.print("| {s}{s}{s} | {d:.0} ms | {d:.0} ms | {d} | {d} |\n", .{ v.name, thr, if (failed[vi]) "（报错）" else "", times[vi].first, times[vi].best, counts[vi].files, counts[vi].bytes });
+    }
+    try out.flush();
+    const last = variants.len - 1;
+    for (0..variants.len) |i| {
+        if (counts[i].files != counts[last].files or counts[i].bytes != counts[last].bytes) return false;
+    }
+    return true;
 }
 
 /// 第 21 节：7z（7-Zip 默认设置压的，LZMA2 固实）。zfe 自写的 LZMA2 解码器 vs 7-Zip 自己的 7z.exe、Shell。
@@ -3087,49 +3133,18 @@ fn benchSeven(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     try shellOpenRow(gpa, sp, "7z");
     try out.flush();
 
-    try out.print("\n| 全部解压 | 耗时 | 文件 | 字节 |\n|---|---:|---:|---:|\n", .{});
     const cpus = @min(16, std.Thread.getCpuCount() catch 4);
     var counts: [3]TreeCount = .{ .{}, .{}, .{} };
-    const Variant = struct { name: []const u8, threads: usize, dir: []const u16 };
-    const variants = [_]Variant{
+    const seven_exe = L("C:\\Program Files\\7-Zip\\7z.exe");
+    const have7 = win32.GetFileAttributesW(seven_exe) != win32.INVALID_FILE_ATTRIBUTES;
+    const all = [_]ExtractVariant{
         .{ .name = "**zfe：自写 LZMA2 解到内存，多线程写文件**", .threads = cpus, .dir = L("7z-ours") },
         .{ .name = "zfe：单线程", .threads = 1, .dir = L("7z-ours1") },
+        .{ .name = "7-Zip 自己的 7z.exe x（默认多线程）", .threads = 0, .dir = L("7z-7zip") },
     };
-    for (variants, 0..) |v, vi| {
-        var d: PathBuf = .{};
-        _ = d.set(base);
-        d.push(v.dir);
-        const t0 = qpc();
-        const a = try ziparchive.Archive.open(gpa, sp);
-        defer a.close();
-        var stats: ziparchive.Stats = .{};
-        try ziparchive.extract(gpa, a, &.{}, &.{}, d.slice(), v.threads, &stats);
-        const ms = msSince(t0);
-        countTree(gpa, d.slice(), &counts[vi]);
-        try out.print("| {s}（{d} 线程，含打开） | {d:.0} ms | {d} | {d} |\n", .{ v.name, v.threads, ms, counts[vi].files, counts[vi].bytes });
-        try out.flush();
-    }
-    const seven_exe = L("C:\\Program Files\\7-Zip\\7z.exe");
-    if (win32.GetFileAttributesW(seven_exe) == win32.INVALID_FILE_ATTRIBUTES) {
-        try out.print("| 7-Zip 7z.exe | 这台机器没装 | | |\n", .{});
-    } else {
-        var d: PathBuf = .{};
-        _ = d.set(base);
-        d.push(L("7z-7zip"));
-        var cmd: std.ArrayList(u16) = .empty;
-        defer cmd.deinit(gpa);
-        try cmd.appendSlice(gpa, L("\"C:\\Program Files\\7-Zip\\7z.exe\" x -y -bso0 -bsp0 \"-o"));
-        try cmd.appendSlice(gpa, d.slice());
-        try cmd.appendSlice(gpa, L("\" \""));
-        try cmd.appendSlice(gpa, sp);
-        try cmd.appendSlice(gpa, L("\""));
-        const t0 = qpc();
-        const code = runCmd(cmd.items) catch 999;
-        const ms = msSince(t0);
-        countTree(gpa, d.slice(), &counts[2]);
-        try out.print("| 7-Zip 自己的 7z.exe x（默认多线程）{s} | {d:.0} ms | {d} | {d} |\n", .{ if (code != 0) "（报错）" else "", ms, counts[2].files, counts[2].bytes });
-    }
-    try out.print("\n检查：解出的文件数和字节数{s}。\n", .{if (counts[0].files == counts[2].files and counts[0].bytes == counts[2].bytes and counts[1].files == counts[0].files) "和 7-Zip 一致" else "和 7-Zip 不一致"});
+    const ok = try extractRounds(gpa, base, sp, if (have7) &all else all[0..2], sevenCmd, &counts);
+    if (!have7) try out.print("| 7-Zip 7z.exe | 这台机器没装 | | | |\n", .{});
+    try out.print("\n检查：解出的文件数和字节数{s}。\n", .{if (!have7) "只比了两种 zfe" else if (ok) "和 7-Zip 一致" else "和 7-Zip 不一致"});
     try out.flush();
 }
 
