@@ -170,7 +170,7 @@ pub fn perLine(self: *const App) u32 {
 }
 
 fn lineH(self: *const App) f32 {
-    return if (self.view == .details) App.row_height else grid.cell(self.view).h;
+    return if (self.view == .details) App.row_height else grid.cellOf(self).h;
 }
 
 fn groupLines(g: groups.Group, n: u32) u32 {

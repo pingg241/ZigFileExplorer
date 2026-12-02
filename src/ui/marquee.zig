@@ -163,7 +163,7 @@ fn update(self: *App) void {
             last = @intCast(row);
         }
     } else {
-        const c = grid.cell(self.view);
+        const c = grid.cellOf(self);
         const n = grid.cols(self);
         const lo_f = @floor((r.top - top + self.scroll) / c.h);
         const hi_f = @floor((r.bottom - top + self.scroll) / c.h);

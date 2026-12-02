@@ -972,7 +972,7 @@ pub fn listTop(self: *const App) f32 {
 
 /// 一“行”有多高：详细信息视图是一行，图标视图是一排格子。
 fn lineH(self: *const App) f32 {
-    return if (self.view == .details) row_h else grid.cell(self.view).h;
+    return if (self.view == .details) row_h else grid.cellOf(self).h;
 }
 
 /// 列表内容的总高度（不分组时 = 排数 × 每排高）。
@@ -1342,7 +1342,7 @@ fn startsWithIgnoreCase(s: []const u16, prefix: []const u16) bool {
 fn onKey(self: *App, vk: usize) !void {
     const ctrl = keyDown(win32.VK_CONTROL);
     const shift = keyDown(win32.VK_SHIFT);
-    // Ctrl+Shift+1 / 2 / 3 / 4 / 6 / 7：超大 / 大 / 中等 / 小图标 / 详细信息 / 平铺（资源管理器的快捷键）
+    // Ctrl+Shift+1 / 2 / 3 / 4 / 6 / 7 / 8：超大 / 大 / 中等 / 小图标 / 详细信息 / 平铺 / 内容（资源管理器的快捷键）
     if (ctrl and shift) switch (vk) {
         'P' => return palette_mod.openPalette(self),
         'C' => return self.copyPath(),
@@ -1352,6 +1352,7 @@ fn onKey(self: *App, vk: usize) !void {
         '4' => return grid.setView(self, .small),
         '6' => return grid.setView(self, .details),
         '7' => return grid.setView(self, .tiles),
+        '8' => return grid.setView(self, .content),
         else => {},
     };
     if (ctrl) switch (vk) {
@@ -3009,6 +3010,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .view_xlarge => grid.setView(self, .xlarge),
         .view_small => grid.setView(self, .small),
         .view_tiles => grid.setView(self, .tiles),
+        .view_content => grid.setView(self, .content),
         .recycle_bin => try self.navigate(binview.path, .push),
         .empty_bin => {
             if (!binview.active(self)) try self.navigate(binview.path, .push);

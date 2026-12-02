@@ -1,7 +1,8 @@
-//! 图标视图（超大 / 大 / 中等 / 小图标、平铺），和资源管理器的 Ctrl+Shift+1 / 2 / 3 / 4 / 7 对应。
+//! 图标视图（超大 / 大 / 中等 / 小图标、平铺、内容），和资源管理器的 Ctrl+Shift+1 / 2 / 3 / 4 / 7 / 8 对应。
 //!
 //! 同一份条目列表，只是排成网格：中等以上每格一个图标或缩略图，下面最多两行文件名；
 //! 小图标和平铺是“横排”的格子：图标在左，文字在右（平铺再多两行：类型、大小）。
+//! 内容视图一行一项、占满整个宽度：左边图标、名称和类型，右边修改日期和大小，行之间有分隔线。
 //! 图标和缩略图来自第二个 icons.Cache（像素尺寸跟着视图走）：
 //!   * 有缩略图处理程序的类型（图片、视频、PDF……）用 IShellItemImageFactory 只取缩略图；
 //!     同一扩展名接连几个都取不到（比如 .txt）就不再为它取，直接画图标；
@@ -18,6 +19,8 @@ const groupview = @import("groupview.zig");
 const drivesview = @import("drivesview.zig");
 const volinfo = @import("../platform/win/volinfo.zig");
 
+const L = std.unicode.utf8ToUtf16LeStringLiteral;
+
 pub const View = enum(u8) {
     details,
     small,
@@ -25,6 +28,7 @@ pub const View = enum(u8) {
     large,
     xlarge,
     tiles,
+    content,
 
     pub fn label(v: View) []const u8 {
         return switch (v) {
@@ -34,6 +38,7 @@ pub const View = enum(u8) {
             .large => "大图标",
             .xlarge => "超大图标",
             .tiles => "平铺",
+            .content => "内容",
         };
     }
 };
@@ -52,10 +57,12 @@ pub fn cell(v: View) Cell {
     switch (v) {
         .small => return .{ .w = 240, .h = 26, .icon = 16, .horiz = true },
         .tiles => return .{ .w = 300, .h = 68, .icon = 48, .horiz = true },
+        // 宽度跟着窗口走（cellOf 里填）
+        .content => return .{ .w = 0, .h = 58, .icon = 32, .horiz = true },
         else => {},
     }
     const icon: f32, const w: f32 = switch (v) {
-        .details, .medium, .small, .tiles => .{ 48, 100 },
+        .details, .medium, .small, .tiles, .content => .{ 48, 100 },
         .large => .{ 96, 136 },
         .xlarge => .{ 256, 284 },
     };
@@ -74,7 +81,15 @@ fn left(self: *const App) f32 {
     return self.listLeft() + side;
 }
 
+/// 当前视图的格子（内容视图的宽度 = 整个可用宽度）。
+pub fn cellOf(self: *const App) Cell {
+    var c = cell(self.view);
+    if (self.view == .content) c.w = @max(200, self.contentRight() - left(self) - 4);
+    return c;
+}
+
 pub fn cols(self: *const App) u32 {
+    if (self.view == .content) return 1;
     const c = cell(self.view);
     const usable = self.contentRight() - left(self) - 4;
     return @max(1, @as(u32, @intFromFloat(@max(0, @floor(usable / c.w)))));
@@ -82,7 +97,7 @@ pub fn cols(self: *const App) u32 {
 
 /// 第 `row`（显示顺序）个格子的位置（已减去滚动）。
 pub fn cellRect(self: *const App, row: u32) d2d.RectF {
-    const c = cell(self.view);
+    const c = cellOf(self);
     if (groupview.active(self)) return rectAt(self, groupview.rowPos(self, row));
     const n = cols(self);
     const x = left(self) + @as(f32, @floatFromInt(row % n)) * c.w;
@@ -91,7 +106,7 @@ pub fn cellRect(self: *const App, row: u32) d2d.RectF {
 }
 
 fn rectAt(self: *const App, pos: groupview.Pos) d2d.RectF {
-    const c = cell(self.view);
+    const c = cellOf(self);
     const x = left(self) + @as(f32, @floatFromInt(pos.col)) * c.w;
     const y = self.listTop() + pos.y - self.scroll;
     return .{ .left = x, .top = y, .right = x + c.w, .bottom = y + c.h };
@@ -108,18 +123,23 @@ pub fn checkRect(self: *const App, r: d2d.RectF) d2d.RectF {
 /// 文件名那一块（重命名编辑框放在这里）。
 pub fn nameRect(self: *const App, row: u32) d2d.RectF {
     const r = cellRect(self, row);
-    const c = cell(self.view);
+    const c = cellOf(self);
     if (c.horiz) {
         const tx = r.left + textX(c);
-        const t = if (self.view == .tiles) r.top + (c.h - 3 * tile_line) / 2 - 2 else r.top + (c.h - 22) / 2;
-        return .{ .left = tx - 4, .top = t, .right = r.right - 4, .bottom = t + 22 };
+        const t = switch (self.view) {
+            .tiles => r.top + (c.h - 3 * tile_line) / 2 - 2,
+            .content => r.top + (c.h - 2 * tile_line) / 2 - 2,
+            else => r.top + (c.h - 22) / 2,
+        };
+        const right = if (self.view == .content) contentSplit(r) - 8 else r.right - 4;
+        return .{ .left = tx - 4, .top = t, .right = right, .bottom = t + 22 };
     }
     const t = r.top + top_pad + c.icon + text_gap;
     return .{ .left = r.left + 4, .top = t, .right = r.right - 4, .bottom = t + 22 };
 }
 
 pub fn hit(self: *const App, x: f32, y: f32) App.Hit {
-    const c = cell(self.view);
+    const c = cellOf(self);
     const n = cols(self);
     const lx = x - left(self);
     if (lx < 0) return .list_blank;
@@ -136,7 +156,7 @@ pub fn hit(self: *const App, x: f32, y: f32) App.Hit {
 
 /// 分组时点在某一排上（这一排是 first..end）：看落在哪个格子里。
 pub fn hitLine(self: *const App, x: f32, y: f32, first: u32, end: u32) App.Hit {
-    const c = cell(self.view);
+    const c = cellOf(self);
     const lx = x - left(self);
     if (lx < 0) return .list_blank;
     const col: u32 = @intFromFloat(@floor(lx / c.w));
@@ -148,7 +168,7 @@ pub fn hitLine(self: *const App, x: f32, y: f32, first: u32, end: u32) App.Hit {
 }
 
 pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
-    const c = cell(self.view);
+    const c = cellOf(self);
     const n = cols(self);
     const total: u32 = @intCast(self.list.order.items.len);
     const first_line: u32 = @intFromFloat(@max(0, @floor(self.scroll / c.h)));
@@ -180,7 +200,7 @@ const Cells = struct {
         const p = ctx.p;
         const h = ctx.h;
         const pal = self.pal;
-        const c = cell(self.view);
+        const c = cellOf(self);
         const attrs = ctx.attrs;
         const drives_view = ctx.drives_view;
         const scale = ctx.scale;
@@ -259,6 +279,7 @@ fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name:
 
     const tx = r.left + textX(c);
     const color = self.nameColor(a);
+    if (self.view == .content) return paintContent(self, p, c, r, tx, idx, name, a, drives_view);
     if (self.view != .tiles) {
         p.text(self.displayName(name, a), self.gfx.text, .{ .left = tx, .top = r.top, .right = r.right - 6, .bottom = r.bottom }, color);
         return;
@@ -290,6 +311,57 @@ fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name:
     }
 }
 
+/// 内容视图里右边那一栏（修改日期、大小）从哪里开始。
+fn contentSplit(r: d2d.RectF) f32 {
+    return r.left + @max(240, (r.right - r.left) * 0.55);
+}
+
+/// 内容视图的文字：左边名称 + 类型（搜索结果是所在文件夹），右边“修改日期：…”“大小：…”。
+fn paintContent(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, tx: f32, idx: u32, name: []const u16, a: core.entries.Attributes, drives_view: bool) void {
+    const pal = self.pal;
+    // 行之间的分隔线（资源管理器内容视图的样子）
+    p.hline(r.left + 8, r.right - 8, r.bottom - 0.5, pal.line);
+    const split = contentSplit(r);
+    const t = r.top + (c.h - 2 * tile_line) / 2;
+    p.text(self.displayName(name, a), self.gfx.text, .{ .left = tx, .top = t, .right = split - 8, .bottom = t + tile_line }, self.nameColor(a));
+    const sub: []const u16 = if (drives_view) blk: {
+        const nm = self.list.name(idx);
+        const root: [4:0]u16 = .{ nm[0], ':', '\\', 0 };
+        break :blk typename.driveType(&root);
+    } else if (self.list.folder(idx).len > 0) self.list.folder(idx) else self.type_names.get(name, a.DIRECTORY);
+    p.text(sub, self.gfx.text, .{ .left = tx, .top = t + tile_line, .right = split - 8, .bottom = t + 2 * tile_line }, pal.text2);
+
+    if (drives_view) {
+        if (drivesview.infoOf(self.list.name(idx))) |info| {
+            var fb: [64]u16 = undefined;
+            p.text(volinfo.freeOfTotal(&fb, info), self.gfx.text, .{ .left = split, .top = t, .right = r.right - 8, .bottom = t + tile_line }, pal.text2);
+            const bar_w = @min(r.right - 8 - split, 180);
+            drivesview.paintBar(p, pal, .{ .left = split, .top = t + tile_line + tile_line / 2 - 5, .right = split + bar_w, .bottom = t + tile_line + tile_line / 2 + 5 }, info);
+        }
+        return;
+    }
+    var line = t;
+    const mtime = self.list.items.items(.mtime)[idx];
+    if (mtime != 0) if (App.localDateTime(mtime)) |dt| {
+        var db: [40]u16 = undefined;
+        labeled(self, p, .{ .left = split, .top = line, .right = r.right - 8, .bottom = line + tile_line }, L("修改日期："), core.format.dateTime(&db, dt));
+        line += tile_line;
+    };
+    if (!a.DIRECTORY or self.dirSizeKnown(idx)) {
+        var sb: [40]u16 = undefined;
+        labeled(self, p, .{ .left = split, .top = line, .right = r.right - 8, .bottom = line + tile_line }, L("大小："), core.format.sizeHuman(&sb, self.list.items.items(.size)[idx]));
+    }
+}
+
+/// “修改日期：2026-12-01 14:40”：标签用次要颜色，值用正文颜色。
+fn labeled(self: *App, p: App.Painter, r: d2d.RectF, label: []const u16, value: []const u16) void {
+    var buf: [80]u16 = undefined;
+    const n = @min(label.len + value.len, buf.len);
+    @memcpy(buf[0..label.len], label);
+    @memcpy(buf[label.len..n], value[0 .. n - label.len]);
+    p.text(buf[0..n], self.gfx.text, r, self.pal.text2);
+}
+
 /// 条目所在的文件夹：当前文件夹，搜索结果再加上相对路径里的文件夹部分。
 fn dirOf(buf: []u16, base: []const u16, sub: []const u16) ?[]const u16 {
     if (sub.len == 0) return base;
@@ -304,7 +376,7 @@ fn dirOf(buf: []u16, base: []const u16, sub: []const u16) ?[]const u16 {
 
 /// 视图切换后：图标缓存换尺寸。
 pub fn onViewChanged(self: *App) void {
-    if (isGrid(self) and self.view != .small) self.icons_big.setSize(cell(self.view).icon, self.dpi / 96.0);
+    if (isGrid(self) and self.view != .small) self.icons_big.setSize(cellOf(self).icon, self.dpi / 96.0);
     self.ensureVisible();
     self.invalidate();
 }
