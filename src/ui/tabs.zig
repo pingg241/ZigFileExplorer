@@ -45,8 +45,12 @@ pub const State = struct {
     zip: ?*@import("../platform/win/ziparchive.zig").Archive = null,
     /// 哪些子文件夹的大小已经算好（放在 list 的 size 列里）
     dir_known: std.DynamicBitSetUnmanaged = .{},
+    /// 分组依据和分好的组（groupview.zig）
+    group_by: core.groups.Key = .none,
+    groups: std.ArrayList(core.groups.Group) = .empty,
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
+        s.groups.deinit(gpa);
         s.dir_known.deinit(gpa);
         @import("../platform/win/recyclebin.zig").freeItems(gpa, &s.bin_items);
         if (s.zip) |z| z.close();

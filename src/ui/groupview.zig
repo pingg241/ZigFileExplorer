@@ -1,0 +1,341 @@
+//! 分组显示（资源管理器的“分组依据”）：按名称 / 修改日期 / 类型 / 大小把列表分成几组，
+//! 每组上面一条组标题（名字和个数），点组标题选中整组。详细信息和各种图标视图都分组。
+//!
+//! 排序照旧（`entries.List.sort`），之后用 core/groups.zig 的计数排序把 `order` 按组号稳定重排，
+//! 每组记下起止行（App.groups）。布局：组标题高 `header_h`，组内照常一行一行 / 一排一排，
+//! 图标视图每组从新的一排开始。组数通常就几个到几十个，位置换算直接顺着组走一遍。
+//! 列表在别处被改了（搜索边出结果边追加）而没重新分组时，`active` 为假，按不分组显示。
+
+const std = @import("std");
+const core = @import("core");
+const App = @import("App.zig");
+const d2d = @import("../platform/win/d2d.zig");
+const win32 = @import("../platform/win/win32.zig");
+const propgroups = @import("../platform/win/propgroups.zig");
+const grid = @import("grid.zig");
+
+const L = std.unicode.utf8ToUtf16LeStringLiteral;
+const groups = core.groups;
+
+pub const Key = groups.Key;
+pub const header_h: f32 = 36;
+
+// ---------------------------------------------------------------- 大小档位（问一次系统）
+
+var size_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+var size_ranges: ?[]const groups.SizeRange = null;
+
+fn sizeRanges() []const groups.SizeRange {
+    if (size_ranges) |r| return r;
+    const r: []const groups.SizeRange = propgroups.sizeRanges(size_arena.allocator()) orelse &groups.default_size_ranges;
+    size_ranges = r;
+    return r;
+}
+
+/// 一周从星期几开始（用户的区域设置；0 = 星期一 … 6 = 星期日）。
+fn firstDayOfWeek() u3 {
+    var buf: [4]u16 = undefined;
+    const LOCALE_IFIRSTDAYOFWEEK = 0x100C; // winnls.h
+    if (win32.GetLocaleInfoEx(null, LOCALE_IFIRSTDAYOFWEEK, &buf, buf.len) >= 2) {
+        const c = buf[0];
+        if (c >= '0' and c <= '6') return @intCast(c - '0');
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- 分组
+
+pub fn active(self: *const App) bool {
+    if (self.group_by == .none) return false;
+    const gs = self.groups.items;
+    if (gs.len == 0) return false;
+    const last = gs[gs.len - 1];
+    return last.start + last.count == self.list.order.items.len;
+}
+
+/// 排序之后调：按 `self.group_by` 重新分组（会重排 `order`，调用方负责把焦点按条目换算回来）。
+pub fn compute(self: *App) void {
+    self.groups.clearRetainingCapacity();
+    if (self.group_by == .none or self.path.items.len == 0) return;
+    const order = self.list.order.items;
+    if (order.len == 0) return;
+    const gpa = self.gpa;
+    const ranks = gpa.alloc(u16, order.len) catch return;
+    defer gpa.free(ranks);
+    const s = self.list.items.slice();
+    const attrs = s.items(.attrs);
+    var n_ranks: usize = 0;
+    switch (self.group_by) {
+        .none => unreachable,
+        .name => {
+            n_ranks = groups.name_ranks;
+            for (order, ranks) |idx, *r| r.* = groups.nameRank(self.list.baseName(idx));
+        },
+        .modified => {
+            n_ranks = groups.date_ranks;
+            const clk = win32.searchClock();
+            const td = groups.Today.init(clk.now, clk.bias, firstDayOfWeek());
+            const mt = s.items(.mtime);
+            for (order, ranks) |idx, *r| r.* = @backingInt(td.rank(mt[idx]));
+        },
+        .size => {
+            // 0 = 文件夹，之后是各档
+            const rr = sizeRanges();
+            n_ranks = rr.len + 1;
+            const sz = s.items(.size);
+            for (order, ranks) |idx, *r| r.* = if (attrs[idx].DIRECTORY) 0 else 1 + groups.sizeRank(rr, sz[idx]);
+        },
+        .type => {
+            // 类型名（和“类型”列一样）去重后按自然顺序编号；文件夹总是第一组
+            var names: std.ArrayList([]const u16) = .empty;
+            defer names.deinit(gpa);
+            var map: std.HashMapUnmanaged([]const u16, u16, NameCtx, 80) = .empty;
+            defer map.deinit(gpa);
+            for (order, ranks) |idx, *r| {
+                if (attrs[idx].DIRECTORY) {
+                    r.* = 0;
+                    continue;
+                }
+                const t = self.type_names.get(self.list.baseName(idx), false);
+                const gop = map.getOrPut(gpa, t) catch return;
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = @intCast(names.items.len);
+                    names.append(gpa, t) catch return;
+                }
+                r.* = gop.value_ptr.*;
+            }
+            // 临时编号 → 按名字排好的编号（+1，给文件夹留 0）
+            const perm = gpa.alloc(u16, names.items.len) catch return;
+            defer gpa.free(perm);
+            for (perm, 0..) |*p, i| p.* = @intCast(i);
+            std.mem.sort(u16, perm, names.items, struct {
+                fn lt(ns: [][]const u16, a: u16, b: u16) bool {
+                    return core.natural.compare(ns[a], ns[b]) == .lt;
+                }
+            }.lt);
+            const final = gpa.alloc(u16, names.items.len) catch return;
+            defer gpa.free(final);
+            for (perm, 0..) |old, new| final[old] = @intCast(new + 1);
+            for (order, ranks) |idx, *r| {
+                if (!attrs[idx].DIRECTORY) r.* = final[r.*];
+            }
+            n_ranks = names.items.len + 1;
+        },
+    }
+    groups.regroup(gpa, order, ranks, n_ranks, &self.groups) catch self.groups.clearRetainingCapacity();
+}
+
+const NameCtx = struct {
+    pub fn hash(_: NameCtx, k: []const u16) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(k));
+    }
+    pub fn eql(_: NameCtx, a: []const u16, b: []const u16) bool {
+        return std.mem.eql(u16, a, b);
+    }
+};
+
+/// 第 `gi` 组的标题文字（不含个数）。
+pub fn label(self: *App, gi: usize, buf: *[8]u16) []const u16 {
+    const g = self.groups.items[gi];
+    return switch (self.group_by) {
+        .none => &.{},
+        .name => groups.nameLabel(g.rank, buf),
+        .modified => date_labels[g.rank],
+        .size => if (g.rank == 0) L("文件夹") else sizeRanges()[g.rank - 1].label,
+        .type => blk: {
+            const idx = self.list.order.items[g.start];
+            const a = self.list.items.items(.attrs)[idx];
+            break :blk self.type_names.get(self.list.baseName(idx), a.DIRECTORY);
+        },
+    };
+}
+
+const date_labels = blk: {
+    @setEvalBranchQuota(20000);
+    const n = groups.date_ranks;
+    var out: [n][]const u16 = undefined;
+    for (0..n) |i| out[i] = L(@as(groups.DateRank, @fromBackingInt(@intCast(i))).label());
+    break :blk out;
+};
+
+// ---------------------------------------------------------------- 布局（内容坐标：0 = 列表顶，不含滚动）
+
+/// 一排放几个（详细信息视图 1 个）。
+pub fn perLine(self: *const App) u32 {
+    return if (self.view == .details) 1 else grid.cols(self);
+}
+
+fn lineH(self: *const App) f32 {
+    return if (self.view == .details) App.row_height else grid.cell(self.view).h;
+}
+
+fn groupLines(g: groups.Group, n: u32) u32 {
+    return (g.count + n - 1) / n;
+}
+
+pub const Pos = struct { y: f32, col: u32 };
+
+/// 第 `row` 行所在那一排的顶边和列号。
+pub fn rowPos(self: *const App, row: u32) Pos {
+    const n = perLine(self);
+    const lh = lineH(self);
+    var y: f32 = 0;
+    for (self.groups.items) |g| {
+        if (row < g.start + g.count) {
+            const local = row - g.start;
+            return .{ .y = y + header_h + @as(f32, @floatFromInt(local / n)) * lh, .col = local % n };
+        }
+        y += header_h + @as(f32, @floatFromInt(groupLines(g, n))) * lh;
+    }
+    return .{ .y = y, .col = 0 };
+}
+
+/// 第 `row` 行在不在它那组的第一排（滚到它时要连组标题一起露出来）。
+pub fn inFirstLine(self: *const App, row: u32) bool {
+    const n = perLine(self);
+    for (self.groups.items) |g| {
+        if (row < g.start + g.count) return row - g.start < n;
+    }
+    return false;
+}
+
+/// 第 `gi` 组标题的顶边。
+pub fn headerY(self: *const App, gi: usize) f32 {
+    const n = perLine(self);
+    const lh = lineH(self);
+    var y: f32 = 0;
+    for (self.groups.items[0..gi]) |g| y += header_h + @as(f32, @floatFromInt(groupLines(g, n))) * lh;
+    return y;
+}
+
+pub fn contentHeight(self: *const App) f32 {
+    return headerY(self, self.groups.items.len);
+}
+
+pub const At = union(enum) {
+    header: u32,
+    /// 落在某一排上：这一排的第一行和（不含的）最后一行
+    line: struct { first: u32, end: u32 },
+    blank,
+};
+
+/// 内容坐标 `cy` 处是什么。
+pub fn at(self: *const App, cy: f32) At {
+    if (cy < 0) return .blank;
+    const n = perLine(self);
+    const lh = lineH(self);
+    var y: f32 = 0;
+    for (self.groups.items, 0..) |g, gi| {
+        const h = header_h + @as(f32, @floatFromInt(groupLines(g, n))) * lh;
+        if (cy < y + h) {
+            if (cy < y + header_h) return .{ .header = @intCast(gi) };
+            const line: u32 = @intFromFloat(@floor((cy - y - header_h) / lh));
+            const first = g.start + line * n;
+            return .{ .line = .{ .first = first, .end = @min(g.start + g.count, first + n) } };
+        }
+        y += h;
+    }
+    return .blank;
+}
+
+/// 图标视图分组时按 ↑ / ↓：上一排 / 下一排同一列的那一项（那一排短就取最后一项，跨过组标题）。
+pub fn verticalTarget(self: *const App, row: u32, down: bool) ?u32 {
+    const pos = rowPos(self, row);
+    const lh = lineH(self);
+    var cy = if (down) pos.y + lh + 1 else pos.y - 1;
+    var a = at(self, cy);
+    if (a == .header) {
+        cy = if (down) cy + header_h else cy - header_h;
+        a = at(self, cy);
+    }
+    return switch (a) {
+        .line => |ln| @min(ln.first + pos.col, ln.end - 1),
+        else => null,
+    };
+}
+
+/// 第 `gi` 组的行范围。
+pub fn rows(self: *const App, gi: u32) struct { start: u32, end: u32 } {
+    const g = self.groups.items[gi];
+    return .{ .start = g.start, .end = g.start + g.count };
+}
+
+/// 对内容坐标 [cy0, cy1] 范围里每一排的每一行调 `f(ctx, row, pos)`。
+pub fn forRows(self: *const App, cy0: f32, cy1: f32, ctx: anytype, comptime f: fn (@TypeOf(ctx), u32, Pos) void) void {
+    const n = perLine(self);
+    const lh = lineH(self);
+    var y: f32 = 0;
+    for (self.groups.items) |g| {
+        const h = header_h + @as(f32, @floatFromInt(groupLines(g, n))) * lh;
+        defer y += h;
+        if (y + h <= cy0) continue;
+        if (y > cy1) break;
+        const body = y + header_h;
+        const lo: u32 = if (cy0 > body) @intFromFloat(@floor((cy0 - body) / lh)) else 0;
+        if (cy1 < body) continue;
+        const hi: u32 = @min(groupLines(g, n), @as(u32, @intFromFloat(@floor((cy1 - body) / lh))) + 1);
+        var line = lo;
+        while (line < hi) : (line += 1) {
+            var c: u32 = 0;
+            while (c < n) : (c += 1) {
+                const local = line * n + c;
+                if (local >= g.count) break;
+                f(ctx, g.start + local, .{ .y = body + @as(f32, @floatFromInt(line)) * lh, .col = c });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 画
+
+/// 画看得见的组标题，并对看得见的每一行调 `row_fn(self, p, row, pos)`。
+pub fn paint(self: *App, p: App.Painter, hit: App.Hit, ctx: anytype, comptime row_fn: fn (@TypeOf(ctx), u32, Pos) void) void {
+    const pal = self.pal;
+    const top = self.listTop();
+    const view_top = self.scroll;
+    const view_bottom = self.scroll + self.listHeight();
+    const n = perLine(self);
+    const lh = lineH(self);
+    const lx = self.listLeft();
+    const right = self.contentRight();
+    var y: f32 = 0;
+    var buf: [8]u16 = undefined;
+    var tbuf: [24]u8 = undefined;
+    for (self.groups.items, 0..) |g, gi| {
+        const h = header_h + @as(f32, @floatFromInt(groupLines(g, n))) * lh;
+        defer y += h;
+        if (y + h <= view_top) continue;
+        if (y >= view_bottom) break;
+        // ---- 组标题：名字 (个数)，后面一条细线；悬停时整条淡淡高亮
+        if (y + header_h > view_top) {
+            const hy = top + y - self.scroll;
+            const r: d2d.RectF = .{ .left = lx + 4, .top = hy + 6, .right = right - 2, .bottom = hy + header_h - 2 };
+            if (hit == .group and hit.group == gi) p.fillRound(r, App.corner, pal.hover);
+            const name = label(self, gi, &buf);
+            const count = std.fmt.bufPrint(&tbuf, " ({d})", .{g.count}) catch "";
+            var line_buf: [160]u16 = undefined;
+            const nl = @min(name.len, line_buf.len - 20);
+            @memcpy(line_buf[0..nl], name[0..nl]);
+            for (count, 0..) |c, i| line_buf[nl + i] = c;
+            const text = line_buf[0 .. nl + count.len];
+            const tw = self.gfx.dw.measure(text, self.gfx.text);
+            const tx = lx + 16;
+            p.text(text, self.gfx.text, .{ .left = tx, .top = r.top, .right = right - 8, .bottom = r.bottom }, pal.accent);
+            const ly = (r.top + r.bottom) / 2;
+            if (tx + tw + 12 < right - 12) p.hline(tx + tw + 12, right - 12, ly + 0.5, pal.line);
+        }
+        // ---- 组里的行
+        const body = y + header_h;
+        const lo_line: u32 = if (view_top > body) @intFromFloat(@floor((view_top - body) / lh)) else 0;
+        const hi_line: u32 = @intFromFloat(@max(0, @ceil((view_bottom - body) / lh)));
+        var line = lo_line;
+        while (line < @min(hi_line, groupLines(g, n))) : (line += 1) {
+            var c: u32 = 0;
+            while (c < n) : (c += 1) {
+                const local = line * n + c;
+                if (local >= g.count) break;
+                row_fn(ctx, g.start + local, .{ .y = body + @as(f32, @floatFromInt(line)) * lh, .col = c });
+            }
+        }
+    }
+}

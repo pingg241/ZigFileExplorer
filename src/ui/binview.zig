@@ -47,7 +47,7 @@ pub fn load(self: *App) !void {
     for (self.bin_items.items) |it| {
         try self.list.append(self.gpa, it.original, .{ .attrs = it.attrs, .size = it.size, .mtime = it.deleted });
     }
-    try self.list.sort(self.gpa, self.sort_key, self.sort_dir);
+    try self.sortList();
     self.status = .{ .ok = .{ .elapsed_ns = 0 } };
     try self.resetSelection();
     self.applyAfterLoad();

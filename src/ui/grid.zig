@@ -14,6 +14,7 @@ const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
 const theme = @import("theme.zig");
 const typename = @import("typename.zig");
+const groupview = @import("groupview.zig");
 
 pub const View = enum(u8) {
     details,
@@ -80,9 +81,17 @@ pub fn cols(self: *const App) u32 {
 /// 第 `row`（显示顺序）个格子的位置（已减去滚动）。
 pub fn cellRect(self: *const App, row: u32) d2d.RectF {
     const c = cell(self.view);
+    if (groupview.active(self)) return rectAt(self, groupview.rowPos(self, row));
     const n = cols(self);
     const x = left(self) + @as(f32, @floatFromInt(row % n)) * c.w;
     const y = self.listTop() + @as(f32, @floatFromInt(row / n)) * c.h - self.scroll;
+    return .{ .left = x, .top = y, .right = x + c.w, .bottom = y + c.h };
+}
+
+fn rectAt(self: *const App, pos: groupview.Pos) d2d.RectF {
+    const c = cell(self.view);
+    const x = left(self) + @as(f32, @floatFromInt(pos.col)) * c.w;
+    const y = self.listTop() + pos.y - self.scroll;
     return .{ .left = x, .top = y, .right = x + c.w, .bottom = y + c.h };
 }
 
@@ -115,8 +124,20 @@ pub fn hit(self: *const App, x: f32, y: f32) App.Hit {
     return .{ .row = row };
 }
 
+/// 分组时点在某一排上（这一排是 first..end）：看落在哪个格子里。
+pub fn hitLine(self: *const App, x: f32, y: f32, first: u32, end: u32) App.Hit {
+    const c = cell(self.view);
+    const lx = x - left(self);
+    if (lx < 0) return .list_blank;
+    const col: u32 = @intFromFloat(@floor(lx / c.w));
+    const row = first + col;
+    if (col >= cols(self) or row >= end) return .list_blank;
+    const r = cellRect(self, row);
+    if (x < r.left + 2 or x > r.right - 2 or y < r.top + 2 or y > r.bottom - 2) return .list_blank;
+    return .{ .row = row };
+}
+
 pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
-    const pal = self.pal;
     const c = cell(self.view);
     const n = cols(self);
     const total: u32 = @intCast(self.list.order.items.len);
@@ -124,15 +145,37 @@ pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
     const lines: u32 = @intFromFloat(@ceil(self.listHeight() / c.h) + 1);
     const first = first_line * n;
     const last = @min(total, (first_line + lines) * n);
-    const attrs = self.list.items.items(.attrs);
-    const drives_view = self.path.items.len == 0;
-    var ebuf: [core.filetype.icon_ext_max]u16 = undefined;
-    const scale = self.dpi / 96.0;
+    var ctx: Cells = .{ .self = self, .p = p, .h = h, .attrs = self.list.items.items(.attrs), .drives_view = self.path.items.len == 0, .scale = self.dpi / 96.0 };
+    if (groupview.active(self)) return groupview.paint(self, p, h, &ctx, Cells.atPos);
 
     var row = first;
-    while (row < last) : (row += 1) {
+    while (row < last) : (row += 1) ctx.draw(row, cellRect(self, row));
+}
+
+const Cells = struct {
+    self: *App,
+    p: App.Painter,
+    h: App.Hit,
+    attrs: []const core.entries.Attributes,
+    drives_view: bool,
+    scale: f32,
+    ebuf: [core.filetype.icon_ext_max]u16 = undefined,
+
+    fn atPos(ctx: *Cells, row: u32, pos: groupview.Pos) void {
+        ctx.draw(row, rectAt(ctx.self, pos));
+    }
+
+    fn draw(ctx: *Cells, row: u32, r: d2d.RectF) void {
+        const self = ctx.self;
+        const p = ctx.p;
+        const h = ctx.h;
+        const pal = self.pal;
+        const c = cell(self.view);
+        const attrs = ctx.attrs;
+        const drives_view = ctx.drives_view;
+        const scale = ctx.scale;
+        const ebuf = &ctx.ebuf;
         const idx = self.list.order.items[row];
-        const r = cellRect(self, row);
         const a = attrs[idx];
         const name = self.list.baseName(idx);
         const selected = self.selected.isSet(idx);
@@ -148,8 +191,8 @@ pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
         if (is_focus and !selected and self.focused) p.strokeRound(App.insetRect(bg, 0.5), App.corner, pal.text3, 1);
 
         if (c.horiz) {
-            paintHoriz(self, p, c, r, idx, name, a, drives_view, &ebuf, scale);
-            continue;
+            paintHoriz(self, p, c, r, idx, name, a, drives_view, ebuf, scale);
+            return;
         }
 
         // ---- 缩略图 / 图标
@@ -164,7 +207,7 @@ pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
                 drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, .{ .kind = .thumb, .id = name, .dir = dir }, ix, iy, opacity);
             }
         }
-        if (!drawn) drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, self.iconAsk(self.list.name(idx), name, a, drives_view, &ebuf), ix, iy, opacity);
+        if (!drawn) drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf), ix, iy, opacity);
         if (!drawn) {
             // 还没取到：在图标框中央画小号矢量占位
             const cx = ix + c.icon / 2 - 8;
@@ -176,7 +219,7 @@ pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
         const t = iy + c.icon + text_gap;
         p.text(self.displayName(name, a), self.gfx.grid_text, .{ .left = r.left + 4, .top = t, .right = r.right - 4, .bottom = t + text_h }, if (a.HIDDEN) pal.text3 else pal.text);
     }
-}
+};
 
 /// 小图标 / 平铺：图标在左，文字在右。
 fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16, scale: f32) void {

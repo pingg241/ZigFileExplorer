@@ -250,6 +250,7 @@ pub fn fileTimeToLocal(ft: i64) ?SYSTEMTIME {
 // winnls.h
 pub const LOCALE_NAME_MAX_LENGTH = 85;
 pub extern "kernel32" fn GetUserDefaultLocaleName([*]u16, i32) callconv(.winapi) i32;
+pub extern "kernel32" fn GetLocaleInfoEx(?[*:0]const u16, u32, ?[*]u16, i32) callconv(.winapi) i32;
 
 /// CREATESTRUCTW 的第一个字段 lpCreateParams（winuser.h tagCREATESTRUCTW）。
 pub const CREATESTRUCTW_head = extern struct { lpCreateParams: ?*anyopaque };

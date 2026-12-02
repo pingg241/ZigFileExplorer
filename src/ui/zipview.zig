@@ -60,7 +60,7 @@ pub fn load(self: *App, zip_len: usize) !void {
     const in = inner(self);
     if (!z.hasDir(in)) self.setNotice("压缩包里没有这个文件夹", .{}, true);
     try z.listDir(self.gpa, in, &self.list);
-    try self.list.sort(self.gpa, self.sort_key, self.sort_dir);
+    try self.sortList();
     self.status = .{ .ok = .{ .elapsed_ns = self.zip_open_ns + App.nsSince(t1) } };
     self.zip_open_ns = 0;
     try self.resetSelection();

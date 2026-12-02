@@ -11,6 +11,7 @@
 const std = @import("std");
 const App = @import("App.zig");
 const grid = @import("grid.zig");
+const groupview = @import("groupview.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const win32 = @import("../platform/win/win32.zig");
 
@@ -126,7 +127,28 @@ fn update(self: *App) void {
     if (order.len == 0) return;
     const top = self.listTop();
     var last: ?u32 = null;
-    if (self.view == .details) {
+    if (groupview.active(self)) {
+        // 分组：只走框住的那些排，格子要和框有重叠（详细信息视图一行横跨整个宽度）
+        if (r.right < self.listLeft() or r.left > self.contentRight()) return;
+        const Ctx = struct {
+            self: *App,
+            r: d2d.RectF,
+            last: ?u32 = null,
+            fn f(c: *@This(), row: u32, pos: groupview.Pos) void {
+                const app = c.self;
+                if (app.view != .details) {
+                    const cr = grid.cellRect(app, row);
+                    if (c.r.right < cr.left + 2 or c.r.left > cr.right - 2 or c.r.bottom < cr.top + 2 or c.r.top > cr.bottom - 2) return;
+                }
+                _ = pos;
+                apply(app, app.list.order.items[row]);
+                c.last = row;
+            }
+        };
+        var ctx: Ctx = .{ .self = self, .r = r };
+        groupview.forRows(self, r.top - top + self.scroll, r.bottom - top + self.scroll, &ctx, Ctx.f);
+        last = ctx.last;
+    } else if (self.view == .details) {
         // 一行横跨整个列表宽度：只要框和列表在横向上有重叠，碰到的行都算
         if (r.right < self.listLeft() or r.left > self.contentRight()) return;
         const rh = App.row_height;

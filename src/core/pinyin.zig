@@ -63,6 +63,14 @@ fn letterBit(c: u8) u32 {
     return @as(u32, 1) << @intCast(c - 'A');
 }
 
+/// 汉字第一个读音的首字母（大写 A–Z），不是汉字或表里没有返回 null。按名称分组用。
+pub fn initial(c: u16) ?u8 {
+    var b: [8]u16 = undefined;
+    const r = readings(c, &b);
+    if (r.len == 0) return null;
+    return syllable(r[0])[0];
+}
+
 pub fn isHan(c: u16) bool {
     return primaryIndex(c) != null;
 }
@@ -183,6 +191,12 @@ test readings {
     try t.expectEqualStrings("CHONG", syllable(r[1]));
     try t.expectEqualStrings("LV", syllable(readings('绿', &b)[0]));
     try t.expectEqual(@as(usize, 0), readings('a', &b).len);
+}
+
+test initial {
+    try t.expectEqual(@as(?u8, 'W'), initial('我'));
+    try t.expectEqual(@as(?u8, 'Z'), initial('中'));
+    try t.expectEqual(@as(?u8, null), initial('a'));
 }
 
 test contains {

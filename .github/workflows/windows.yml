@@ -77,7 +77,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -646,6 +646,46 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait('^+6')
           Start-Sleep -Milliseconds 300
           "✓ 每个文件夹记住自己的视图"
+
+          # 分组：a.txt、c.txt 今天改的，b.txt 是 2020 年的。按名称排是 a、b、c；
+          # 命令面板“分组依据：修改日期”（fzyj xgrq）后是“今天”组 a、c，然后“很久以前”组 b
+          $gp = New-Item -ItemType Directory -Force (Join-Path $root 'grp')
+          foreach ($n in 'a.txt', 'b.txt', 'c.txt') { Set-Content -Path (Join-Path $gp.FullName $n) -Value 'x' }
+          (Get-Item (Join-Path $gp.FullName 'b.txt')).LastWriteTime = [datetime]'2020-06-01'
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($gp.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('fzyj xgrq')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 500
+          $order = @()
+          foreach ($k in '{HOME}', '{DOWN}', '{DOWN}') {
+            [System.Windows.Forms.SendKeys]::SendWait($k)
+            Start-Sleep -Milliseconds 200
+            Set-Clipboard -Value 'none'
+            [System.Windows.Forms.SendKeys]::SendWait('^+c')
+            Start-Sleep -Milliseconds 400
+            $order += Split-Path -Leaf ((Get-Clipboard -Raw).Trim().Trim('"'))
+          }
+          "按修改日期分组 → $($order -join ' ')"
+          Snap "e2e-group-details"
+          [System.Windows.Forms.SendKeys]::SendWait('^+3')
+          Start-Sleep -Milliseconds 600
+          Snap "e2e-group-icons"
+          [System.Windows.Forms.SendKeys]::SendWait('^+6')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('fzyj w')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 300
+          if (($order -join ',') -ne 'a.txt,c.txt,b.txt') { Snap "e2e-fail"; throw "按修改日期分组的顺序不对" }
+          "✓ 分组（按修改日期：今天 / 很久以前）"
 
           # 回收站视图：删两个文件到回收站 → 地址栏输入 shell:RecycleBinFolder → 右键“还原”一个、Delete 永久删除另一个
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')

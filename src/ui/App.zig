@@ -40,6 +40,7 @@ const binview = @import("binview.zig");
 const zipview = @import("zipview.zig");
 const marquee = @import("marquee.zig");
 const typename = @import("typename.zig");
+const groupview = @import("groupview.zig");
 const viewmem = @import("viewmem.zig");
 const quickpins = @import("quickpins.zig");
 const settings_mod = @import("settings.zig");
@@ -137,6 +138,8 @@ pub const Hit = union(enum) {
     preview,
     header: Column,
     row: u32,
+    /// 分组时的组标题（第几组）
+    group: u32,
     scrollbar,
     list_blank,
 };
@@ -268,6 +271,9 @@ zip: ?*ziparchive.Archive = null,
 dir_known: std.DynamicBitSetUnmanaged = .{},
 /// “大小”列显示文件夹大小（只在本机固定磁盘上算）
 folder_sizes: bool = true,
+/// 分组依据和分好的组（groupview.zig；跟着标签页走）
+group_by: core.groups.Key = .none,
+groups: std.ArrayList(core.groups.Group) = .empty,
 zip_open_ns: u64 = 0,
 /// 和资源管理器共用的显示设置（隐藏项、扩展名），见 settings.zig
 view_opts: settings_mod.Shell = .{},
@@ -406,6 +412,7 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
         if (viewmem.get(target)) |sv| {
             self.sort_key = sv.sort_key;
             self.sort_dir = sv.sort_dir;
+            self.group_by = sv.group;
             if (sv.view != self.view) {
                 self.view = sv.view;
                 grid.onViewChanged(self);
@@ -661,6 +668,7 @@ pub fn loadDrives(self: *App) !void {
         if (letter == 25) break;
     }
     try self.list.sort(self.gpa, .name, .asc);
+    groupview.compute(self);
     self.status = .idle;
     try self.resetSelection();
     self.applyAfterLoad();
@@ -690,6 +698,7 @@ fn onScanDone(self: *App, r: *loader_mod.Result) void {
         // 扫描期间用户可能改了排序方式
         if (r.sort_key != self.sort_key or r.sort_dir != self.sort_dir)
             self.list.sort(self.gpa, self.sort_key, self.sort_dir) catch {};
+        groupview.compute(self);
     }
     self.resetSelection() catch {};
     self.applyAfterLoad();
@@ -767,18 +776,31 @@ fn setSort(self: *App, key: entries.SortKey) void {
     self.resort();
 }
 
+/// 分组依据（资源管理器右键“分组依据”）。
+fn setGroup(self: *App, k: core.groups.Key) void {
+    self.group_by = k;
+    self.rememberView();
+    self.resort();
+}
+
 /// 记下这个文件夹的视图和排序（用户改了才调）。
 pub fn rememberView(self: *const App) void {
     if (self.path.items.len == 0 or binview.active(self) or self.zip != null) return;
-    viewmem.put(self.path.items, .{ .view = self.view, .sort_key = self.sort_key, .sort_dir = self.sort_dir });
+    viewmem.put(self.path.items, .{ .view = self.view, .sort_key = self.sort_key, .sort_dir = self.sort_dir, .group = self.group_by });
+}
+
+/// 按当前排序方式排序，再按分组依据分组。
+pub fn sortList(self: *App) Allocator.Error!void {
+    try self.list.sort(self.gpa, self.sort_key, self.sort_dir);
+    groupview.compute(self);
 }
 
 /// 按当前排序方式重排（焦点和范围起点跟着条目走）。
-fn resort(self: *App) void {
+pub fn resort(self: *App) void {
     // 选择按条目下标记录，不受排序影响；焦点和范围起点是“显示行”，要换算回去
     const focus_idx: ?u32 = if (self.focus) |row| self.rowIdx(row) else null;
     const anchor_idx: ?u32 = if (self.anchor) |row| self.rowIdx(row) else null;
-    self.list.sort(self.gpa, self.sort_key, self.sort_dir) catch return;
+    self.sortList() catch return;
     if (focus_idx) |want| self.focus = @intCast(std.mem.indexOfScalar(u32, self.list.order.items, want).?);
     if (anchor_idx) |want| self.anchor = @intCast(std.mem.indexOfScalar(u32, self.list.order.items, want).?);
     self.ensureVisible();
@@ -826,6 +848,18 @@ pub fn listTop(self: *const App) f32 {
 /// 一“行”有多高：详细信息视图是一行，图标视图是一排格子。
 fn lineH(self: *const App) f32 {
     return if (self.view == .details) row_h else grid.cell(self.view).h;
+}
+
+/// 列表内容的总高度（不分组时 = 排数 × 每排高）。
+fn contentHeight(self: *const App) f32 {
+    if (groupview.active(self)) return groupview.contentHeight(self);
+    return @as(f32, @floatFromInt(self.lineCount())) * self.lineH();
+}
+
+/// 第 `row` 行所在那一排的顶边（内容坐标：0 = 列表顶，不含滚动）。
+pub fn rowTop(self: *const App, row: u32) f32 {
+    if (groupview.active(self)) return groupview.rowPos(self, row).y;
+    return @as(f32, @floatFromInt(self.lineOf(row))) * self.lineH();
 }
 
 fn lineCount(self: *const App) u32 {
@@ -877,7 +911,7 @@ pub fn searchRect(self: *const App) d2d.RectF {
 }
 
 fn maxScroll(self: *const App) f32 {
-    return @max(0, @as(f32, @floatFromInt(self.lineCount())) * self.lineH() - self.listHeight());
+    return @max(0, self.contentHeight() - self.listHeight());
 }
 
 pub fn clampScroll(self: *App) void {
@@ -896,8 +930,10 @@ pub fn jumpTo(self: *App, y: f32) void {
 pub fn ensureVisible(self: *App) void {
     const row = self.focus orelse return self.clampScroll();
     const lh = self.lineH();
-    const y = @as(f32, @floatFromInt(self.lineOf(row))) * lh;
+    var y = self.rowTop(row);
     var t = self.scroll_target;
+    // 分组时每组第一排连同组标题一起露出来
+    if (groupview.active(self) and groupview.inFirstLine(self, row)) y -= groupview.header_h;
     if (y < t) t = y;
     if (y + lh > t + self.listHeight()) t = y + lh - self.listHeight();
     self.jumpTo(t);
@@ -906,7 +942,7 @@ pub fn ensureVisible(self: *App) void {
 /// 滚动条滑块的位置；内容不超过一屏时返回 null。
 fn thumbRect(self: *const App, wide: bool) ?d2d.RectF {
     const view_h = self.listHeight();
-    const content_h = @as(f32, @floatFromInt(self.lineCount())) * self.lineH();
+    const content_h = self.contentHeight();
     if (content_h <= view_h or view_h <= 0) return null;
     const inset: f32 = 3;
     const track_h = view_h - 2 * inset;
@@ -953,6 +989,16 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
     }
     if (y < self.listTop() + self.listHeight()) {
         if (x >= self.contentRight() and self.thumbRect(false) != null) return .scrollbar;
+        if (groupview.active(self)) {
+            switch (groupview.at(self, y - self.listTop() + self.scroll)) {
+                .header => |gi| return .{ .group = gi },
+                .blank => return .list_blank,
+                .line => |ln| {
+                    if (self.view != .details) return grid.hitLine(self, x, y, ln.first, ln.end);
+                    return .{ .row = ln.first };
+                },
+            }
+        }
         if (self.view != .details) return grid.hit(self, x, y);
         const row_f = (y - self.listTop() + self.scroll) / row_h;
         const row: u32 = @intFromFloat(@max(0, row_f));
@@ -984,6 +1030,15 @@ fn selectOnly(self: *App, row: u32) void {
     self.selected.set(self.rowIdx(row));
     self.focus = row;
     self.anchor = row;
+}
+
+/// 点组标题：选中这一组（按住 Ctrl 加到原有选择里），焦点放到组里第一项。
+fn selectGroup(self: *App, gi: u32, additive: bool) void {
+    if (!groupview.active(self) or gi >= self.groups.items.len) return;
+    const r = groupview.rows(self, gi);
+    self.selectRange(r.start, r.end - 1, additive);
+    self.focus = r.start;
+    self.anchor = r.start;
 }
 
 /// 选中 [a, b]（显示行，含两端）。`additive` = 按住 Ctrl，保留原有选择。
@@ -1032,6 +1087,19 @@ fn moveSel(self: *App, delta: i64) void {
     }
     self.ensureVisible();
     self.invalidate();
+}
+
+/// ↑ / ↓ 移动几行：详细信息视图一行，图标视图一排（分组时按位置找上 / 下一排的同一列）。
+fn verticalStep(self: *const App, down: bool) i64 {
+    if (self.view == .details) return if (down) 1 else -1;
+    if (groupview.active(self)) {
+        if (self.focus) |f| {
+            const t = groupview.verticalTarget(self, f, down) orelse return 0;
+            return @as(i64, t) - @as(i64, f);
+        }
+    }
+    const n: i64 = grid.cols(self);
+    return if (down) n else -n;
 }
 
 fn pageRows(self: *const App) i64 {
@@ -1124,8 +1192,8 @@ fn onKey(self: *App, vk: usize) !void {
             self.clearSelection();
             self.invalidate();
         },
-        win32.VK_UP => self.moveSel(if (self.view == .details) -1 else -@as(i64, grid.cols(self))),
-        win32.VK_DOWN => self.moveSel(if (self.view == .details) 1 else grid.cols(self)),
+        win32.VK_UP => self.moveSel(self.verticalStep(false)),
+        win32.VK_DOWN => self.moveSel(self.verticalStep(true)),
         win32.VK_LEFT => if (self.view != .details) self.moveSel(-1),
         win32.VK_RIGHT => if (self.view != .details) self.moveSel(1),
         win32.VK_PRIOR => self.moveSel(-self.pageRows()),
@@ -1270,6 +1338,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
             }
         },
         .list_blank => marquee.begin(self, x, y, keyDown(win32.VK_CONTROL), keyDown(win32.VK_SHIFT)),
+        .group => |gi| self.selectGroup(gi, keyDown(win32.VK_CONTROL)),
         .scrollbar => {
             const t = self.thumbRect(true).?;
             if (y >= t.top and y < t.bottom) {
@@ -1893,7 +1962,7 @@ fn onContextMenu(self: *App, lp: win32.LPARAM) void {
         // 键盘：菜单出现在焦点行下面
         var pt: win32.POINT = .{ .x = @intFromFloat(pad + icon_slot), .y = @intFromFloat(self.listTop() + row_h) };
         if (self.focus) |row| {
-            const y = if (self.view == .details) self.listTop() + (@as(f32, @floatFromInt(row)) + 1) * row_h - self.scroll else grid.nameRect(self, row).bottom;
+            const y = if (self.view == .details) self.listTop() + self.rowTop(row) + row_h - self.scroll else grid.nameRect(self, row).bottom;
             pt.y = @intFromFloat(std.math.clamp(y, self.listTop(), self.listTop() + self.listHeight()));
             if (self.view != .details) pt.x = @intFromFloat(grid.nameRect(self, row).left);
         }
@@ -2086,7 +2155,7 @@ fn beginRename(self: *App) void {
     // edit_name 存完整的名字（搜索结果里带文件夹部分），编辑框里只显示最后一段
     self.edit_name.clearRetainingCapacity();
     self.edit_name.appendSlice(self.gpa, full) catch return;
-    const y = self.listTop() + @as(f32, @floatFromInt(row)) * row_h - self.scroll;
+    const y = self.listTop() + self.rowTop(row) - self.scroll;
     const r: d2d.RectF = if (self.view != .details) grid.nameRect(self, row) else .{ .left = self.listLeft() + pad + icon_slot - 6, .top = y + 2, .right = self.nameRight() - 8, .bottom = y + row_h - 2 };
     const edit = self.createEdit(name, r, 255, true) orelse return;
     self.edit_kind = .rename;
@@ -2497,6 +2566,11 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .sort_modified => self.setSort(.modified),
         .sort_type => self.setSort(.type),
         .sort_size => self.setSort(.size),
+        .group_none => self.setGroup(.none),
+        .group_name => self.setGroup(.name),
+        .group_modified => self.setGroup(.modified),
+        .group_type => self.setGroup(.type),
+        .group_size => self.setGroup(.size),
         .toggle_folder_sizes => {
             self.folder_sizes = !self.folder_sizes;
             settings_mod.writeFolderSizes(self.folder_sizes);
@@ -2569,7 +2643,7 @@ fn onShellMaybeChanged(self: *App) void {
 /// 按当前隐藏规则重建显示顺序；被藏起来的项同时取消选中（不能对看不见的东西做操作）。
 fn refilter(self: *App) void {
     const focus_idx: ?u32 = if (self.focus) |row| (if (row < self.list.rows()) self.rowIdx(row) else null) else null;
-    self.list.sort(self.gpa, self.sort_key, self.sort_dir) catch return;
+    self.sortList() catch return;
     const vis = entries.getVisibility();
     const attrs = self.list.items.items(.attrs);
     for (attrs, 0..) |a, i| {
@@ -3345,21 +3419,63 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
 
     if (self.view != .details) return grid.paint(self, p, hit);
 
+    const s = self.list.items.slice();
+    var ctx: DetailRows = .{
+        .self = self,
+        .p = p,
+        .hit = hit,
+        .top = top,
+        .nr = nr,
+        .cr = cr,
+        .lx = lx,
+        .attrs = s.items(.attrs),
+        .sizes = s.items(.size),
+        .mtimes = s.items(.mtime),
+        .drives_view = self.path.items.len == 0,
+    };
+    if (groupview.active(self)) return groupview.paint(self, p, hit, &ctx, DetailRows.atPos);
     const first: u32 = @intFromFloat(@floor(self.scroll / row_h));
     const visible: u32 = @intFromFloat(@ceil(view_h / row_h) + 1);
     const last = @min(n, first +| visible);
-    const s = self.list.items.slice();
-    const attrs = s.items(.attrs);
-    const sizes = s.items(.size);
-    const mtimes = s.items(.mtime);
-    const drives_view = self.path.items.len == 0;
-    var tbuf: [40]u16 = undefined;
-    var ebuf: [core.filetype.icon_ext_max]u16 = undefined;
-
     var row = first;
-    while (row < last) : (row += 1) {
+    while (row < last) : (row += 1) ctx.draw(row, top + @as(f32, @floatFromInt(row)) * row_h - self.scroll);
+}
+
+/// 详细信息视图的一行（不分组时按行号排，分组时由 groupview 给出位置）。
+const DetailRows = struct {
+    self: *App,
+    p: Painter,
+    hit: Hit,
+    top: f32,
+    nr: f32,
+    cr: f32,
+    lx: f32,
+    attrs: []const entries.Attributes,
+    sizes: []const u64,
+    mtimes: []const i64,
+    drives_view: bool,
+    tbuf: [40]u16 = undefined,
+    ebuf: [core.filetype.icon_ext_max]u16 = undefined,
+
+    fn atPos(ctx: *DetailRows, row: u32, pos: groupview.Pos) void {
+        ctx.draw(row, ctx.top + pos.y - ctx.self.scroll);
+    }
+
+    fn draw(ctx: *DetailRows, row: u32, y: f32) void {
+        const self = ctx.self;
+        const p = ctx.p;
+        const pal = self.pal;
+        const hit = ctx.hit;
+        const nr = ctx.nr;
+        const cr = ctx.cr;
+        const lx = ctx.lx;
+        const attrs = ctx.attrs;
+        const sizes = ctx.sizes;
+        const mtimes = ctx.mtimes;
+        const drives_view = ctx.drives_view;
+        const tbuf = &ctx.tbuf;
+        const ebuf = &ctx.ebuf;
         const idx = self.list.order.items[row];
-        const y = top + @as(f32, @floatFromInt(row)) * row_h - self.scroll;
         const a = attrs[idx];
         const name = self.list.baseName(idx);
         const folder = self.list.folder(idx);
@@ -3386,7 +3502,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         // ---- 图标：系统图标（后台取、按扩展名缓存），还没取到时画矢量占位
         const ix = lx + pad;
         const iy = y + row_h / 2;
-        const sys_icon = self.drawSystemIcon(p, self.iconAsk(self.list.name(idx), name, a, drives_view, &ebuf), ix, iy, if (a.HIDDEN) 0.5 else 1);
+        const sys_icon = self.drawSystemIcon(p, self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf), ix, iy, if (a.HIDDEN) 0.5 else 1);
         if (sys_icon) {} else if (drives_view) {
             drawDriveIcon(p, pal, ix, iy);
         } else if (a.DIRECTORY) {
@@ -3415,7 +3531,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         }
         if (mtimes[idx] != 0) {
             if (localDateTime(mtimes[idx])) |dt| {
-                p.text(core.format.dateTime(&tbuf, dt), self.gfx.text, .{ .left = nr + pad, .top = y, .right = nr + col_date_w - 8, .bottom = y + row_h }, pal.text2);
+                p.text(core.format.dateTime(tbuf, dt), self.gfx.text, .{ .left = nr + pad, .top = y, .right = nr + col_date_w - 8, .bottom = y + row_h }, pal.text2);
             }
         }
         const tl = nr + col_date_w;
@@ -3426,10 +3542,10 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         } else self.type_names.get(name, a.DIRECTORY);
         p.text(type_text, self.gfx.text, .{ .left = tl + pad, .top = y, .right = tl + col_type_w - 8, .bottom = y + row_h }, pal.text2);
         if (!a.DIRECTORY or self.dirSizeKnown(idx)) {
-            p.text(core.format.sizeColumn(&tbuf, sizes[idx]), self.gfx.text_right, .{ .left = tl + col_type_w, .top = y, .right = cr - pad, .bottom = y + row_h }, pal.text2);
+            p.text(core.format.sizeColumn(tbuf, sizes[idx]), self.gfx.text_right, .{ .left = tl + col_type_w, .top = y, .right = cr - pad, .bottom = y + row_h }, pal.text2);
         }
     }
-}
+};
 
 pub fn paintScrollbar(self: *App, p: Painter, hit: Hit) void {
     const active = hit == .scrollbar or self.drag_grab != null;

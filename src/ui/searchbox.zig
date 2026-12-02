@@ -311,7 +311,7 @@ pub fn onDone(self: *App, job: *Job) void {
     _ = win32.KillTimer(self.hwnd, timer_progress);
     // 选中按条目下标记录，排序不影响；焦点是显示行，换算一下
     const focus_idx: ?u32 = if (self.focus) |row| self.list.order.items[row] else null;
-    self.list.sort(self.gpa, self.sort_key, self.sort_dir) catch {};
+    self.sortList() catch {};
     if (focus_idx) |want| self.focus = @intCast(std.mem.indexOfScalar(u32, self.list.order.items, want) orelse 0);
     self.anchor = self.focus;
     self.status = .idle;
