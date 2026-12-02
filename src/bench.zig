@@ -34,6 +34,7 @@ const zipcreate = @import("platform/win/zipcreate.zig");
 const typename = @import("ui/typename.zig");
 const foldersize = @import("platform/win/foldersize.zig");
 const contentsearch = @import("platform/win/contentsearch.zig");
+const netshare = @import("platform/win/netshare.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -108,6 +109,7 @@ pub fn main(init: std.process.Init) !void {
     try benchTypeNames(gpa);
     try benchFolderSizes(gpa);
     try benchContent(gpa, base_z);
+    try benchShares(gpa);
 }
 
 fn windowsBuild() u32 {
@@ -2814,5 +2816,69 @@ fn benchContent(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         try out.print("| FindFirstFileExW 递归 + 每个文件 CreateFileW / ReadFile，单线程 | {d:.0} ms | {d} | {d:.2}× |\n", .{ best, hits, best / zfe_ms });
     }
     try out.print("\n两轮取好的一轮（文件已在缓存里）。这一节只和 Win32 的常规写法对比（资源管理器搜内容走 Windows Search）。\n", .{});
+    try out.flush();
+}
+
+// ---------------------------------------------------------------- 19. 列出 \\server 上的共享
+
+fn benchShares(gpa: std.mem.Allocator) !void {
+    const server = L("\\\\localhost");
+    try out.print("\n### 19. 打开 \\\\localhost：列出这台计算机上的共享文件夹\n\n", .{});
+    try out.print("| 做法 | 耗时 | 项数 | 相对 zfe |\n|---|---:|---:|---:|\n", .{});
+    try out.flush();
+    const rounds = 10;
+    var zfe_ms: f64 = 0;
+    {
+        var best: f64 = std.math.inf(f64);
+        var count: usize = 0;
+        var code: u32 = 0;
+        var failed = false;
+        for (0..rounds + 1) |r| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            var shares: std.ArrayList(netshare.Share) = .empty;
+            const t0 = qpc();
+            netshare.list(arena.allocator(), server, &shares, &code) catch {
+                failed = true;
+                break;
+            };
+            const ms = msSince(t0);
+            if (r > 0) best = @min(best, ms); // 第一轮只预热
+            count = shares.items.len;
+        }
+        if (failed) {
+            try out.print("| **NetShareEnum 级别 1（zfe）** | 失败（错误 {d}） | | |\n", .{code});
+            zfe_ms = 0;
+        } else {
+            zfe_ms = best;
+            try out.print("| **NetShareEnum 级别 1（zfe）** | {d:.2} ms | {d} | 1.00× |\n", .{ best, count });
+        }
+        try out.flush();
+    }
+    {
+        var best: f64 = std.math.inf(f64);
+        var count: usize = 0;
+        var err: ?anyerror = null;
+        for (0..rounds + 1) |r| {
+            var list: core.entries.List = .{};
+            defer list.deinit(gpa);
+            const t0 = qpc();
+            enumShell(gpa, server, &list) catch |e| {
+                err = e;
+                break;
+            };
+            const ms = msSince(t0);
+            if (r > 0) best = @min(best, ms);
+            count = list.len();
+        }
+        if (err) |e| {
+            try out.print("| IShellFolder::EnumObjects（资源管理器） | 失败（{t}） | | |\n", .{e});
+        } else if (zfe_ms > 0) {
+            try out.print("| IShellFolder::EnumObjects（资源管理器） | {d:.2} ms | {d} | {d:.1}× |\n", .{ best, count, best / zfe_ms });
+        } else {
+            try out.print("| IShellFolder::EnumObjects（资源管理器） | {d:.2} ms | {d} | |\n", .{ best, count });
+        }
+    }
+    try out.print("\n各 {d} 轮取最快（第一轮预热不计）。zfe 的项数含 C$、ADMIN$ 这类管理共享（列表里标成隐藏项）；Shell 只给普通共享，只取名字。\n", .{rounds});
     try out.flush();
 }

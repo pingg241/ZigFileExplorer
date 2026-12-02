@@ -77,7 +77,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -686,6 +686,43 @@ jobs:
           Start-Sleep -Milliseconds 300
           if (($order -join ',') -ne 'a.txt,c.txt,b.txt') { Snap "e2e-fail"; throw "按修改日期分组的顺序不对" }
           "✓ 分组（按修改日期：今天 / 很久以前）"
+
+          # 网络共享：把 grp 共享成 zfeshare → 地址栏输入 \\localhost 列出共享 → 键入选中 zfeshare →
+          # Enter 进去（第一项是 a.txt）→ Alt+↑ 回到 \\localhost，选中的还是 zfeshare
+          New-SmbShare -Name zfeshare -Path $gp.FullName -ReadAccess Everyone | Out-Null
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('\\localhost{ENTER}')
+          Start-Sleep -Milliseconds 2500
+          Snap "e2e-net-shares"
+          [System.Windows.Forms.SendKeys]::SendWait('zfeshare')
+          Start-Sleep -Milliseconds 300
+          Set-Clipboard -Value 'none'
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          Start-Sleep -Milliseconds 400
+          $sel = (Get-Clipboard -Raw).Trim().Trim('"')
+          "\\localhost 里键入 zfeshare → $sel"
+          if ($sel -ne '\\localhost\zfeshare') { Snap "e2e-fail"; throw "\\localhost 没有列出 zfeshare" }
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 1500
+          [System.Windows.Forms.SendKeys]::SendWait('{HOME}')
+          Start-Sleep -Milliseconds 200
+          Set-Clipboard -Value 'none'
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          Start-Sleep -Milliseconds 400
+          $inner = (Get-Clipboard -Raw).Trim().Trim('"')
+          "进入共享后第一项 → $inner"
+          if ($inner -ne '\\localhost\zfeshare\a.txt') { Snap "e2e-fail"; throw "没有进入 \\localhost\zfeshare" }
+          [System.Windows.Forms.SendKeys]::SendWait('%{UP}')
+          Start-Sleep -Milliseconds 2000
+          Set-Clipboard -Value 'none'
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          Start-Sleep -Milliseconds 400
+          $back = (Get-Clipboard -Raw).Trim().Trim('"')
+          "Alt+↑ 回到服务器后选中 → $back"
+          Remove-SmbShare -Name zfeshare -Force
+          if ($back -ne '\\localhost\zfeshare') { Snap "e2e-fail"; throw "从共享向上没有回到 \\localhost 并选中它" }
+          "✓ 网络共享（\\localhost 列出共享、进入、向上回到服务器）"
 
           # 回收站视图：删两个文件到回收站 → 地址栏输入 shell:RecycleBinFolder → 右键“还原”一个、Delete 永久删除另一个
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')

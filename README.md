@@ -38,6 +38,9 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   Shell 右键菜单、属性；目录变化自动刷新
 - **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级、新窗口；
   导航窗格显示快速访问里固定的文件夹，“固定到快速访问”/“取消固定”和资源管理器共用同一份列表（后台读，不拖慢启动）
+- **网络共享**：地址栏输入 `\\服务器` 列出它上面的共享文件夹（后台线程调 NetShareEnum，服务器不在线不卡界面，基准第 19 节和 Shell 对比），
+  双击进去；在 `\\服务器\共享` 按“上一级”回到服务器并选中刚才的共享；地址栏的 `\\服务器` 单独一段可点；
+  C$、ADMIN$ 这类管理共享当隐藏项（显示隐藏项时才看到）；命令面板“映射网络驱动器”/“断开网络驱动器的连接”打开系统对话框
 - **压缩包**：双击 .zip 或在地址栏输入 `…\a.zip\子文件夹` 像文件夹一样浏览（映射文件、直接读中央目录，不解压），
   双击文件解压到临时文件夹打开，右键“解压到…”/“全部解压”多线程解压到旁边的同名文件夹（基准第 14 节和系统的 zip 文件夹对比）；
   命令面板“压缩为 ZIP 文件”把选中项多线程 deflate 成一个 zip（UTF-8 文件名、保留修改时间，超过 4 GiB 自动用 ZIP64，基准第 15 节）
@@ -114,6 +117,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
   zipcreate.zig    新建 zip：多个线程各自压缩，按预留的偏移直接写进同一个文件
   foldersize.zig   文件夹大小：所有子文件夹的目录放进同一个任务栈多线程枚举，每个子文件夹算完就通知界面
   propgroups.zig   读系统属性 System.Size 的分组档位（PSGetPropertyDescription）
+  netshare.zig     列出服务器上的共享（NetShareEnum），映射 / 断开网络驱动器对话框
   contentsearch.zig 搜文件内容：相对父目录句柄打开文件，256 KiB 分块读，跳过媒体 / 压缩包 / 可执行文件
   quickaccess.zig  快速访问（读 Shell 的快速访问文件夹，pintohome / unpinfromhome）
   dragdrop.zig     拖出（SHDoDragDrop）和放置目标（转给目标文件夹的 Shell 放置目标）
@@ -122,6 +126,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
 src/ui/
   App.zig          窗口、输入、绘制
   binview.zig      回收站视图
+  netview.zig      `\\服务器` 视图：后台取共享列表
   palette.zig      命令面板
   zipview.zig      压缩包视图
   settings.zig     显示设置（隐藏项、扩展名，与资源管理器共用）和主题

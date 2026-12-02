@@ -40,6 +40,20 @@ pub fn kind(p: []const u16) ?Kind {
     return null;
 }
 
+/// `\\server`（可带一个结尾反斜杠）：只有服务器名、还没到共享，返回服务器名的长度（含前导 `\\`），否则 null。
+/// 这种路径不是文件系统路径（`kind` 返回 null），由界面列出服务器上的共享。
+/// `\\?\`、`\\.\` 这类设备前缀不算。
+pub fn server(p: []const u16) ?usize {
+    if (p.len < 3 or !isSep(p[0]) or !isSep(p[1])) return null;
+    var end = p.len;
+    if (isSep(p[end - 1])) end -= 1;
+    if (end <= 2) return null;
+    const name = p[2..end];
+    if (std.mem.indexOfAny(u16, name, &.{ '\\', '/' }) != null) return null;
+    if (name.len == 1 and (name[0] == '?' or name[0] == '.')) return null;
+    return end;
+}
+
 /// 把规范化的 Win32 路径写成 NT 路径（`\??\C:\x` 或 `\??\UNC\server\share\x`）。
 pub fn toNt(buf: []u16, p: []const u16) Error![]u16 {
     const k = kind(p) orelse return error.NotAbsolute;
@@ -125,17 +139,22 @@ pub const CrumbIter = struct {
         const p = it.p;
         if (!it.started) {
             it.started = true;
-            const k = kind(p) orelse return null;
+            const k = kind(p) orelse {
+                // `\\srv`：一段，点它列出共享
+                const n = server(p) orelse return null;
+                it.i = p.len;
+                return .{ .label_start = 0, .label_end = n, .prefix_end = n };
+            };
             switch (k) {
                 .drive_root, .drive => {
                     it.i = 3;
                     return .{ .label_start = 0, .label_end = 2, .prefix_end = 3 };
                 },
                 .unc_root, .unc => {
+                    // `\\srv` 单独一段（点它列出共享），共享名和下面的文件夹各一段
                     const srv_end = 2 + std.mem.indexOfAny(u16, p[2..], &.{ '\\', '/' }).?;
-                    const share_end = if (std.mem.indexOfAny(u16, p[srv_end + 1 ..], &.{ '\\', '/' })) |e| srv_end + 1 + e else p.len;
-                    it.i = share_end;
-                    return .{ .label_start = 0, .label_end = share_end, .prefix_end = share_end };
+                    it.i = srv_end;
+                    return .{ .label_start = 0, .label_end = srv_end, .prefix_end = srv_end };
                 },
             }
         }
@@ -166,6 +185,15 @@ test "kind" {
     try t.expect(kind(L("relative\\x")) == null);
     try t.expect(kind(L("C:")) == null);
     try t.expect(kind(L("\\\\srv")) == null);
+}
+
+test "server" {
+    try t.expectEqual(@as(?usize, 5), server(L("\\\\srv")));
+    try t.expectEqual(@as(?usize, 5), server(L("\\\\srv\\")));
+    try t.expectEqual(@as(?usize, null), server(L("\\\\srv\\share")));
+    try t.expectEqual(@as(?usize, null), server(L("\\\\")));
+    try t.expectEqual(@as(?usize, null), server(L("\\\\?\\")));
+    try t.expectEqual(@as(?usize, null), server(L("C:\\")));
 }
 
 test "toNt" {
@@ -205,8 +233,9 @@ test "crumbs" {
     const cases = .{
         .{ L("C:\\"), &[_][]const u16{L("C:")}, &[_][]const u16{L("C:\\")} },
         .{ L("C:\\Users\\me"), &[_][]const u16{ L("C:"), L("Users"), L("me") }, &[_][]const u16{ L("C:\\"), L("C:\\Users"), L("C:\\Users\\me") } },
-        .{ L("\\\\srv\\share"), &[_][]const u16{L("\\\\srv\\share")}, &[_][]const u16{L("\\\\srv\\share")} },
-        .{ L("\\\\srv\\share\\x\\y"), &[_][]const u16{ L("\\\\srv\\share"), L("x"), L("y") }, &[_][]const u16{ L("\\\\srv\\share"), L("\\\\srv\\share\\x"), L("\\\\srv\\share\\x\\y") } },
+        .{ L("\\\\srv"), &[_][]const u16{L("\\\\srv")}, &[_][]const u16{L("\\\\srv")} },
+        .{ L("\\\\srv\\share"), &[_][]const u16{ L("\\\\srv"), L("share") }, &[_][]const u16{ L("\\\\srv"), L("\\\\srv\\share") } },
+        .{ L("\\\\srv\\share\\x\\y"), &[_][]const u16{ L("\\\\srv"), L("share"), L("x"), L("y") }, &[_][]const u16{ L("\\\\srv"), L("\\\\srv\\share"), L("\\\\srv\\share\\x"), L("\\\\srv\\share\\x\\y") } },
     };
     inline for (cases) |c| {
         var it = crumbs(c[0]);

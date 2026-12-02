@@ -353,6 +353,12 @@ pub fn commit(self: *App, raw: []u16) void {
     // %环境变量%
     const n_exp = win32.ExpandEnvironmentStringsW(zs, exp.ptr, n_max);
     const expanded: []const u16 = if (n_exp > 0 and n_exp <= n_max) exp[0 .. n_exp - 1] else zs;
+    // `\\server`：列出这台计算机上的共享（netview.zig）
+    if (core.path.server(expanded) != null) {
+        const srv = full_buf[0..expanded.len];
+        for (srv, expanded) |*d, c| d.* = if (c == '/') '\\' else c;
+        return self.navigate(srv, .push) catch |e| self.report(e);
+    }
 
     var full: []u16 = &.{};
     const drive_only = expanded.len == 2 and expanded[1] == ':' and std.ascii.isAlphabetic(@truncate(expanded[0]));

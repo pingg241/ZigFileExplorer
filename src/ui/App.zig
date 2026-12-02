@@ -37,6 +37,7 @@ const palette_mod = @import("palette.zig");
 const recycle = @import("../platform/win/recycle.zig");
 const dragdrop = @import("../platform/win/dragdrop.zig");
 const binview = @import("binview.zig");
+const netview = @import("netview.zig");
 const zipview = @import("zipview.zig");
 const marquee = @import("marquee.zig");
 const typename = @import("typename.zig");
@@ -368,7 +369,8 @@ const HistoryMode = enum { push, no_history, silent };
 
 pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
     // “shell:RecycleBinFolder” 等写法统一成回收站自己的路径
-    const target = if (binview.isBinPath(target_in)) binview.path else target_in;
+    // `\\server\` 统一成 `\\server`（列出共享，见 netview.zig）
+    const target = if (binview.isBinPath(target_in)) binview.path else netview.normalize(target_in) orelse target_in;
     if (mode != .silent and !self.split.other_in) {
         searchbox.reset(self);
         self.endRename(false);
@@ -395,6 +397,13 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
         self.stopWatcher();
         zipview.close(self);
         if (target.len == 0) try self.loadDrives() else try binview.load(self);
+        return;
+    }
+    if (netview.active(self)) {
+        self.loader.invalidate();
+        self.stopWatcher();
+        zipview.close(self);
+        try netview.load(self);
         return;
     }
     // 压缩包里面（`…\a.zip\…`）：自己读，不扫目录、不监视
@@ -542,7 +551,14 @@ fn goUp(self: *App) !void {
     try self.select_after_load.appendSlice(self.gpa, if (core.path.parent(cur) == null) cur[0..2] else cur[name_start..]);
 
     var buf: [core.path.max_len]u16 = undefined;
-    const up = core.path.parent(cur) orelse &[_]u16{};
+    // `\\srv\share` 的上一级是 `\\srv`（列出共享），选中刚才的共享
+    const up: []const u16 = core.path.parent(cur) orelse if (core.path.kind(cur) == .unc_root) blk: {
+        const trimmed = std.mem.trimEnd(u16, cur, &.{ '\\', '/' });
+        const sep = 2 + (std.mem.indexOfAny(u16, trimmed[2..], &.{ '\\', '/' }) orelse unreachable);
+        self.select_after_load.clearRetainingCapacity();
+        try self.select_after_load.appendSlice(self.gpa, trimmed[sep + 1 ..]);
+        break :blk trimmed[0..sep];
+    } else &[_]u16{};
     @memcpy(buf[0..up.len], up);
     try self.navigate(buf[0..up.len], .push);
 }
@@ -1551,7 +1567,7 @@ pub fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
     if (binview.active(self) and !std.mem.eql(u8, verb, "properties")) return;
     if (zipview.active(self)) return zipview.readOnly(self);
     // 驱动器视图里只允许“复制”和“属性”，不对整个盘执行删除 / 剪切
-    if (self.path.items.len == 0 and !(std.mem.eql(u8, verb, "copy") or std.mem.eql(u8, verb, "properties"))) return;
+    if ((self.path.items.len == 0 or netview.active(self)) and !(std.mem.eql(u8, verb, "copy") or std.mem.eql(u8, verb, "properties"))) return;
     self.endRename(true);
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
@@ -1567,7 +1583,7 @@ pub fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
 ///   * 其余情况（剪切 / 移动、有冲突需要询问、粘贴到来源文件夹生成“副本”、剪贴板里不是文件、
 ///     复制进自己的子文件夹）：交给 Shell 的 paste 动词，冲突对话框、进度窗口、撤销都由系统处理。
 fn pasteHere(self: *App) void {
-    if (self.path.items.len == 0) return;
+    if (self.path.items.len == 0 or netview.active(self)) return;
     if (zipview.active(self)) return zipview.readOnly(self);
     self.endRename(true);
     if (self.tryFastPaste()) return;
@@ -1666,8 +1682,8 @@ fn transferToOther(self: *App, move: bool) void {
     const verb: []const u8 = if (move) "移动" else "复制";
     const o = self.split.other orelse return self.setNotice("先打开双栏（Ctrl+\\）", .{}, false);
     const dst = o.state.path.items;
-    if (dst.len == 0 or o.state.zip != null or std.mem.eql(u16, dst, binview.path)) return self.setNotice("另一栏不是一个普通文件夹，没法{s}过去", .{verb}, true);
-    if (zipview.active(self) or binview.active(self) or self.path.items.len == 0) return self.setNotice("这里的项目没法直接{s}", .{verb}, true);
+    if (dst.len == 0 or o.state.zip != null or std.mem.eql(u16, dst, binview.path) or core.path.server(dst) != null) return self.setNotice("另一栏不是一个普通文件夹，没法{s}过去", .{verb}, true);
+    if (zipview.active(self) or binview.active(self) or netview.active(self) or self.path.items.len == 0) return self.setNotice("这里的项目没法直接{s}", .{verb}, true);
     if (self.selected.count() == 0) return;
     self.endRename(true);
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
@@ -2015,7 +2031,7 @@ const DeleteJob = struct {
 };
 
 fn deletePermanently(self: *App) void {
-    if (self.path.items.len == 0) return;
+    if (self.path.items.len == 0 or netview.active(self)) return;
     if (binview.active(self)) return binview.deleteSelection(self);
     if (zipview.active(self)) return zipview.readOnly(self);
     const count = self.selected.count();
@@ -2094,7 +2110,7 @@ fn onDeleteDone(self: *App, job: *DeleteJob) void {
 // ---- 新建文件夹（Ctrl+Shift+N）
 
 fn newFolder(self: *App) void {
-    if (self.path.items.len == 0 or binview.active(self)) return;
+    if (self.path.items.len == 0 or binview.active(self) or netview.active(self)) return;
     if (zipview.active(self)) return zipview.readOnly(self);
     self.endRename(true);
     var buf: [core.path.max_len + 1]u16 = undefined;
@@ -2130,7 +2146,7 @@ fn newFolder(self: *App) void {
 // ---- 原地重命名（F2）
 
 fn beginRename(self: *App) void {
-    if (self.path.items.len == 0 or self.edit != null or binview.active(self)) return;
+    if (self.path.items.len == 0 or self.edit != null or binview.active(self) or netview.active(self)) return;
     if (zipview.active(self)) return zipview.readOnly(self);
     const row = self.focus orelse return;
     const idx = self.rowIdx(row);
@@ -2336,7 +2352,7 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
                 return p;
             }
         },
-        .list_blank => if (self.path.items.len == 0 or binview.active(self) or zipview.active(self)) return null,
+        .list_blank => if (self.path.items.len == 0 or binview.active(self) or zipview.active(self) or netview.active(self)) return null,
         // 导航窗格：放到文件夹 / 驱动器上，放到“回收站”上就是删除到回收站（交给回收站自己的放置目标）
         .nav_row => |i| {
             const n = self.nav.nodes.items[i];
@@ -2490,7 +2506,7 @@ fn recordRename(self: *App, from_full: []const u16, to_full: []const u16) void {
 
 /// Delete：删到回收站（可以 Ctrl+Z 还原）。按用户在回收站属性里的设置决定要不要确认框。
 fn recycleSelection(self: *App) void {
-    if (self.selected.count() == 0 or self.path.items.len == 0) return;
+    if (self.selected.count() == 0 or self.path.items.len == 0 or netview.active(self)) return;
     if (binview.active(self)) return binview.deleteSelection(self);
     if (zipview.active(self)) return zipview.readOnly(self);
     self.endRename(true);
@@ -2571,6 +2587,8 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .group_modified => self.setGroup(.modified),
         .group_type => self.setGroup(.type),
         .group_size => self.setGroup(.size),
+        .map_drive => netview.mapDrive(self),
+        .disconnect_drive => netview.disconnectDrive(self),
         .toggle_folder_sizes => {
             self.folder_sizes = !self.folder_sizes;
             settings_mod.writeFolderSizes(self.folder_sizes);
@@ -2704,7 +2722,7 @@ fn copyPath(self: *App) void {
 
 /// 在当前文件夹打开终端：优先 Windows Terminal（wt.exe -d），没有就开 PowerShell。
 fn openTerminal(self: *App) void {
-    if (self.path.items.len == 0 or binview.active(self) or self.path.items.len > core.path.max_len) return;
+    if (self.path.items.len == 0 or binview.active(self) or netview.active(self) or self.path.items.len > core.path.max_len) return;
     var dir: [core.path.max_len + 1]u16 = undefined;
     @memcpy(dir[0..self.path.items.len], self.path.items);
     dir[self.path.items.len] = 0;
@@ -2953,6 +2971,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         win32.WM_ACTIVATEAPP => {
             if (wp != 0) quickpins.refresh(self, false); // 可能在资源管理器里改过固定项
+        },
+        netview.WM_NET_DONE => {
+            netview.onDone(self, lp);
+            return 0;
         },
         zipview.WM_ZIP_DONE => {
             zipview.onCompressDone(self, @ptrFromInt(@as(usize, @bitCast(lp))));
@@ -3410,7 +3432,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         else switch (self.status) {
             .loading => L("正在读取…"),
             .failed => |e| errorText(e),
-            .ok => if (binview.active(self)) L("回收站是空的") else L("此文件夹为空"),
+            .ok => if (binview.active(self)) L("回收站是空的") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
             .idle => null,
         };
         if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = pr, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);

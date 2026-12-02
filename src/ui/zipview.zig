@@ -161,7 +161,7 @@ const Job = struct {
 /// “压缩为 ZIP 文件”：把选中项压成当前文件夹里的 `<焦点项的名字>.zip`（重名时加“ (2)”），后台多线程压缩，
 /// 完成后选中新的 zip。
 pub fn compressSelection(self: *App) void {
-    if (self.path.items.len == 0 or active(self) or @import("binview.zig").active(self)) return self.setNotice("这里的项目没法压缩", .{}, true);
+    if (self.path.items.len == 0 or active(self) or @import("binview.zig").active(self) or @import("netview.zig").active(self)) return self.setNotice("这里的项目没法压缩", .{}, true);
     if (self.selected.count() == 0) return;
     const gpa = self.gpa;
     const job = gpa.create(Job) catch return;
