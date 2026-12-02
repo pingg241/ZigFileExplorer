@@ -44,6 +44,12 @@ pub const Cmd = enum {
     terminal,
     new_window,
     extract_all,
+    toggle_hidden,
+    toggle_protected,
+    toggle_ext,
+    theme_system,
+    theme_light,
+    theme_dark,
 };
 
 const Info = struct { label: []const u16, keys: []const u16, alias: []const u16 };
@@ -83,6 +89,12 @@ pub fn info(c: Cmd) Info {
         .terminal => .{ .label = L("在终端中打开"), .keys = L(""), .alias = L("open in terminal powershell cmd") },
         .new_window => .{ .label = L("新建窗口"), .keys = L("Ctrl+N"), .alias = L("new window") },
         .extract_all => .{ .label = L("全部解压"), .keys = L(""), .alias = L("extract all unzip") },
+        .toggle_hidden => .{ .label = L("显示/隐藏：隐藏的项目"), .keys = L("Ctrl+H"), .alias = L("show hidden items files") },
+        .toggle_protected => .{ .label = L("显示/隐藏：受保护的操作系统文件"), .keys = L(""), .alias = L("show protected operating system files super hidden") },
+        .toggle_ext => .{ .label = L("显示/隐藏：文件扩展名"), .keys = L(""), .alias = L("show file name extensions") },
+        .theme_system => .{ .label = L("主题：跟随系统"), .keys = L(""), .alias = L("theme system default") },
+        .theme_light => .{ .label = L("主题：浅色"), .keys = L(""), .alias = L("theme light mode") },
+        .theme_dark => .{ .label = L("主题：深色"), .keys = L(""), .alias = L("theme dark mode") },
     };
 }
 

@@ -38,6 +38,7 @@ const recycle = @import("../platform/win/recycle.zig");
 const dragdrop = @import("../platform/win/dragdrop.zig");
 const binview = @import("binview.zig");
 const zipview = @import("zipview.zig");
+const settings_mod = @import("settings.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 
 const entries = core.entries;
@@ -252,6 +253,10 @@ bin_items: binview.Items = .empty,
 /// 当前打开的压缩包（zipview.zig）
 zip: ?*ziparchive.Archive = null,
 zip_open_ns: u64 = 0,
+/// 和资源管理器共用的显示设置（隐藏项、扩展名），见 settings.zig
+view_opts: settings_mod.Shell = .{},
+ext_cache: settings_mod.ExtCache = .{},
+theme_mode: settings_mod.ThemeMode = .system,
 
 typeahead: [64]u16 = undefined,
 typeahead_len: usize = 0,
@@ -261,6 +266,10 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     const self = try gpa.create(App);
     errdefer gpa.destroy(self);
     self.* = .{ .gpa = gpa, .pal = theme.current() };
+    self.theme_mode = settings_mod.readTheme();
+    self.pal = self.wantPalette();
+    self.view_opts = settings_mod.readShell();
+    entries.setVisibility(self.view_opts.visibility());
     self.gfx = try Gfx.init();
     errdefer self.gfx.deinit();
     try self.nav.init(gpa);
@@ -618,7 +627,7 @@ pub fn resetSelection(self: *App) !void {
         return e;
     };
     self.selected.unsetAll();
-    self.focus = if (self.list.len() > 0) 0 else null;
+    self.focus = if (self.list.rows() > 0) 0 else null;
     self.anchor = self.focus;
 }
 
@@ -645,8 +654,7 @@ pub fn applyAfterLoad(self: *App) void {
             var set: std.HashMapUnmanaged([]const u16, void, NameCtx, 80) = .empty;
             defer set.deinit(self.gpa);
             for (self.keep_selected.items) |n| set.put(self.gpa, n, {}) catch break;
-            var i: u32 = 0;
-            while (i < self.list.len()) : (i += 1) {
+            for (self.list.order.items) |i| {
                 if (set.contains(self.list.name(i))) self.selected.set(i);
             }
         }
@@ -700,8 +708,16 @@ pub fn updateTitle(self: *App) void {
     _ = win32.SetWindowTextW(self.hwnd, buf[0 .. prefix.len + n :0]);
 }
 
+fn wantPalette(self: *const App) *const theme.Palette {
+    return switch (self.theme_mode) {
+        .system => theme.current(),
+        .light => &theme.light,
+        .dark => &theme.dark,
+    };
+}
+
 fn onThemeMaybeChanged(self: *App) void {
-    const p = theme.current();
+    const p = self.wantPalette();
     if (p == self.pal) return;
     self.pal = p;
     theme.applyToWindow(self.hwnd, p);
@@ -889,8 +905,11 @@ fn selectRange(self: *App, a: u32, b: u32, additive: bool) void {
 }
 
 fn selectAll(self: *App) void {
-    if (self.list.len() == 0) return;
-    self.selected.setRangeValue(.{ .start = 0, .end = self.list.len() }, true);
+    if (self.list.rows() == 0) return;
+    if (self.list.rows() == self.list.len()) {
+        self.selected.setRangeValue(.{ .start = 0, .end = self.list.len() }, true);
+    } else for (self.list.order.items) |i| self.selected.set(i); // 被隐藏的项不选
+
     self.invalidate();
 }
 
@@ -992,6 +1011,7 @@ fn onKey(self: *App, vk: usize) !void {
         '1'...'8' => return tabs_mod.activate(self, vk - '1'),
         '9' => return tabs_mod.activate(self, tabs_mod.count(self) - 1),
         'N' => return if (shift) self.newFolder() else self.newWindow(),
+        'H' => return self.runCommand(.toggle_hidden),
         'R' => return self.refresh(),
         'Z' => return undo_mod.undo(self),
         'Y' => return undo_mod.redo(self),
@@ -2267,7 +2287,82 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .terminal => self.openTerminal(),
         .new_window => self.newWindow(),
         .extract_all => if (zipview.active(self)) zipview.extractHere(self, false) else self.setNotice("先打开一个压缩包（.zip）", .{}, false),
+        .toggle_hidden => self.setShell(.hidden, !self.view_opts.show_hidden),
+        .toggle_protected => self.setShell(.protected, !self.view_opts.show_protected),
+        .toggle_ext => self.setShell(.ext, !self.view_opts.show_ext),
+        .theme_system => self.setTheme(.system),
+        .theme_light => self.setTheme(.light),
+        .theme_dark => self.setTheme(.dark),
     }
+}
+
+// ======================================================================== 设置
+
+fn setTheme(self: *App, m: settings_mod.ThemeMode) void {
+    self.theme_mode = m;
+    settings_mod.writeTheme(m);
+    self.onThemeMaybeChanged();
+    self.setNotice("主题：{s}", .{switch (m) {
+        .system => "跟随系统",
+        .light => "浅色",
+        .dark => "深色",
+    }}, false);
+}
+
+fn setShell(self: *App, which: settings_mod.Which, on: bool) void {
+    settings_mod.writeShell(which, on);
+    self.onShellMaybeChanged();
+    // 读回来确认（组策略可能不让改）
+    const now = switch (which) {
+        .hidden => self.view_opts.show_hidden,
+        .protected => self.view_opts.show_protected,
+        .ext => self.view_opts.show_ext,
+    };
+    const what = switch (which) {
+        .hidden => "隐藏的项目",
+        .protected => "受保护的操作系统文件",
+        .ext => "文件扩展名",
+    };
+    if (now != on) return self.setNotice("没能更改“{s}”的设置（可能被组策略锁定）", .{what}, true);
+    self.setNotice("{s}{s}（资源管理器里也一样）", .{ if (on) "显示" else "不显示", what }, false);
+}
+
+/// 重读资源管理器的显示设置；隐藏规则变了就就地重新过滤两栏（后台标签页切过去时会重扫）。
+fn onShellMaybeChanged(self: *App) void {
+    const s = settings_mod.readShell();
+    const old = self.view_opts;
+    self.view_opts = s;
+    if (s.show_ext != old.show_ext) self.invalidate();
+    if (s.show_hidden == old.show_hidden and s.show_protected == old.show_protected) return;
+    entries.setVisibility(s.visibility());
+    self.refilter();
+    if (split_mod.isOn(self)) {
+        const saved = split_mod.enter(self);
+        self.refilter();
+        split_mod.leave(self, saved);
+    }
+    self.invalidate();
+}
+
+/// 按当前隐藏规则重建显示顺序；被藏起来的项同时取消选中（不能对看不见的东西做操作）。
+fn refilter(self: *App) void {
+    const focus_idx: ?u32 = if (self.focus) |row| (if (row < self.list.rows()) self.rowIdx(row) else null) else null;
+    self.list.sort(self.gpa, self.sort_key, self.sort_dir) catch return;
+    const vis = entries.getVisibility();
+    const attrs = self.list.items.items(.attrs);
+    for (attrs, 0..) |a, i| {
+        if (i < self.selected.bit_length and !vis.shows(a)) self.selected.unset(i);
+    }
+    self.focus = if (focus_idx) |want| (if (std.mem.indexOfScalar(u32, self.list.order.items, want)) |r| @intCast(r) else null) else null;
+    if (self.focus == null and self.list.rows() > 0) self.focus = 0;
+    self.anchor = self.focus;
+    if (self.focus != null) self.ensureVisible();
+}
+
+/// 列表里显示的名字（按设置去掉已知类型的扩展名）。
+pub fn displayName(self: *App, name: []const u16, a: entries.Attributes) []const u16 {
+    if (self.path.items.len == 0) return name; // 此电脑：盘符
+    return settings_mod.displayName(&self.ext_cache, self.view_opts.show_ext, name, a.DIRECTORY);
 }
 
 /// 复制路径（Ctrl+Shift+C，资源管理器的“复制路径”）：选中项的完整路径加引号，一行一个；没选中时复制当前文件夹。
@@ -2446,6 +2541,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         win32.WM_SETTINGCHANGE, win32.WM_THEMECHANGED => {
             // 用户在“设置”里切换深浅色时会广播 WM_SETTINGCHANGE；重读一次注册表很便宜
             self.onThemeMaybeChanged();
+            // 资源管理器里改了“隐藏的项目 / 文件扩展名”也会广播 WM_SETTINGCHANGE；重读一下很便宜
+            self.onShellMaybeChanged();
         },
         win32.WM_SETFOCUS, win32.WM_KILLFOCUS => {
             self.focused = msg == win32.WM_SETFOCUS;
@@ -2632,6 +2729,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.drop_target = null;
             binview.clear(self);
             zipview.close(self);
+            self.ext_cache.deinit();
             self.undo.deinit(self.gpa);
             // 还在跑的复制 / 删除：线程发完成消息失败后自己释放
             self.copy_jobs.deinit(self.gpa);
@@ -3054,10 +3152,10 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         if (self.search.active or binview.active(self)) {
             // 搜索结果 / 回收站：名称列再分成“名称 | 所在文件夹（原位置）”
             const split = name_left + (nr - name_left) * 0.55;
-            p.text(name, self.gfx.text, .{ .left = name_left, .top = y, .right = split - 8, .bottom = y + row_h }, text_color);
+            p.text(self.displayName(name, a), self.gfx.text, .{ .left = name_left, .top = y, .right = split - 8, .bottom = y + row_h }, text_color);
             p.text(if (folder.len > 0) folder else L("."), self.gfx.text, .{ .left = split, .top = y, .right = nr - 8, .bottom = y + row_h }, pal.text2);
         } else {
-            p.text(name, self.gfx.text, .{ .left = name_left, .top = y, .right = nr - 8, .bottom = y + row_h }, text_color);
+            p.text(self.displayName(name, a), self.gfx.text, .{ .left = name_left, .top = y, .right = nr - 8, .bottom = y + row_h }, text_color);
         }
         if (mtimes[idx] != 0) {
             if (localDateTime(mtimes[idx])) |dt| {
@@ -3164,11 +3262,13 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
     var tmp: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&tmp);
     if (self.search.active) searchbox.statusText(self, &w) else switch (self.status) {
-        .idle => w.print("{d} 个项目", .{self.list.len()}) catch {},
+        .idle => w.print("{d} 个项目", .{self.list.rows()}) catch {},
         .loading => w.writeAll("正在读取…") catch {},
         .ok => |ok| {
-            w.print("{d} 个项目（{d} 个文件夹，{d} 个文件，共 ", .{ self.list.len(), self.list.dir_count, self.list.file_count }) catch {};
-            printSize(&w, self.list.total_file_bytes);
+            w.print("{d} 个项目（{d} 个文件夹，{d} 个文件，共 ", .{ self.list.rows(), self.list.shown_dirs, self.list.shown_files }) catch {};
+            printSize(&w, self.list.shown_bytes);
+            const hidden = self.list.len() - self.list.rows();
+            if (hidden > 0) w.print("；另有 {d} 个隐藏项", .{hidden}) catch {};
             w.print("）   读取用时 {d:.2} ms", .{@as(f64, @floatFromInt(ok.elapsed_ns)) / std.time.ns_per_ms}) catch {};
         },
         .failed => |e| {

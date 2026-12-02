@@ -291,10 +291,9 @@ fn take(self: *App, job: *Job) void {
         }) catch break;
     }
     const after = self.list.len();
-    self.list.order.ensureUnusedCapacity(self.gpa, after - before) catch return;
-    for (before..after) |i| self.list.order.appendAssumeCapacity(@intCast(i));
+    self.list.appendRows(self.gpa, before) catch return;
     self.selected.resize(self.gpa, after, false) catch {};
-    if (self.focus == null and after > 0) {
+    if (self.focus == null and self.list.rows() > 0) {
         self.focus = 0;
         self.anchor = 0;
     }
@@ -369,16 +368,16 @@ pub fn statusText(self: *const App, w: *std.Io.Writer) void {
     const s = &self.search;
     if (s.indexed) {
         if (s.running) {
-            w.print("正在搜索… 已找到 {d} 个项目（索引）", .{self.list.len()}) catch {};
+            w.print("正在搜索… 已找到 {d} 个项目（索引）", .{self.list.rows()}) catch {};
         } else {
-            w.print("找到 {d} 个项目（索引，用时 {d:.0} ms）", .{ self.list.len(), @as(f64, @floatFromInt(s.elapsed_ns)) / std.time.ns_per_ms }) catch {};
+            w.print("找到 {d} 个项目（索引，用时 {d:.0} ms）", .{ self.list.rows(), @as(f64, @floatFromInt(s.elapsed_ns)) / std.time.ns_per_ms }) catch {};
         }
         return;
     }
     if (s.running) {
-        w.print("正在搜索… 已找到 {d} 个项目（已查看 {d} 个文件夹）", .{ self.list.len(), s.dirs }) catch {};
+        w.print("正在搜索… 已找到 {d} 个项目（已查看 {d} 个文件夹）", .{ self.list.rows(), s.dirs }) catch {};
     } else {
-        w.print("找到 {d} 个项目（查看了 {d} 个文件夹，用时 {d:.0} ms）", .{ self.list.len(), s.dirs, @as(f64, @floatFromInt(s.elapsed_ns)) / std.time.ns_per_ms }) catch {};
+        w.print("找到 {d} 个项目（查看了 {d} 个文件夹，用时 {d:.0} ms）", .{ self.list.rows(), s.dirs, @as(f64, @floatFromInt(s.elapsed_ns)) / std.time.ns_per_ms }) catch {};
     }
     if (s.denied > 0) w.print("   {d} 个文件夹无权访问", .{s.denied}) catch {};
 }

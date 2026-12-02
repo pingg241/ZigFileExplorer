@@ -595,6 +595,14 @@ pub fn moveToBin(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
             continue;
         }
 
+        // $I 里记长文件名路径（和 Shell 一样）：`C:\Users\RUNNER~1\…` 这类 8.3 短名在还原列表里没法认，
+        // 也会和 Shell 记下的条目对不上。路径里有 `~` 才可能是短名，才去查。
+        var long_buf: [core.path.max_len + 1]u16 = undefined;
+        const orig: []const u16 = if (std.mem.indexOfScalar(u16, p, '~') != null) blk: {
+            const ln = win32.GetLongPathNameW(p, &long_buf, long_buf.len);
+            break :blk if (ln > 0 and ln < long_buf.len) long_buf[0..ln] else p;
+        } else p;
+
         // 后缀：6 个随机字母数字 + 原来的扩展名（和 Shell 的命名一样）
         const base = p[(std.mem.lastIndexOfScalar(u16, p, '\\') orelse 0) + 1 ..];
         const ext = if (std.mem.lastIndexOfScalar(u16, base, '.')) |d| (if (d > 0) base[d..] else base[0..0]) else base[0..0];
@@ -612,7 +620,7 @@ pub fn moveToBin(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
             const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
             for (name[2..8]) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
             name[1] = 'I';
-            switch (writeInfo(v.dir.?, nm, p, size, deleted)) {
+            switch (writeInfo(v.dir.?, nm, orig, size, deleted)) {
                 .SUCCESS => {},
                 .OBJECT_NAME_COLLISION => continue,
                 else => break,
@@ -633,7 +641,7 @@ pub fn moveToBin(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
         }
         name[1] = 'R';
         v.free -|= size;
-        const original = try item_alloc.dupe(u16, p);
+        const original = try item_alloc.dupe(u16, orig);
         errdefer item_alloc.free(original);
         const r_path = try item_alloc.allocSentinel(u16, v.bin.len + 1 + nm.len, 0);
         errdefer item_alloc.free(r_path);

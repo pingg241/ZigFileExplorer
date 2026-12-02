@@ -79,6 +79,32 @@ const Ctx = struct {
     /// 删除前每个条目的完整路径，按 psiItem 找回原路径
     paths: []const [:0]const u16,
     items: []const *Item,
+    /// 路径里含 8.3 短名（`RUNNER~1`）时，IFileOperation 报回来的是长文件名路径，按原样比对不上；
+    /// 第一次对不上时把含 `~` 的路径都转成长文件名（删除前算好，删了就查不到了）。
+    long: ?[]?[]u16 = null,
+    /// 进了回收站但对不回原路径的条目数（诊断用）
+    unmatched: usize = 0,
+
+    fn longNames(c: *Ctx) []?[]u16 {
+        if (c.long) |l| return l;
+        const l = c.gpa.alloc(?[]u16, c.paths.len) catch return &.{};
+        for (c.paths, l) |p, *o| {
+            o.* = null;
+            if (std.mem.indexOfScalar(u16, p, '~') == null) continue;
+            var buf: [32768]u16 = undefined;
+            const n = win32.GetLongPathNameW(p.ptr, &buf, buf.len);
+            if (n == 0 or n >= buf.len) continue;
+            o.* = c.gpa.dupe(u16, buf[0..n]) catch null;
+        }
+        c.long = l;
+        return l;
+    }
+
+    fn deinitLong(c: *Ctx) void {
+        const l = c.long orelse return;
+        for (l) |o| if (o) |x| c.gpa.free(x);
+        c.gpa.free(l);
+    }
 };
 
 const P = ?*anyopaque;
@@ -136,6 +162,11 @@ fn postDelete(self: *Sink, _: u32, item: P, hr: HRESULT, newly: P) callconv(.win
         for (c.paths) |p| {
             if (eqlIgnoreCase(p, got)) break :blk p;
         }
+        const longs = c.longNames();
+        for (longs, 0..) |lp, i| {
+            if (lp) |x| if (eqlIgnoreCase(x, got)) break :blk c.paths[i];
+        }
+        c.unmatched += 1;
         return 0;
     };
     const dup = c.gpa.dupeSentinel(u16, orig, 0) catch return 0;
@@ -177,6 +208,8 @@ pub const Result = struct {
     entries: []Entry,
     /// 用户在确认框或进度窗口里取消了（可能已经删了一部分）
     aborted: bool,
+    /// 进了回收站但没能对回原路径（没法撤销）的个数
+    unmatched: usize = 0,
 };
 
 /// 把 `paths`（完整路径）删到回收站。`confirm` 为 true 时系统先弹确认框。在 STA 线程上调用。
@@ -199,6 +232,7 @@ pub fn recycle(gpa: std.mem.Allocator, hwnd: win32.HWND, paths: []const [:0]cons
     }
 
     var ctx: Ctx = .{ .gpa = gpa, .paths = paths, .items = items };
+    defer ctx.deinitLong();
     errdefer {
         for (ctx.out.items) |e| {
             gpa.free(e.original);
@@ -215,7 +249,7 @@ pub fn recycle(gpa: std.mem.Allocator, hwnd: win32.HWND, paths: []const [:0]cons
         // 用户取消也会让 PerformOperations 返回失败；已经删掉的部分照样记下来
         if (ctx.out.items.len == 0 and !op.anyOperationsAborted()) return e;
     };
-    return .{ .entries = try ctx.out.toOwnedSlice(gpa), .aborted = op.anyOperationsAborted() };
+    return .{ .entries = try ctx.out.toOwnedSlice(gpa), .aborted = op.anyOperationsAborted(), .unmatched = ctx.unmatched };
 }
 
 // ---------------------------------------------------------------- 还原

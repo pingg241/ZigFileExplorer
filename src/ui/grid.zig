@@ -146,7 +146,7 @@ pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
 
         // ---- 文件名：居中，最多两行，放不下末尾省略号
         const t = iy + c.icon + text_gap;
-        p.text(name, self.gfx.grid_text, .{ .left = r.left + 4, .top = t, .right = r.right - 4, .bottom = t + text_h }, if (a.HIDDEN) pal.text3 else pal.text);
+        p.text(self.displayName(name, a), self.gfx.grid_text, .{ .left = r.left + 4, .top = t, .right = r.right - 4, .bottom = t + text_h }, if (a.HIDDEN) pal.text3 else pal.text);
     }
 }
 

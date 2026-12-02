@@ -28,6 +28,31 @@ pub const Entry = struct {
 };
 
 pub const SortKey = enum { name, size, modified, type };
+
+/// 和资源管理器“显示隐藏的项目 / 隐藏受保护的操作系统文件”一样的过滤规则（进程内全局，UI 线程写，
+/// 扫描线程在排序时读一次）。`show_hidden` 关时不显示带 HIDDEN 属性的项；`show_protected` 关时不显示
+/// 同时带 HIDDEN 和 SYSTEM 的项（资源管理器把这类叫“受保护的操作系统文件”）。默认全显示，测试不受影响。
+pub const Visibility = packed struct(u8) {
+    hide_hidden: bool = false,
+    hide_protected: bool = false,
+    _: u6 = 0,
+
+    pub inline fn shows(v: Visibility, a: Attributes) bool {
+        if (!a.HIDDEN) return true;
+        if (v.hide_hidden) return false;
+        return !(v.hide_protected and a.SYSTEM);
+    }
+};
+
+var visibility: std.atomic.Value(u8) = .init(0);
+
+pub fn setVisibility(v: Visibility) void {
+    visibility.store(@bitCast(v), .release);
+}
+
+pub fn getVisibility() Visibility {
+    return @bitCast(visibility.load(.acquire));
+}
 pub const Direction = enum { asc, desc };
 
 pub const List = struct {
@@ -38,6 +63,12 @@ pub const List = struct {
     dir_count: u32 = 0,
     file_count: u32 = 0,
     total_file_bytes: u64 = 0,
+    /// 只算 `order` 里（没被隐藏过滤掉）的条目；状态栏显示这些。
+    shown_dirs: u32 = 0,
+    shown_files: u32 = 0,
+    shown_bytes: u64 = 0,
+    /// 不按隐藏规则过滤（回收站：删掉的隐藏文件也得能找到、还原；此电脑：盘符）。
+    show_all: bool = false,
 
     pub fn deinit(self: *List, gpa: Allocator) void {
         self.items.deinit(gpa);
@@ -48,6 +79,33 @@ pub const List = struct {
 
     pub fn len(self: *const List) usize {
         return self.items.len;
+    }
+
+    /// 显示的行数（隐藏过滤之后）。
+    pub fn rows(self: *const List) usize {
+        return self.order.items.len;
+    }
+
+    /// 把下标 [from, items.len) 的新条目按当前过滤规则追加到 `order` 末尾（不排序；搜索流式结果用）。
+    pub fn appendRows(self: *List, gpa: Allocator, from: usize) Allocator.Error!void {
+        const vis: Visibility = if (self.show_all) .{} else getVisibility();
+        const attrs = self.items.items(.attrs);
+        const size = self.items.items(.size);
+        try self.order.ensureUnusedCapacity(gpa, self.items.len - from);
+        for (from..self.items.len) |i| {
+            if (!vis.shows(attrs[i])) continue;
+            self.order.appendAssumeCapacity(@intCast(i));
+            self.count(attrs[i], size[i]);
+        }
+    }
+
+    inline fn count(self: *List, a: Attributes, size: u64) void {
+        if (a.DIRECTORY) {
+            self.shown_dirs += 1;
+        } else {
+            self.shown_files += 1;
+            self.shown_bytes +%= size;
+        }
     }
 
     pub const NewEntry = struct {
@@ -107,12 +165,29 @@ pub const List = struct {
     }
 
     /// 重建 `order` 并排序。文件夹总是排在文件前面（和资源管理器一致），方向只影响组内顺序。
+    /// 被隐藏过滤掉的条目不进 `order`（也就不会被显示、选中或操作）。
     pub fn sort(self: *List, gpa: Allocator, key: SortKey, dir: Direction) Allocator.Error!void {
-        const n: u32 = @intCast(self.items.len);
-        try self.order.resize(gpa, n);
-        for (self.order.items, 0..) |*o, i| o.* = @intCast(i);
-
         const s = self.items.slice();
+        const vis: Visibility = if (self.show_all) .{} else getVisibility();
+        try self.order.ensureTotalCapacity(gpa, self.items.len);
+        self.order.clearRetainingCapacity();
+        self.shown_dirs = 0;
+        self.shown_files = 0;
+        self.shown_bytes = 0;
+        if (@as(u8, @bitCast(vis)) == 0) {
+            self.order.items.len = self.items.len;
+            for (self.order.items, 0..) |*o, i| o.* = @intCast(i);
+            self.shown_dirs = self.dir_count;
+            self.shown_files = self.file_count;
+            self.shown_bytes = self.total_file_bytes;
+        } else {
+            for (s.items(.attrs), s.items(.size), 0..) |a, size, i| {
+                if (!vis.shows(a)) continue;
+                self.order.appendAssumeCapacity(@intCast(i));
+                self.count(a, size);
+            }
+        }
+
         const cols: Columns = .{
             .names = self.names.items,
             .name_off = s.items(.name_off),
@@ -240,6 +315,31 @@ test "搜索结果：按最后一段排序，文件夹部分单独取" {
     try t.expectEqualSlices(u16, L("a10.txt"), list.baseName(1));
     try t.expectEqualSlices(u16, L("a\\b"), list.folder(1));
     try t.expectEqualSlices(u16, L(""), list.folder(2));
+}
+
+test "隐藏过滤：隐藏项、受保护的系统文件" {
+    var list = try testList(t.allocator);
+    defer list.deinit(t.allocator);
+    try list.append(t.allocator, L("h.txt"), .{ .attrs = .{ .HIDDEN = true }, .size = 7, .mtime = 1 });
+    try list.append(t.allocator, L("pagefile.sys"), .{ .attrs = .{ .HIDDEN = true, .SYSTEM = true }, .size = 9, .mtime = 1 });
+    defer setVisibility(.{});
+    setVisibility(.{ .hide_protected = true });
+    try list.sort(t.allocator, .name, .asc);
+    try expectOrder(&list, &.{ L("Docs"), L("src"), L("a.txt"), L("B2.log"), L("b10.txt"), L("h.txt") });
+    try t.expectEqual(@as(u32, 4), list.shown_files);
+    try t.expectEqual(@as(u64, 607), list.shown_bytes);
+    setVisibility(.{ .hide_hidden = true, .hide_protected = true });
+    try list.sort(t.allocator, .name, .asc);
+    try t.expectEqual(@as(usize, 5), list.rows());
+    try t.expectEqual(@as(u32, 3), list.shown_files);
+    // 流式追加也按规则过滤
+    try list.append(t.allocator, L("h2"), .{ .attrs = .{ .HIDDEN = true }, .size = 1, .mtime = 1 });
+    try list.append(t.allocator, L("v2"), .{ .attrs = .{}, .size = 1, .mtime = 1 });
+    try list.appendRows(t.allocator, list.len() - 2);
+    try t.expectEqual(@as(usize, 6), list.rows());
+    setVisibility(.{});
+    try list.sort(t.allocator, .name, .asc);
+    try t.expectEqual(list.len(), list.rows());
 }
 
 test "extension" {

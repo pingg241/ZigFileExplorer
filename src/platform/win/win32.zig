@@ -272,6 +272,14 @@ pub fn colorref(comptime rgb: u24) u32 {
 pub const HKEY = *opaque {};
 pub const HKEY_CURRENT_USER: HKEY = @ptrFromInt(0x80000001);
 pub const RRF_RT_REG_DWORD = 0x00000010;
+pub const HKEY_CLASSES_ROOT: HKEY = @ptrFromInt(0x80000000);
+pub const RRF_RT_REG_SZ = 0x00000002;
+pub const RRF_RT_ANY = 0x0000ffff;
+pub const REG_DWORD = 4;
+pub const KEY_QUERY_VALUE = 0x0001;
+pub extern "advapi32" fn RegOpenKeyExW(HKEY, ?[*:0]const u16, u32, u32, *?HKEY) callconv(.winapi) i32;
+pub extern "advapi32" fn RegCloseKey(HKEY) callconv(.winapi) i32;
+pub extern "advapi32" fn RegSetKeyValueW(HKEY, ?[*:0]const u16, ?[*:0]const u16, u32, ?*const anyopaque, u32) callconv(.winapi) i32;
 pub extern "advapi32" fn RegGetValueW(HKEY, ?[*:0]const u16, ?[*:0]const u16, u32, ?*u32, ?*anyopaque, ?*u32) callconv(.winapi) i32;
 
 /// 读一个 HKCU 下的 DWORD 值；不存在时返回 null。

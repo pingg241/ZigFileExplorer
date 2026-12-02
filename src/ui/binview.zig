@@ -39,7 +39,7 @@ pub fn clear(self: *App) void {
 pub fn load(self: *App) !void {
     clear(self);
     self.list.deinit(self.gpa);
-    self.list = .{};
+    self.list = .{ .show_all = true };
     recyclebin.list(self.gpa, &self.bin_items) catch |e| switch (e) {
         error.OutOfMemory => return e,
         else => self.setNotice("无法读取回收站：{t}", .{e}, true),

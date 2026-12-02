@@ -77,7 +77,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、拖放、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、隐藏项、拖放、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -357,6 +357,47 @@ jobs:
           Start-Sleep -Milliseconds 500
           Snap "e2e-zip-extracted"
           if (-not $p.HasExited) { "✓ 压缩包：打开 zip、全部解压" } else { throw "zfe 退出了" }
+
+          # 隐藏的项目：Ctrl+H 切换（和资源管理器共用设置）。用 Ctrl+A + Ctrl+Shift+C 复制路径看“选得到”哪些项：
+          # 隐藏项不显示时也不能被全选到（否则会被一起删掉）
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          $hd = New-Item -ItemType Directory -Force (Join-Path $root 'hiddentest')
+          Set-Content -Path (Join-Path $hd.FullName 'shown.txt') -Value 's'
+          Set-Content -Path (Join-Path $hd.FullName 'secret.txt') -Value 'h'
+          (Get-Item (Join-Path $hd.FullName 'secret.txt')).Attributes = 'Hidden'
+          $adv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+          "资源管理器设置 Hidden（切换前）= $((Get-ItemProperty $adv -ErrorAction SilentlyContinue).Hidden)"
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($hd.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 1000
+          function SelectedCount {
+            Set-Clipboard -Value 'none'
+            [System.Windows.Forms.SendKeys]::SendWait('^a')
+            Start-Sleep -Milliseconds 200
+            [System.Windows.Forms.SendKeys]::SendWait('^+c')
+            Start-Sleep -Milliseconds 600
+            $c = Get-Clipboard -Raw
+            if ($c -eq 'none' -or -not $c) { return 0 }
+            return ($c.Trim() -split "`r`n").Count
+          }
+          $before = SelectedCount
+          Snap "e2e-hidden-before"
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          [System.Windows.Forms.SendKeys]::SendWait('^h')
+          Start-Sleep -Milliseconds 800
+          $after = SelectedCount
+          Snap "e2e-hidden-after"
+          "全选能选到的项：切换前 $before 个，Ctrl+H 后 $after 个"
+          "资源管理器设置 Hidden（切换后）= $((Get-ItemProperty $adv -ErrorAction SilentlyContinue).Hidden)"
+          if (-not ((($before -eq 1) -and ($after -eq 2)) -or (($before -eq 2) -and ($after -eq 1)))) { Snap "e2e-fail"; throw "Ctrl+H 没有切换隐藏项的显示（$before → $after）" }
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          [System.Windows.Forms.SendKeys]::SendWait('^h')
+          Start-Sleep -Milliseconds 800
+          $back = SelectedCount
+          if ($back -ne $before) { Snap "e2e-fail"; throw "再按 Ctrl+H 没切回去（$back）" }
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          if (-not $p.HasExited) { "✓ Ctrl+H 显示 / 隐藏隐藏的项目（隐藏时全选不到）" } else { throw "zfe 退出了" }
 
           # 拖放：用真实鼠标输入把 z.txt 那一行拖到 a-box 文件夹那一行上，松开后文件应被移进文件夹
           #（拖出走 SHDoDragDrop，放下走我们注册的放置目标 → a-box 的 Shell 放置目标，同盘默认移动）

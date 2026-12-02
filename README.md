@@ -72,6 +72,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 | 属性 | Alt+Enter |
 | 命令面板 | Ctrl+Shift+P：输入几个字（中文、拼音首字母或英文都行）找到任何命令，回车执行 |
 | 复制路径 / 新窗口 | Ctrl+Shift+C（带引号，一行一个）/ Ctrl+N；命令面板里还有“在终端中打开” |
+| 隐藏的项目 / 扩展名 | Ctrl+H 切换“显示隐藏的项目”；命令面板里还能切换“受保护的操作系统文件”“文件扩展名”。这几项和资源管理器共用同一份设置（SHGetSetSettings），两边改一处另一边也变。隐藏时全选、删除都碰不到看不见的项；回收站视图始终全部显示 |
+| 主题 | 命令面板：跟随系统 / 浅色 / 深色（存在 HKCU\Software\zfe） |
 | 回收站 | 右键“还原”；Delete 永久删除；右键空白处“清空回收站” |
 | 地址栏 | Ctrl+L / Alt+D / F4 |
 | 搜索 | Ctrl+F / Ctrl+E / F3，Esc 退出搜索 |
@@ -109,6 +111,7 @@ src/ui/
   binview.zig      回收站视图
   palette.zig      命令面板
   zipview.zig      压缩包视图
+  settings.zig     显示设置（隐藏项、扩展名，与资源管理器共用）和主题
   undo.zig         撤销 / 重做
   tabs.zig split.zig grid.zig preview.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig

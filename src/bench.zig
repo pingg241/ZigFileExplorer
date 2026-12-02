@@ -67,8 +67,19 @@ pub fn main(init: std.process.Init) !void {
     const pid_s = try std.fmt.bufPrint(&pid_buf, "zfe-bench-{d}", .{win32.GetCurrentProcessId()});
     for (pid_s) |c| try base.append(gpa, c);
     try base.append(gpa, 0);
+    _ = win32.CreateDirectoryW(base.items[0 .. base.items.len - 1 :0], null);
+    // GitHub 的 Windows 机器上 %TEMP% 是 8.3 短名（C:\Users\RUNNER~1\…）；换成长文件名，
+    // 和 Shell、回收站里记下的路径一致，按路径对比结果时才对得上。
+    {
+        var long: [1024]u16 = undefined;
+        const ln = win32.GetLongPathNameW(base.items[0 .. base.items.len - 1 :0], &long, long.len);
+        if (ln > 0 and ln < long.len) {
+            base.clearRetainingCapacity();
+            try base.appendSlice(gpa, long[0..ln]);
+            try base.append(gpa, 0);
+        }
+    }
     const base_z: [:0]const u16 = base.items[0 .. base.items.len - 1 :0];
-    _ = win32.CreateDirectoryW(base_z, null);
     defer cleanup(gpa, base_z);
 
     try out.print("## zfe 基准对比（Windows {d}，{d} 个逻辑处理器）\n\n", .{ windowsBuild(), std.Thread.getCpuCount() catch 0 });
@@ -1895,7 +1906,7 @@ fn benchRecycleBin(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     };
     const rec_ms = msSince(t_rec);
     defer recycle_op.freeEntries(gpa, res.entries);
-    try out.print("准备：{d} 个 1 KiB 文件用 IFileOperation 删到回收站（资源管理器按 Delete 的做法），用时 {d:.0} ms，拿到 {d} 个回收站条目。\n\n", .{ paths.items.len, rec_ms, res.entries.len });
+    try out.print("准备：{d} 个 1 KiB 文件用 IFileOperation 删到回收站（资源管理器按 Delete 的做法），用时 {d:.0} ms，拿到 {d} 个回收站条目（对不回原路径的 {d} 个）。\n\n", .{ paths.items.len, rec_ms, res.entries.len, res.unmatched });
 
     // ---- 读取列表
     try out.print("| 读取回收站列表（含原位置、删除日期） | 耗时 | 条目 |\n|---|---:|---:|\n", .{});
