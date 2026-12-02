@@ -26,6 +26,7 @@ const foldersize = @import("../platform/win/foldersize.zig");
 const transfer = @import("transfer.zig");
 const propcols = @import("propcols.zig");
 const infotip = @import("infotip.zig");
+const colfilter = @import("colfilter.zig");
 const watcher_mod = @import("../platform/win/watcher.zig");
 const benchmode = @import("../benchmode.zig");
 const addressbar = @import("address.zig");
@@ -155,6 +156,8 @@ pub const Hit = union(enum) {
     header: u8,
     /// 列标题里第 b 列左边的分隔线（拖动调宽，双击调到合适宽度）
     header_split: u8,
+    /// 列标题右边的筛选下拉箭头（同 header 编号）
+    header_drop: u8,
     row: u32,
     /// 分组时的组标题（第几组）
     group: u32,
@@ -268,6 +271,8 @@ mouse_in: bool = false,
 xfer: transfer.State = .{},
 /// Shell 属性列的缓存和后台线程
 props: propcols.State = .{},
+/// 列标题的筛选下拉勾上的组
+col_filter: colfilter.State = .{},
 tip: infotip.State = .{},
 last_hit: Hit = .none,
 /// 拖动经过时要高亮的放置目标（OLE 拖动循环里收不到 WM_MOUSEMOVE，悬停效果靠它）
@@ -439,6 +444,8 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
         self.forward.clearRetainingCapacity();
     }
     if (mode != .silent) {
+        // 换了文件夹：列标题的筛选清掉（刷新同一个文件夹时保留）
+        if (!std.ascii.eqlIgnoreCase(std.mem.sliceAsBytes(self.path.items), std.mem.sliceAsBytes(target))) self.col_filter.clear(self.gpa);
         self.path.clearRetainingCapacity();
         try self.path.appendSlice(self.gpa, target);
         self.updateTitle();
@@ -830,7 +837,10 @@ fn onScanDone(self: *App, r: *loader_mod.Result) void {
         if (r.sort_key != self.sort_key or r.sort_dir != self.sort_dir or entries.isExt(self.sort_key)) {
             if (entries.isExt(self.sort_key)) propcols.onNavigate(self);
             self.sortList() catch {};
-        } else groupview.compute(self);
+        } else {
+            colfilter.apply(self);
+            groupview.compute(self);
+        }
     }
     self.resetSelection() catch {};
     infotip.hide(self);
@@ -932,6 +942,7 @@ pub fn sortList(self: *App) Allocator.Error!void {
         defer v.free(self.gpa);
         try self.list.sortWith(self.gpa, self.sort_key, self.sort_dir, v.ext);
     } else try self.list.sort(self.gpa, self.sort_key, self.sort_dir);
+    colfilter.apply(self);
     groupview.compute(self);
 }
 
@@ -1217,8 +1228,13 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
         var i = self.columns.n;
         while (i > 0) {
             i -= 1;
-            if (x >= self.columns.left(nr, i)) return .{ .header = @intCast(i + 1) };
+            if (x >= self.columns.left(nr, i)) {
+                const c: u8 = @intCast(i + 1);
+                if (colfilter.dropHit(self, c, x, @min(self.colRect(i).right, self.contentRight()) - 2)) return .{ .header_drop = c };
+                return .{ .header = c };
+            }
         }
+        if (colfilter.dropHit(self, 0, x, nr)) return .{ .header_drop = 0 };
         return .{ .header = 0 };
     }
     if (y < self.listTop() + self.listHeight()) {
@@ -1594,6 +1610,13 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
             // 名称标题前的复选框：全选 / 全不选
             if (self.rowCount() > 0 and self.selected.count() == self.rowCount()) self.clearSelection() else self.selectAll();
         } else if (c == 0) self.setSort(.name) else if (columns_mod.sortKey(self.columns.cols[c - 1].kind)) |k| self.setSort(k) else self.setNotice("按“{f}”排序还不支持", .{std.unicode.fmtUtf16Le(self.colLabel(self.columns.cols[c - 1].kind))}, false),
+        .header_drop => |c| {
+            // 菜单出现在这个列标题下面
+            const right = if (c == 0) self.nameRight() else @min(self.colRect(c - 1).right, self.contentRight()) - 2;
+            var pt: win32.POINT = .{ .x = @intFromFloat((right - colfilter.drop_w) * self.dpi / 96), .y = @intFromFloat(self.listTop() * self.dpi / 96) };
+            _ = win32.ClientToScreen(self.hwnd, &pt);
+            colfilter.showMenu(self, c, pt);
+        },
         .header_split => |b| {
             const room = @max(0, self.nameRight() - (self.listLeft() + self.lead() + name_min_w));
             self.col_drag = .{ .b = b, .x0 = x, .w0 = self.columns.widths(), .room = room };
@@ -2525,7 +2548,7 @@ fn onContextMenu(self: *App, lp: win32.LPARAM) void {
         .row => self.showContextMenu(pt, true),
         .list_blank => self.showContextMenu(pt, false),
         .tab, .tab_close => |i| tabs_mod.contextMenu(self, i, pt),
-        .header, .header_split => if (self.view == .details) columns_mod.headerMenu(self, pt),
+        .header, .header_split, .header_drop => if (self.view == .details) columns_mod.headerMenu(self, pt),
         // 后退 / 前进上点右键：最近的位置
         .button => |b| if (b == .back or b == .forward) history.menu(self, pt),
         else => {},
@@ -3723,6 +3746,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             // 还在跑的复制 / 删除：线程发完成消息失败后自己释放
             transfer.deinit(self);
             self.props.deinit(self.gpa);
+            self.col_filter.deinit(self.gpa);
             if (self.xfer.job) |j| j.destroy(); // 冲突对话框还开着：没开始，直接释放
             self.xfer.job = null;
             self.copy_jobs.deinit(self.gpa);
@@ -4035,7 +4059,8 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         const label = if (kind) |k| self.colLabel(k) else L("名称");
         const right_align = if (kind) |k| columns_mod.rightAligned(k) else false;
         const cell: d2d.RectF = .{ .left = left, .top = top + 2, .right = @min(right, cr) - 2, .bottom = bottom - 2 };
-        if (hit == .header and hit.header == i) p.fillRound(cell, corner, pal.hover);
+        const hot_h = (hit == .header and hit.header == i) or (hit == .header_drop and hit.header_drop == i);
+        if (hot_h) p.fillRound(cell, corner, pal.hover);
         const text_l = if (i == 0) lx + self.lead() else left + pad;
         if (i == 0 and self.view_opts.check_boxes and self.rowCount() > 0) {
             // 名称标题前的“全选”框：全选时勾上
@@ -4054,6 +4079,7 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
             }
         }
         // 列分隔线：短竖线，不贯穿整个标题；鼠标在上面（或正在拖）时整条高亮
+        colfilter.paintDrop(self, p, @intCast(i), if (i == 0) .{ .left = cell.left, .top = cell.top, .right = nr, .bottom = cell.bottom } else cell, hot_h, hit == .header_drop and hit.header_drop == i);
         if (i > 0) {
             const hot = (hit == .header_split and hit.header_split == i - 1) or (self.col_drag != null and self.col_drag.?.b == i - 1);
             if (hot) p.vline(left - 0.5, top + 4, bottom - 4, pal.accent) else p.vline(left - 0.5, top + 8, bottom - 8, pal.line);
@@ -4434,7 +4460,10 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
     if (self.search.active) searchbox.statusText(self, &w) else switch (self.status) {
         .idle => w.print("{d} 个项目", .{self.list.rows()}) catch {},
         .loading => w.writeAll("正在读取…") catch {},
-        .ok => |ok| {
+        .ok => |ok| if (self.col_filter.active()) {
+            w.print("显示 {d} / {d} 个项目（按“{s}”筛选，点列标题右边的箭头更改）", .{ self.list.rows(), self.list.shown_dirs + self.list.shown_files, self.col_filter.key.label() }) catch {};
+            w.print("   读取用时 {d:.2} ms", .{@as(f64, @floatFromInt(ok.elapsed_ns)) / std.time.ns_per_ms}) catch {};
+        } else {
             w.print("{d} 个项目（{d} 个文件夹，{d} 个文件，共 ", .{ self.list.rows(), self.list.shown_dirs, self.list.shown_files }) catch {};
             printSize(&w, self.list.shown_bytes);
             const hidden = self.list.len() - self.list.rows();

@@ -87,4 +87,5 @@ test {
     _ = @import("ui/transfer.zig");
     _ = @import("ui/conflicteach.zig");
     _ = @import("ui/infotip.zig");
+    _ = @import("ui/colfilter.zig");
 }

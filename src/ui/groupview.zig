@@ -74,10 +74,18 @@ pub fn compute(self: *App) void {
     const gpa = self.gpa;
     const ranks = gpa.alloc(u16, order.len) catch return;
     defer gpa.free(ranks);
+    const n_ranks = rankItems(self, self.group_by, order, ranks) orelse return;
+    groups.regroup(gpa, order, ranks, n_ranks, &self.groups) catch self.groups.clearRetainingCapacity();
+}
+
+/// 按 `key` 给 `order` 里的每一项算组号（`ranks[i]` 对应 `order[i]`），返回组号的个数。
+/// 分组和列标题的筛选下拉共用。
+pub fn rankItems(self: *App, key: Key, order: []const u32, ranks: []u16) ?usize {
+    const gpa = self.gpa;
     const s = self.list.items.slice();
     const attrs = s.items(.attrs);
     var n_ranks: usize = 0;
-    switch (self.group_by) {
+    switch (key) {
         .none => unreachable,
         .name => {
             n_ranks = groups.name_ranks;
@@ -87,7 +95,7 @@ pub fn compute(self: *App) void {
             n_ranks = groups.date_ranks;
             const clk = win32.searchClock();
             const td = groups.Today.init(clk.now, clk.bias, firstDayOfWeek());
-            const mt = switch (self.group_by) {
+            const mt = switch (key) {
                 .created => s.items(.ctime),
                 .accessed => s.items(.atime),
                 else => s.items(.mtime),
@@ -102,7 +110,7 @@ pub fn compute(self: *App) void {
             for (order, ranks) |idx, *r| r.* = if (attrs[idx].DIRECTORY) 0 else 1 + groups.sizeRank(rr, sz[idx]);
         },
         .dimensions, .duration, .authors, .title, .tags => {
-            n_ranks = propRanks(self, order, ranks) orelse return;
+            n_ranks = propRanks(self, key, order, ranks) orelse return null;
         },
         .type => {
             // 类型名（和“类型”列一样）去重后按自然顺序编号；文件夹总是第一组
@@ -116,15 +124,15 @@ pub fn compute(self: *App) void {
                     continue;
                 }
                 const t = self.type_names.get(self.list.baseName(idx), false);
-                const gop = map.getOrPut(gpa, t) catch return;
+                const gop = map.getOrPut(gpa, t) catch return null;
                 if (!gop.found_existing) {
                     gop.value_ptr.* = @intCast(names.items.len);
-                    names.append(gpa, t) catch return;
+                    names.append(gpa, t) catch return null;
                 }
                 r.* = gop.value_ptr.*;
             }
             // 临时编号 → 按名字排好的编号（+1，给文件夹留 0）
-            const perm = gpa.alloc(u16, names.items.len) catch return;
+            const perm = gpa.alloc(u16, names.items.len) catch return null;
             defer gpa.free(perm);
             for (perm, 0..) |*p, i| p.* = @intCast(i);
             std.mem.sort(u16, perm, names.items, struct {
@@ -132,7 +140,7 @@ pub fn compute(self: *App) void {
                     return core.natural.compare(ns[a], ns[b]) == .lt;
                 }
             }.lt);
-            const final = gpa.alloc(u16, names.items.len) catch return;
+            const final = gpa.alloc(u16, names.items.len) catch return null;
             defer gpa.free(final);
             for (perm, 0..) |old, new| final[old] = @intCast(new + 1);
             for (order, ranks) |idx, *r| {
@@ -141,13 +149,13 @@ pub fn compute(self: *App) void {
             n_ranks = names.items.len + 1;
         },
     }
-    groups.regroup(gpa, order, ranks, n_ranks, &self.groups) catch self.groups.clearRetainingCapacity();
+    return n_ranks;
 }
 
 /// 按属性列分组：时长有系统档位就按档位（没时长的归最后的“未指定”），其余每个不同的值一组。
 /// 值还没读到的先归“未指定”，读完了 propcols 会重排、重新分组。
-fn propRanks(self: *App, order: []const u32, ranks: []u16) ?usize {
-    const kind = propcols.kindOfGroup(self.group_by).?;
+fn propRanks(self: *App, key: Key, order: []const u32, ranks: []u16) ?usize {
+    const kind = propcols.kindOfGroup(key).?;
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
     const vals = propcols.groupVals(self, kind, arena.allocator()) orelse return null;
@@ -181,21 +189,25 @@ const NameCtx = struct {
 /// 第 `gi` 组的标题文字（不含个数）。
 pub fn label(self: *App, gi: usize, buf: *[40]u16) []const u16 {
     const g = self.groups.items[gi];
-    if (propcols.kindOfGroup(self.group_by)) |kind| {
+    return rankLabel(self, self.group_by, g.rank, self.list.order.items[g.start], buf);
+}
+
+/// 组号 `rank` 的名字；`idx` 是这一组里的任一项（类型、属性值的组名字从它取）。
+pub fn rankLabel(self: *App, key: Key, rank: u16, idx: u32, buf: *[40]u16) []const u16 {
+    if (propcols.kindOfGroup(key)) |kind| {
         if (kind == .duration) {
             const rr = durationRanges();
-            if (rr.len > 0) return if (g.rank < rr.len) rr[g.rank].label else L("未指定");
+            if (rr.len > 0) return if (rank < rr.len) rr[rank].label else L("未指定");
         }
-        const t = propcols.groupLabel(self, kind, self.list.order.items[g.start], buf);
+        const t = propcols.groupLabel(self, kind, idx, buf);
         return if (t.len == 0) L("未指定") else t;
     }
-    return switch (self.group_by) {
+    return switch (key) {
         .none => &.{},
-        .name => groups.nameLabel(g.rank, buf[0..8]),
-        .modified, .created, .accessed => date_labels[g.rank],
-        .size => if (g.rank == 0) L("文件夹") else sizeRanges()[g.rank - 1].label,
+        .name => groups.nameLabel(rank, buf[0..8]),
+        .modified, .created, .accessed => date_labels[rank],
+        .size => if (rank == 0) L("文件夹") else sizeRanges()[rank - 1].label,
         .type => blk: {
-            const idx = self.list.order.items[g.start];
             const a = self.list.items.items(.attrs)[idx];
             break :blk self.type_names.get(self.list.baseName(idx), a.DIRECTORY);
         },

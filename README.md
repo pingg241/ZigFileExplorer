@@ -175,6 +175,7 @@ src/ui/
   typename.zig     “类型”列的文字（按扩展名缓存）
   quickpins.zig    导航窗格的快速访问固定项
   groupview.zig    分组显示：组标题、按组布局、点组标题选中整组
+  colfilter.zig    列标题的筛选下拉（按分组的各组勾选显示哪些项）
   columns.zig      详细信息视图的列：选列、拖动调宽、存注册表
   bgmenu.zig       空白处右键菜单（查看、排序、分组、系统“新建”子菜单）
   fullscreen.zig   F11 全屏
