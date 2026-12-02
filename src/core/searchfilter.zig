@@ -52,9 +52,11 @@ pub const Filter = struct {
     t_lo: i64 = std.math.minInt(i64),
     /// 不含
     t_hi: i64 = std.math.maxInt(i64),
+    /// `content:` 要在文件内容里找的文字（原样大小写，search.Matcher 填）；空 = 不按内容筛
+    content: []const u16 = &.{},
 
     pub fn active(f: *const Filter) bool {
-        return f.dir != null or f.kinds != 0 or f.n_ext != 0 or f.has_size or f.has_time;
+        return f.dir != null or f.kinds != 0 or f.n_ext != 0 or f.has_size or f.has_time or f.content.len > 0;
     }
 
     /// 需要大小或修改时间才能判断（MFT 索引里没有这两样，要另外查）。
@@ -65,7 +67,7 @@ pub const Filter = struct {
     /// 只看名字和是不是文件夹就能判断的部分。
     pub fn okName(f: *const Filter, name: []align(1) const u16, is_dir: bool) bool {
         if (f.dir) |d| if (d != is_dir) return false;
-        if (f.n_ext > 0 or f.kinds != 0 or f.has_size) if (is_dir) return false;
+        if (f.n_ext > 0 or f.kinds != 0 or f.has_size or f.content.len > 0) if (is_dir) return false;
         if (f.n_ext > 0) {
             const ext = extOf(name);
             var hit = false;
@@ -128,14 +130,21 @@ fn eqlW(a: []const u16, b: []const u16) bool {
     return std.mem.eql(u16, a, b);
 }
 
-const Key = enum { size, date, ext, kind };
+pub const Key = enum { size, date, ext, kind, content };
 
 fn keyOf(k: []const u16) ?Key {
     if (eql(k, "SIZE") or eqlW(k, L("大小"))) return .size;
     if (eql(k, "DATEMODIFIED") or eql(k, "MODIFIED") or eql(k, "DATE") or eqlW(k, L("修改日期")) or eqlW(k, L("日期"))) return .date;
     if (eql(k, "EXT") or eql(k, "FILEEXT") or eqlW(k, L("扩展名"))) return .ext;
     if (eql(k, "KIND") or eql(k, "TYPE") or eqlW(k, L("类型")) or eqlW(k, L("种类"))) return .kind;
+    if (eql(k, "CONTENT") or eqlW(k, L("内容"))) return .content;
     return null;
+}
+
+/// 词是不是 `content:` / `内容:`（search.Matcher 要从原文里取值，保留大小写）。
+pub fn isContentKey(tok: []const u16) bool {
+    const colon = std.mem.indexOfAny(u16, tok, &[_]u16{ ':', 0xFF1A }) orelse return false;
+    return keyOf(tok[0..colon]) == .content;
 }
 
 /// `tok` 是一个已经折叠成大写、去掉了引号的词。是筛选就记进 `f` 并返回 true。
@@ -149,6 +158,10 @@ pub fn parse(f: *Filter, tok: []const u16, clock: Clock) bool {
         .date => parseDate(f, v, clock),
         .ext => parseExt(f, v),
         .kind => parseKind(f, v),
+        .content => blk: {
+            f.content = v; // 先指向折叠过的值，Matcher 再换成原文
+            break :blk true;
+        },
     };
 }
 

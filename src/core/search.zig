@@ -36,7 +36,8 @@ pub const Matcher = struct {
 
     /// 同 `init`，日期筛选（today、thisweek……）按 `clock` 算。
     pub fn initWith(gpa: std.mem.Allocator, pattern: []const u16, clock: Clock) !?Matcher {
-        const buf = try gpa.alloc(u16, pattern.len);
+        // 后一半放 content: 的原文（保留大小写）
+        const buf = try gpa.alloc(u16, pattern.len * 2);
         errdefer gpa.free(buf);
         var m: Matcher = .{ .buf = buf };
         var w: usize = 0;
@@ -46,6 +47,7 @@ pub const Matcher = struct {
             if (i == pattern.len) break;
             const quoted = pattern[i] == '"';
             if (quoted) i += 1;
+            const orig_start = i;
             const start = w;
             var glob = false;
             var letters = false;
@@ -69,6 +71,22 @@ pub const Matcher = struct {
             }
             if (w > start and !quoted and filter_mod.parse(&m.filter, buf[start..w], clock)) {
                 // 筛选条件：不当作文件名关键词（ext: 的值还指向 buf，所以不回收这段）
+                if (filter_mod.isContentKey(buf[start..w])) {
+                    // content: 的值用原文（大小写原样，去掉引号）
+                    var o: usize = pattern.len;
+                    var after_colon = false;
+                    for (pattern[orig_start..i]) |c| {
+                        if (!after_colon) {
+                            if (c == ':' or c == 0xFF1A) after_colon = true;
+                            continue;
+                        }
+                        if (c == '"') continue;
+                        buf[o] = c;
+                        o += 1;
+                    }
+                    m.filter.content = buf[pattern.len..o];
+                    if (o == pattern.len) m.filter.content = &.{};
+                }
                 continue;
             }
             if (w > start) {
@@ -220,4 +238,18 @@ test "属性筛选和文件名关键词一起用" {
     var u = (try Matcher.init(t.allocator, L("size:huge"))).?;
     defer u.deinit(t.allocator);
     try t.expect(!u.filter.active() and u.n == 1);
+}
+
+test "content: 取原文（大小写、引号里的空格），不当文件名关键词" {
+    const gpa = std.testing.allocator;
+    var m = (try Matcher.init(gpa, std.unicode.utf8ToUtf16LeStringLiteral("report content:\"Hello World\""))).?;
+    defer m.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), m.n);
+    try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Hello World"), m.filter.content);
+    try std.testing.expect(!m.matchesName(std.unicode.utf8ToUtf16LeStringLiteral("report"), true)); // 文件夹不算
+    try std.testing.expect(m.matchesName(std.unicode.utf8ToUtf16LeStringLiteral("report.txt"), false));
+    var m2 = (try Matcher.init(gpa, std.unicode.utf8ToUtf16LeStringLiteral("内容：Zfe"))).?;
+    defer m2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), m2.n);
+    try std.testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("Zfe"), m2.filter.content);
 }

@@ -33,6 +33,7 @@ const ziparchive = @import("platform/win/ziparchive.zig");
 const zipcreate = @import("platform/win/zipcreate.zig");
 const typename = @import("ui/typename.zig");
 const foldersize = @import("platform/win/foldersize.zig");
+const contentsearch = @import("platform/win/contentsearch.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -106,6 +107,7 @@ pub fn main(init: std.process.Init) !void {
     try benchZipCreate(gpa, base_z);
     try benchTypeNames(gpa);
     try benchFolderSizes(gpa);
+    try benchContent(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -2600,5 +2602,134 @@ fn benchFolderSizes(gpa: std.mem.Allocator) !void {
         try out.print("| FindFirstFileExW（Basic + LARGE_FETCH）逐个子文件夹递归，单线程 | {d:.0} ms | {d} | {d} | {d:.2}× |\n", .{ best, sum.files, sum.bytes, best / zfe_ms });
     }
     try out.print("\n两轮取好的一轮（目录缓存已热）。资源管理器的“大小”列不显示文件夹大小，要在属性里逐个看；都不进入目录联接，打不开的文件夹跳过。\n", .{});
+    try out.flush();
+}
+
+// ---------------------------------------------------------------- 18. 搜索文件内容
+
+/// 对照：FindFirstFileExW 递归，每个文件 CreateFileW + 整个读进来再找（单线程）。
+fn contentFindRec(gpa: std.mem.Allocator, pb: *PathBuf, nd: *const core.contentmatch.Needles, buf: []u8, found: *usize) void {
+    const base = pb.len;
+    pb.push(L("*"));
+    var fd: win32.WIN32_FIND_DATAW = undefined;
+    const h = win32.FindFirstFileExW(pb.z(), win32.FindExInfoBasic, &fd, win32.FindExSearchNameMatch, null, win32.FIND_FIRST_EX_LARGE_FETCH);
+    pb.len = base;
+    pb.buf[base] = 0;
+    if (h == win32.INVALID_HANDLE_VALUE) return;
+    defer _ = win32.FindClose(h);
+    while (true) {
+        const name = std.mem.sliceTo(&fd.cFileName, 0);
+        if (!(name.len == 1 and name[0] == '.') and !(name.len == 2 and name[0] == '.' and name[1] == '.')) {
+            const attrs: windows.FILE.ATTRIBUTE = @bitCast(fd.dwFileAttributes);
+            pb.push(name);
+            if (attrs.DIRECTORY) {
+                if (!attrs.REPARSE_POINT) contentFindRec(gpa, pb, nd, buf, found);
+            } else {
+                const fh = win32.CreateFileW(pb.z(), win32.GENERIC_READ, win32.FILE_SHARE_ALL, null, win32.OPEN_EXISTING, 0, null);
+                if (fh != win32.INVALID_HANDLE_VALUE) {
+                    var got: u32 = 0;
+                    if (win32.ReadFile(fh, buf.ptr, @intCast(buf.len), &got, null).toBool() and nd.findIn(buf[0..got])) found.* += 1;
+                    windows.CloseHandle(fh);
+                }
+            }
+            pb.len = base;
+            pb.buf[base] = 0;
+        }
+        if (!win32.FindNextFileW(h, &fd).toBool()) break;
+    }
+}
+
+fn benchContent(gpa: std.mem.Allocator, base: [:0]const u16) !void {
+    // 4000 个 2 ~ 12 KiB 的文本文件分在 20 个文件夹里，其中 9 个含 “NeedleXyz42”（大小写不一，一个是 UTF-16LE）
+    var root: PathBuf = .{};
+    _ = root.set(base);
+    root.push(L("csearch"));
+    _ = win32.CreateDirectoryW(root.z(), null);
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    const words = [_][]const u8{ "alpha ", "beta ", "gamma ", "delta ", "needle ", "xyz ", "42 ", "lorem ", "ipsum ", "\n" };
+    var text: [12 * 1024 + 64]u8 = undefined;
+    var planted: usize = 0;
+    var files: usize = 0;
+    for (0..20) |d| {
+        var dp: PathBuf = .{};
+        _ = dp.set(root.slice());
+        dp.pushAscii("d{d}", .{d});
+        _ = win32.CreateDirectoryW(dp.z(), null);
+        for (0..200) |f| {
+            const want = 2 * 1024 + rnd.uintLessThan(usize, 10 * 1024);
+            var n: usize = 0;
+            while (n < want) {
+                const w = words[rnd.uintLessThan(usize, words.len)];
+                @memcpy(text[n..][0..w.len], w);
+                n += w.len;
+            }
+            var fp: PathBuf = .{};
+            _ = fp.set(dp.slice());
+            fp.pushAscii("f{d}.txt", .{f});
+            if ((d * 200 + f) % 500 == 123) {
+                const tag = if (planted % 2 == 0) "NeedleXyz42" else "needlexyz42";
+                @memcpy(text[n / 2 ..][0..tag.len], tag);
+                planted += 1;
+            }
+            writeFileBytes(fp.z(), text[0..n]);
+            files += 1;
+        }
+    }
+    {
+        // 一个 UTF-16LE 文件
+        var fp: PathBuf = .{};
+        _ = fp.set(root.slice());
+        fp.push(L("unicode.txt"));
+        const s = L("\u{FEFF}前面一些文字 NEEDLEXYZ42 后面");
+        writeFileBytes(fp.z(), std.mem.sliceAsBytes(s));
+        planted += 1;
+        files += 1;
+    }
+
+    try out.print("\n### 18. 搜索文件内容（content:NeedleXyz42，{d} 个文本文件，{d} 个含这个词，其中一个是 UTF-16）\n\n", .{ files, planted });
+    try out.print("| 做法 | 耗时 | 命中 | 相对 zfe |\n|---|---:|---:|---:|\n", .{});
+    try out.flush();
+    var m = (try core.search.Matcher.init(gpa, L("content:NeedleXyz42"))).?;
+    defer m.deinit(gpa);
+    var zfe_ms: f64 = 0;
+    const Variant = struct { label: []const u8, threads: u32 };
+    for ([_]Variant{
+        .{ .label = "**zfe：NT 枚举 + 多线程，相对句柄打开、分块读、找到就停**", .threads = 0 },
+        .{ .label = "zfe：同上，单线程", .threads = 1 },
+    }, 0..) |v, vi| {
+        var best: f64 = std.math.inf(f64);
+        var hits: usize = 0;
+        for (0..2) |_| {
+            var ntb: [4200]u16 = undefined;
+            var sink: search.Sink = .{ .hwnd = null, .msg = 0, .gen = 0 };
+            defer sink.batch.deinit(gpa);
+            var never: std.atomic.Value(u32) = .init(0);
+            const t0 = qpc();
+            try search.run(gpa, toNt(&ntb, root.slice()), &m, &sink, .{ .current = &never, .mine = 0 }, v.threads);
+            best = @min(best, msSince(t0));
+            hits = sink.batch.len();
+        }
+        if (vi == 0) zfe_ms = best;
+        try out.print("| {s} | {d:.0} ms | {d} | {d:.2}× |\n", .{ v.label, best, hits, best / zfe_ms });
+        try out.flush();
+    }
+    {
+        const nd = contentsearch.needles(m.filter.content);
+        const buf = try gpa.alloc(u8, 64 * 1024);
+        defer gpa.free(buf);
+        var best: f64 = std.math.inf(f64);
+        var hits: usize = 0;
+        for (0..2) |_| {
+            hits = 0;
+            var pb: PathBuf = .{};
+            _ = pb.set(root.slice());
+            const t0 = qpc();
+            contentFindRec(gpa, &pb, &nd, buf, &hits);
+            best = @min(best, msSince(t0));
+        }
+        try out.print("| FindFirstFileExW 递归 + 每个文件 CreateFileW / ReadFile，单线程 | {d:.0} ms | {d} | {d:.2}× |\n", .{ best, hits, best / zfe_ms });
+    }
+    try out.print("\n两轮取好的一轮（文件已在缓存里）。这一节只和 Win32 的常规写法对比（资源管理器搜内容走 Windows Search）。\n", .{});
     try out.flush();
 }

@@ -534,6 +534,8 @@ jobs:
           Set-Content -Path (Join-Path $ft.FullName 'sub\old.txt') -Value 'old'
           Set-Content -Path (Join-Path $ft.FullName 'sub\new.txt') -Value 'new'
           (Get-Item (Join-Path $ft.FullName 'sub\old.txt')).LastWriteTime = [datetime]'2020-06-01'
+          Set-Content -Path (Join-Path $ft.FullName 'sub\notes.md') -Value "first line`r`nhello ZfeMagicWord there"
+          Set-Content -Path (Join-Path $ft.FullName 'plain.txt') -Value 'nothing to see'
           [System.Windows.Forms.SendKeys]::SendWait('^l')
           Start-Sleep -Milliseconds 300
           [System.Windows.Forms.SendKeys]::SendWait(($ft.FullName -replace '~', '{~}') + '{ENTER}')
@@ -565,7 +567,10 @@ jobs:
           $r3 = SearchNames 'ext:bin size:<1kb'
           "ext:bin size:<1kb → $($r3 -join ' ')"
           if (($r3 -join ',') -ne 'small.bin') { Snap "e2e-fail"; throw "ext:bin size:<1kb 的结果不对" }
-          if (-not $p.HasExited) { "✓ 搜索筛选：size: / datemodified: / kind: / ext:" } else { throw "zfe 退出了" }
+          $r4 = SearchNames 'content:zfemagicword'
+          "content:zfemagicword → $($r4 -join ' ')"
+          if (($r4 -join ',') -ne 'notes.md') { Snap "e2e-fail"; throw "content: 的结果不对" }
+          if (-not $p.HasExited) { "✓ 搜索筛选：size: / datemodified: / kind: / ext: / content:" } else { throw "zfe 退出了" }
 
           # 文件夹大小：a-big（3 MB，在子文件夹里）、m-small（10 B）、z-mid（1 MB）。按名字是 a、m、z；
           # 命令面板“按大小排序”（adxpx）后从小到大应该是 m-small、z-mid、a-big（没算出文件夹大小的话还是按名字）

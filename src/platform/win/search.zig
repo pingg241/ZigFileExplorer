@@ -21,6 +21,7 @@ const core = @import("core");
 const win32 = @import("win32.zig");
 const nt = @import("nt.zig");
 const mft = @import("mft.zig");
+const contentsearch = @import("contentsearch.zig");
 
 const HANDLE = windows.HANDLE;
 const scan_buf_size = 64 * 1024;
@@ -105,6 +106,8 @@ const Ctx = struct {
     matcher: *const core.search.Matcher,
     sink: *Sink,
     cancel: Cancel,
+    /// content: 筛选（没有时为 null）
+    needles: ?*const core.contentmatch.Needles = null,
     lock: win32.SRWLOCK = .{},
     cond: win32.CONDITION_VARIABLE = .{},
     jobs: std.ArrayList(Job) = .empty,
@@ -119,7 +122,7 @@ const Ctx = struct {
         win32.WakeConditionVariable(&c.cond);
     }
 
-    fn worker(c: *Ctx, buf: *align(8) [scan_buf_size]u8) void {
+    fn worker(c: *Ctx, buf: *align(8) [scan_buf_size]u8, rbuf: []u8) void {
         var local: core.entries.List = .{};
         defer {
             c.sink.merge(c.gpa, &local);
@@ -136,7 +139,7 @@ const Ctx = struct {
             };
             win32.ReleaseSRWLockExclusive(&c.lock);
 
-            c.runJob(job, buf, &local);
+            c.runJob(job, buf, rbuf, &local);
 
             win32.AcquireSRWLockExclusive(&c.lock);
             c.outstanding -= 1;
@@ -154,7 +157,7 @@ const Ctx = struct {
         }
     }
 
-    fn runJob(c: *Ctx, job: Job, buf: *align(8) [scan_buf_size]u8, local: *core.entries.List) void {
+    fn runJob(c: *Ctx, job: Job, buf: *align(8) [scan_buf_size]u8, rbuf: []u8, local: *core.entries.List) void {
         const name = if (job.parent) |_| job.rel[(if (std.mem.lastIndexOfScalar(u16, job.rel, '\\')) |i| i + 1 else 0)..] else c.root_nt;
         const opened = if (c.cancel.requested()) null else nt.open(
             if (job.parent) |p| p.handle else null,
@@ -194,7 +197,11 @@ const Ctx = struct {
             var it: core.dirinfo.Iterator = .init(buf[0..iosb.Information]);
             while (it.next() catch break) |e| {
                 const descend = e.attrs.DIRECTORY and !e.attrs.REPARSE_POINT;
-                const hit = c.matcher.matchesEntry(e.name, e.attrs.DIRECTORY, e.size, e.mtime);
+                var hit = c.matcher.matchesEntry(e.name, e.attrs.DIRECTORY, e.size, e.mtime);
+                if (hit) if (c.needles) |nd| {
+                    // 名字和其余条件都对上了才读内容
+                    hit = !contentsearch.skip(e.name, e.size) and contentsearch.fileContains(h, e.name, nd, rbuf);
+                };
                 if (!descend and !hit) continue;
                 const rel = joinRel(c.gpa, node.rel, e.name) catch continue;
                 if (hit) {
@@ -231,7 +238,14 @@ pub fn run(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const core.se
     const bufs = try gpa.alignedAlloc(u8, .@"8", n_threads * scan_buf_size);
     defer gpa.free(bufs);
 
-    var ctx: Ctx = .{ .gpa = gpa, .root_nt = root_nt, .matcher = matcher, .sink = sink, .cancel = cancel };
+    var nd: core.contentmatch.Needles = undefined;
+    const want_content = matcher.filter.content.len > 0;
+    if (want_content) nd = contentsearch.needles(matcher.filter.content);
+    const rbufs = try gpa.alloc(u8, if (want_content) n_threads * contentsearch.buf_size else 0);
+    defer gpa.free(rbufs);
+    const rsz: usize = if (want_content) contentsearch.buf_size else 0;
+
+    var ctx: Ctx = .{ .gpa = gpa, .root_nt = root_nt, .matcher = matcher, .sink = sink, .cancel = cancel, .needles = if (want_content) &nd else null };
     defer ctx.jobs.deinit(gpa);
     try ctx.push(.{ .parent = null, .rel = try gpa.alloc(u16, 0) });
 
@@ -240,9 +254,9 @@ pub fn run(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const core.se
     defer for (threads_buf[0..spawned]) |t| t.join();
     while (spawned + 1 < n_threads) : (spawned += 1) {
         const b: *align(8) [scan_buf_size]u8 = @alignCast(bufs[(spawned + 1) * scan_buf_size ..][0..scan_buf_size]);
-        threads_buf[spawned] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Ctx.worker, .{ &ctx, b }) catch break;
+        threads_buf[spawned] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Ctx.worker, .{ &ctx, b, rbufs[(spawned + 1) * rsz ..][0..rsz] }) catch break;
     }
-    ctx.worker(bufs[0..scan_buf_size]);
+    ctx.worker(bufs[0..scan_buf_size], rbufs[0..rsz]);
 }
 
 // ---------------------------------------------------------------- 用卷索引搜
@@ -337,9 +351,14 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
     defer if (root_h) |rh| nt.close(rh);
     const n = found.ends.items.len;
     const n_threads: usize = @max(1, @min(8, @min(std.Thread.getCpuCount() catch 1, (n + 511) / 512)));
+    var nd: core.contentmatch.Needles = undefined;
+    const want_content = matcher.filter.content.len > 0;
+    if (want_content) nd = contentsearch.needles(matcher.filter.content);
     const Part = struct {
-        fn run(gpa_: std.mem.Allocator, f: *const Found, root: ?HANDLE, m: *const core.search.Matcher, s: *Sink, c: Cancel, from: usize, to: usize) void {
+        fn run(gpa_: std.mem.Allocator, f: *const Found, root: ?HANDLE, m: *const core.search.Matcher, s: *Sink, c: Cancel, needles: ?*const core.contentmatch.Needles, from: usize, to: usize) void {
             var local: core.entries.List = .{};
+            const rbuf: []u8 = if (needles != null) (gpa_.alloc(u8, contentsearch.buf_size) catch return) else &.{};
+            defer gpa_.free(rbuf);
             defer {
                 s.merge(gpa_, &local);
                 local.deinit(gpa_);
@@ -362,6 +381,9 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
                 }
                 // 大小 / 修改时间的筛选：索引里没有，查到了才能判断
                 if (!m.filter.okMeta(e.attrs.DIRECTORY, e.size, e.mtime)) continue;
+                if (needles) |ndl| {
+                    if (root == null or contentsearch.skip(p, e.size) or !contentsearch.fileContains(root, p, ndl, rbuf)) continue;
+                }
                 local.append(gpa_, p, e) catch {};
                 if (local.len() >= flush_every) s.merge(gpa_, &local);
             }
@@ -372,12 +394,12 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
     for (1..n_threads) |k| {
         const from = @min(n, k * chunk);
         const to = @min(n, (k + 1) * chunk);
-        threads[k] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Part.run, .{ gpa, &found, root_h, matcher, sink, cancel, from, to }) catch blk: {
-            Part.run(gpa, &found, root_h, matcher, sink, cancel, from, to);
+        threads[k] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Part.run, .{ gpa, &found, root_h, matcher, sink, cancel, if (want_content) &nd else null, from, to }) catch blk: {
+            Part.run(gpa, &found, root_h, matcher, sink, cancel, if (want_content) &nd else null, from, to);
             break :blk null;
         };
     }
-    Part.run(gpa, &found, root_h, matcher, sink, cancel, 0, @min(n, chunk));
+    Part.run(gpa, &found, root_h, matcher, sink, cancel, if (want_content) &nd else null, 0, @min(n, chunk));
     for (threads) |th| if (th) |t| t.join();
     return true;
 }
