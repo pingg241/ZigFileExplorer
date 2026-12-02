@@ -24,6 +24,7 @@ const App = @import("App.zig");
 const binview = @import("binview.zig");
 const quickaccess = @import("../platform/win/quickaccess.zig");
 const cloudroots = @import("../platform/win/cloudroots.zig");
+const galleryview = @import("galleryview.zig");
 const recentview = @import("recentview.zig");
 const libview = @import("libview.zig");
 const networkview = @import("networkview.zig");
@@ -41,7 +42,7 @@ pub const default_w: f32 = 230;
 /// 拖动调整宽度的热区（右边缘两侧各几 DIP）
 pub const grip: f32 = 4;
 
-pub const Kind = enum { recent, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library, network, profile, control };
+pub const Kind = enum { recent, gallery, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library, network, profile, control };
 
 pub const Node = struct {
     kind: Kind,
@@ -132,7 +133,7 @@ pub const Pane = struct {
     /// 展开第 i 个节点：列出它下面的子文件夹（“此电脑”列出驱动器），插在它后面。
     pub fn expand(pane: *Pane, gpa: Allocator, i: usize) !void {
         const node = pane.nodes.items[i];
-        if (node.expanded or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .library or node.kind == .network or node.kind == .control) return;
+        if (node.expanded or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .gallery or node.kind == .library or node.kind == .network or node.kind == .control) return;
         const depth = node.depth + 1;
         var at = i + 1;
         if (node.kind == .libraries) {
@@ -227,11 +228,18 @@ pub const Pane = struct {
 
     /// 最上面一组：“主文件夹”和云盘，后面一条分隔线（资源管理器里 OneDrive 和“主文件夹”在同一组）。
     /// `recent_dir` 是“最近使用的项目”文件夹的真实路径（拿它的系统图标）。
-    pub fn setTop(pane: *Pane, gpa: Allocator, recent_dir: []const u16, roots: []const cloudroots.Root) void {
+    pub fn setTop(pane: *Pane, gpa: Allocator, recent_dir: []const u16, pictures_dir: []const u16, roots: []const cloudroots.Root) void {
         pane.add(gpa, 0, .recent, 0, recentview.home_path, L("主文件夹")) catch return;
         pane.nodes.items[0].has_children = false;
         pane.nodes.items[0].icon_path = gpa.dupe(u16, recent_dir) catch &.{};
         var at: usize = 1;
+        // “图库”在“主文件夹”下面（Windows 11），图标用“图片”文件夹的
+        if (pictures_dir.len > 0) {
+            pane.add(gpa, at, .gallery, 0, galleryview.path, L("图库")) catch return;
+            pane.nodes.items[at].has_children = false;
+            pane.nodes.items[at].icon_path = gpa.dupe(u16, pictures_dir) catch &.{};
+            at += 1;
+        }
         for (roots) |*r| {
             pane.add(gpa, at, .cloud, 0, r.path, r.label) catch return;
             pane.nodes.items[at].shell_id = r.shellId();
@@ -542,7 +550,7 @@ fn iconAsk(n: Node) @import("icons.zig").Ask {
         .cloud => .{ .kind = .shell, .id = n.shell_id },
         // CLSID_NetworkExplorerFolder（shobjidl.h）
         .network => .{ .kind = .shell, .id = L("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}") },
-        .recent => blk: {
+        .recent, .gallery => blk: {
             const cut = std.mem.lastIndexOfScalar(u16, n.icon_path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.icon_path[0..cut], .id = n.icon_path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
         },

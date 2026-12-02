@@ -127,7 +127,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库、详细信息窗格、网络
+      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -1671,6 +1671,40 @@ jobs:
           WaitFor { -not (Test-Path $madeLib2) } '在“库”里 Delete 把库删到回收站'
           Remove-Item $e2eLib -ErrorAction SilentlyContinue
           if (-not $p.HasExited) { "✓ 库的写操作：新建文件夹 / 粘贴 / 重命名 / 永久删除都进默认保存位置；新建库、改名、删除" } else { throw "zfe 退出了" }
+
+          # 图库：“图片”里放两张图（一张在子文件夹里、改成去年三月）和一个 txt；命令面板“打开图库”，全选复制路径：两张图都在，txt 不在
+          $pics = [Environment]::GetFolderPath('MyPictures')
+          $galSub = New-Item -ItemType Directory -Force (Join-Path $pics 'zfe-gallery-sub')
+          $img1 = Join-Path $pics 'zfe-gal-1.png'
+          $img2 = Join-Path $galSub.FullName 'zfe-gal-2.png'
+          foreach ($f in $img1, $img2) {
+            $bm = New-Object System.Drawing.Bitmap 64, 48
+            [System.Drawing.Graphics]::FromImage($bm).Clear([System.Drawing.Color]::CornflowerBlue)
+            $bm.Save($f, [System.Drawing.Imaging.ImageFormat]::Png)
+            $bm.Dispose()
+          }
+          (Get-Item $img2).LastWriteTime = Get-Date -Year 2025 -Month 3 -Day 15
+          $galTxt = Join-Path $pics 'zfe-gal-note.txt'
+          Set-Content -Path $galTxt -Value 'not a picture'
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('gallery')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*图库*' } '命令面板打开图库'
+          Start-Sleep -Milliseconds 2500
+          Snap "e2e-gallery"
+          Set-Clipboard -Value 'none'
+          [System.Windows.Forms.SendKeys]::SendWait('^a')
+          Start-Sleep -Milliseconds 200
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          Start-Sleep -Milliseconds 400
+          $gc = Get-Clipboard -Raw
+          "图库里全选复制路径：$gc"
+          Remove-Item -Recurse -Force $galSub.FullName, $img1, $galTxt -ErrorAction SilentlyContinue
+          if (-not $gc -or -not $gc.Contains($img1) -or -not $gc.Contains($img2)) { Snap "e2e-fail"; throw "图库里没有列出「图片」里的两张图（含子文件夹里的）" }
+          if ($gc.Contains($galTxt)) { Snap "e2e-fail"; throw "图库里列出了 txt 文件" }
+          "✓ 图库：图片文件夹（含子文件夹）里的图片按月份分组列出，不列别的文件"
 
           # 网络：在局域网里找计算机（runner 上多半找不到，只确认不崩、能显示）
           [System.Windows.Forms.SendKeys]::SendWait('^l')

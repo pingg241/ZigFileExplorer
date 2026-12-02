@@ -343,6 +343,7 @@ pub fn commit(self: *App, raw: []u16) void {
     if (recentview.isRecentPath(s)) return self.navigate(recentview.path, .push) catch |e| self.report(e);
     if (recentview.isHomePath(s)) return self.navigate(recentview.home_path, .push) catch |e| self.report(e);
     if (libview.isLibPath(s)) return self.navigate(s, .push) catch |e| self.report(e);
+    if (@import("galleryview.zig").isGalleryPath(s)) return self.navigate(s, .push) catch |e| self.report(e);
     if (networkview.isNetworkPath(s)) return self.navigate(networkview.path, .push) catch |e| self.report(e);
 
     // 长路径最长 32767 个字符，几块缓冲区放在堆上，不占 UI 线程的栈

@@ -52,6 +52,22 @@ pub fn libraryFolder(buf: *[core.path.max_len]u16) ?[]const u16 {
     return knownFolder(&FOLDERID_Libraries, buf);
 }
 
+pub const FOLDERID_Pictures: std.os.windows.GUID = .{ .Data1 = 0x33e28130, .Data2 = 0x4e1e, .Data3 = 0x4676, .Data4 = .{ 0x83, 0x5a, 0x98, 0x39, 0x5c, 0x3b, 0xc3, 0xbb } }; // knownfolders.h
+
+/// “图片”文件夹（FOLDERID_Pictures）的真实路径。
+pub fn picturesFolder(buf: *[core.path.max_len]u16) ?[]const u16 {
+    return knownFolder(&FOLDERID_Pictures, buf);
+}
+
+/// “图片”库（Pictures.library-ms，文件名不随语言变）。
+pub fn picturesLibrary(libs: *const Libs) ?*const Lib {
+    for (libs.items) |*l| {
+        const base = l.file[(std.mem.lastIndexOfScalar(u16, l.file, '\\') orelse 0) + 1 ..];
+        if (eqlNoCase(base, L("Pictures.library-ms"))) return l;
+    }
+    return null;
+}
+
 fn knownFolder(id: *const std.os.windows.GUID, buf: *[core.path.max_len]u16) ?[]const u16 {
     var raw: ?[*:0]u16 = null;
     if (win32.SHGetKnownFolderPath(id, 0, null, &raw) < 0) return null;

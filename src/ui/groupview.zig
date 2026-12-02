@@ -112,6 +112,15 @@ pub fn rankItems(self: *App, key: Key, order: []const u32, ranks: []u16) ?usize 
         .dimensions, .duration, .authors, .title, .tags, .rating => {
             n_ranks = propRanks(self, key, order, ranks) orelse return null;
         },
+        .month => {
+            // 每个出现过的年月一组，新的在前
+            const clk = win32.searchClock();
+            const mt = s.items(.mtime);
+            const vals = gpa.alloc(groups.Value, order.len) catch return null;
+            defer gpa.free(vals);
+            for (order, vals) |idx, *v| v.* = .{ .has = true, .num = std.math.maxInt(u32) - groups.monthOf(mt[idx], clk.bias) };
+            n_ranks = (groups.distinctRanks(gpa, vals, ranks) catch return null) orelse return null;
+        },
         .section => {
             // 主文件夹：前 home_quick 项是快速访问的文件夹，其余是最近使用的文件
             n_ranks = 2;
@@ -217,6 +226,7 @@ pub fn rankLabel(self: *App, key: Key, rank: u16, idx: u32, buf: *[40]u16) []con
             break :blk self.type_names.get(self.list.baseName(idx), a.DIRECTORY);
         },
         .section => if (rank == 0) L("快速访问") else L("最近使用的文件"),
+        .month => groups.monthLabel(groups.monthOf(self.list.items.items(.mtime)[idx], win32.searchClock().bias), buf),
         .dimensions, .duration, .authors, .title, .tags, .rating => unreachable, // 上面处理了
     };
 }

@@ -27,6 +27,8 @@ pub const Key = enum(u8) {
     rating,
     /// 主文件夹的“快速访问 / 最近使用的文件”（只在主文件夹里有）
     section,
+    /// 按修改日期的年月分组（“2026年11月”，新的在前；图库默认这样分）
+    month,
 
     pub fn label(k: Key) []const u8 {
         return switch (k) {
@@ -44,6 +46,7 @@ pub const Key = enum(u8) {
             .tags => "标记",
             .rating => "分级",
             .section => "位置",
+            .month => "月份",
         };
     }
 
@@ -52,6 +55,34 @@ pub const Key = enum(u8) {
         return @backingInt(k) >= @backingInt(Key.dimensions) and @backingInt(k) <= @backingInt(Key.rating);
     }
 };
+
+/// FILETIME（UTC，100 ns）加上本地时区偏移 `bias` 之后所在的年月：year * 12 + (month - 1)。1970 年以前的都算 1970 年 1 月。
+pub fn monthOf(ft: i64, bias: i64) u32 {
+    const unix_100ns = ft + bias - 116_444_736_000_000_000;
+    if (unix_100ns <= 0) return 1970 * 12;
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@divTrunc(unix_100ns, 10_000_000)) };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    return @as(u32, yd.year) * 12 + (@as(u32, md.month.numeric()) - 1);
+}
+
+/// 年月组的名字（“2026年11月”）。
+pub fn monthLabel(ym: u32, buf: []u16) []const u16 {
+    var b8: [32]u8 = undefined;
+    const s = std.fmt.bufPrint(&b8, "{d}年{d}月", .{ ym / 12, ym % 12 + 1 }) catch return &.{};
+    const n = std.unicode.utf8ToUtf16Le(buf, s) catch return &.{};
+    return buf[0..n];
+}
+
+test "按年月分组" {
+    // 2026-11-30 23:30 UTC：东八区（bias = +8 小时）已经是 12 月 1 日
+    const ft: i64 = (1_796_081_400) * 10_000_000 + 116_444_736_000_000_000;
+    try std.testing.expectEqual(@as(u32, 2026 * 12 + 10), monthOf(ft, 0));
+    try std.testing.expectEqual(@as(u32, 2026 * 12 + 11), monthOf(ft, 8 * 36_000_000_000));
+    try std.testing.expectEqual(@as(u32, 1970 * 12), monthOf(0, 0));
+    var b: [16]u16 = undefined;
+    try std.testing.expectEqualSlices(u16, L("2026年12月"), monthLabel(2026 * 12 + 11, &b));
+}
 
 /// 按“不同的值”分组时每一项的值：`num` 先比（尺寸 = 像素数），再按 `text` 自然顺序比。
 /// `has` 为假的（没有这个属性）归到最后一组“未指定”。

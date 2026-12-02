@@ -285,9 +285,11 @@ const cmd_new = 7;
 const cmd_rename = 8;
 const cmd_props = 9;
 
-/// 右键菜单。返回 false：交给系统菜单（选中项都在同一个文件夹里）。
+/// 右键菜单（库，也给图库用：两者的列表都是完整路径）。返回 false：交给系统菜单（选中项都在同一个文件夹里）。
 pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) bool {
-    if (inLibrary(self) and on_selection and self.selected.count() > 0 and sameParent(self)) return false;
+    const gallery = @import("galleryview.zig").active(self);
+    const full = inLibrary(self) or gallery;
+    if (full and on_selection and self.selected.count() > 0 and sameParent(self)) return false;
     // 库里的空白处：默认保存位置那个文件夹的背景菜单（粘贴、新建都进默认保存位置，和资源管理器一样），外加“管理库”
     if (inLibrary(self) and !(on_selection and self.selected.count() > 0)) {
         if (self.writeDir()) |dir| {
@@ -304,7 +306,7 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) bool {
     defer _ = win32.DestroyMenu(menu);
     if (on_selection and self.selected.count() > 0) {
         _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_DEFAULT, cmd_open, L("打开(&O)"));
-        if (inLibrary(self)) {
+        if (full) {
             _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_location, L("打开文件所在的位置(&I)"));
             _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
             _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_copy_path, L("复制路径(&A)"));
@@ -321,7 +323,7 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) bool {
     } else {
         if (inLibrary(self)) {
             _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_manage, L("管理库(&M)..."));
-        } else {
+        } else if (!gallery) {
             _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_new, L("新建库(&N)"));
         }
         _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_refresh, L("刷新(&E)"));
@@ -332,7 +334,7 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) bool {
         cmd_location => recentview.openLocation(self),
         cmd_copy_path => self.copyPath(),
         cmd_recycle => self.recycleSelection(),
-        cmd_refresh => load(self) catch |e| self.report(e),
+        cmd_refresh => self.refresh() catch |e| self.report(e),
         cmd_manage => manageFocused(self),
         cmd_new => newLibrary(self),
         cmd_rename => self.runCommand(.rename),

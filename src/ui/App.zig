@@ -57,6 +57,7 @@ const cloudview = @import("cloudview.zig");
 const recentview = @import("recentview.zig");
 const libview = @import("libview.zig");
 const searchsuggest = @import("searchsuggest.zig");
+const galleryview = @import("galleryview.zig");
 const networkview = @import("networkview.zig");
 const history = @import("history.zig");
 const libraries = @import("../platform/win/libraries.zig");
@@ -239,6 +240,8 @@ dp_hits: detailspane.Hits = .{},
 palette: palette_mod.State = .{},
 /// 搜索框下面的历史 / 建议
 suggest: searchsuggest.State = .{},
+/// 图库（后台在找图片和视频）
+gallery: galleryview.State = .{},
 /// 地址栏面包屑（见 address.zig），换目录时重建
 crumbs: std.ArrayList(addressbar.Crumb) = .empty,
 /// 正在显示子文件夹菜单的那一段（菜单弹出期间保持高亮）
@@ -355,7 +358,8 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.cloud = cloudroots.list(gpa) catch .{};
     {
         var rb: [core.path.max_len]u16 = undefined;
-        self.nav.setTop(gpa, recent_mod.recentFolder(&rb) orelse &.{}, self.cloud.items);
+        var pb: [core.path.max_len]u16 = undefined;
+        self.nav.setTop(gpa, recent_mod.recentFolder(&rb) orelse &.{}, libraries.picturesFolder(&pb) orelse &.{}, self.cloud.items);
     }
     self.libs = libraries.list(gpa, true) catch .{ .arena = .init(gpa) };
     self.nav.setLibraries(gpa, &self.libs);
@@ -470,6 +474,28 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
 
     if (!binview.active(self)) binview.clear(self);
     if (!recentview.active(self)) recentview.clear(self);
+    if (!galleryview.active(self)) galleryview.clear(self);
+    if (galleryview.active(self)) {
+        self.loader.invalidate();
+        self.stopWatcher();
+        zipview.close(self);
+        if (mode != .silent) {
+            // 默认：新的在前、按月份分组、大图标（资源管理器的图库就是这样）
+            if (viewmem.get(target)) |sv| {
+                self.sort_key = sv.sort_key;
+                self.sort_dir = sv.sort_dir;
+                self.group_by = sv.group;
+                self.view = sv.view;
+            } else {
+                self.sort_key = .modified;
+                self.sort_dir = .desc;
+                self.group_by = .month;
+                self.view = .large;
+            }
+        }
+        try galleryview.load(self);
+        return;
+    }
     if (recentview.active(self)) {
         self.loader.invalidate();
         self.stopWatcher();
@@ -1430,7 +1456,7 @@ fn typeAhead(self: *App, ch: u16, time: u32) void {
     }
 }
 
-fn startsWithIgnoreCase(s: []const u16, prefix: []const u16) bool {
+pub fn startsWithIgnoreCase(s: []const u16, prefix: []const u16) bool {
     for (s[0..prefix.len], prefix) |a, b| {
         const fa = if (a < 128) std.ascii.toLower(@intCast(a)) else a;
         const fb = if (b < 128) std.ascii.toLower(@intCast(b)) else b;
@@ -2526,7 +2552,7 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     self.endRename(true);
     if (binview.active(self)) return binview.contextMenu(self, pt, on_selection);
     if (recentview.active(self)) return recentview.contextMenu(self, pt, on_selection);
-    if (libview.active(self) and libview.contextMenu(self, pt, on_selection)) return;
+    if ((libview.active(self) or galleryview.active(self)) and libview.contextMenu(self, pt, on_selection)) return;
     if (networkview.active(self) and !on_selection) return; // “网络”不是文件夹，没有空白处菜单
     if (zipview.active(self)) return zipview.contextMenu(self, pt, on_selection);
     var buf: [core.path.max_len + 1]u16 = undefined;
@@ -2650,7 +2676,7 @@ fn deletePermanently(self: *App) void {
     if (zipview.active(self)) return zipview.readOnly(self);
     if (networkview.active(self)) return;
     if (libview.active(self) and !libview.inLibrary(self)) return;
-    if (libview.inLibrary(self) and !libview.sameParent(self)) return self.setNotice("选中的项目在不同的文件夹里，永久删除一次只能对同一个文件夹里的项目做", .{}, true);
+    if (self.fullNames() and !libview.sameParent(self)) return self.setNotice("选中的项目在不同的文件夹里，永久删除一次只能对同一个文件夹里的项目做", .{}, true);
     const count = self.selected.count();
     if (count == 0) return;
     self.endRename(false);
@@ -2777,7 +2803,7 @@ pub fn newFolder(self: *App) void {
 
 fn beginRename(self: *App) void {
     // 库里面（完整路径）和“库”这一层（改的是库的名字）可以重命名；其余平铺视图不行
-    const lib_ok = libview.active(self) and (libview.inLibrary(self) or self.libs.items.len > 0);
+    const lib_ok = (libview.active(self) and (libview.inLibrary(self) or self.libs.items.len > 0)) or galleryview.active(self);
     if (self.path.items.len == 0 or self.edit != null or (self.flatView() and !lib_ok) or netview.active(self)) return;
     if (zipview.active(self)) return zipview.readOnly(self);
     const row = self.focus orelse return;
@@ -3007,7 +3033,7 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
             const n = self.nav.nodes.items[i];
             const p: []const u16 = switch (n.kind) {
                 .cloud, .known, .pinned, .drive, .folder, .profile => n.path,
-                .recent, .libraries, .library, .network => return null,
+                .recent, .gallery, .libraries, .library, .network => return null,
                 .bin => L("::{645FF040-5081-101B-9F08-00AA002F954E}"),
                 .separator, .computer, .control => return null,
             };
@@ -3316,6 +3342,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .compress_tar => zipview.compressSelection(self, .tar),
         .compress_tar_gz => zipview.compressSelection(self, .tar_gz),
         .compress_7z => zipview.compressSelection(self, .sevenz),
+        .gallery => try self.navigate(galleryview.path, .push),
         .clear_search_history => searchsuggest.clearAll(self),
         .new_library => {
             if (!libview.active(self) or libview.inLibrary(self)) try self.navigate(libview.root, .push);
@@ -3731,6 +3758,14 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             searchbox.onResults(self, wp);
             return 0;
         },
+        galleryview.WM_GALLERY => {
+            galleryview.onResults(self, wp);
+            return 0;
+        },
+        galleryview.WM_GALLERY_DONE => {
+            galleryview.onDone(self, @ptrFromInt(@as(usize, @bitCast(lp))));
+            return 0;
+        },
         searchbox.WM_SEARCH_DONE => {
             searchbox.onDone(self, @ptrFromInt(@as(usize, @bitCast(lp))));
             return 0;
@@ -3906,6 +3941,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             transfer.deinit(self);
             self.props.deinit(self.gpa);
             self.suggest.deinit(self.gpa);
+            self.gallery.deinit();
             self.col_filter.deinit(self.gpa);
             if (self.xfer.job) |j| j.destroy(); // 冲突对话框还开着：没开始，直接释放
             self.xfer.job = null;
@@ -4276,7 +4312,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         else switch (self.status) {
             .loading => L("正在读取…"),
             .failed => |e| errorText(e),
-            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.home(self)) L("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机（对方要打开“网络发现”）") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
+            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.home(self)) L("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (galleryview.active(self)) L("“图片”里还没有照片和视频") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机（对方要打开“网络发现”）") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
             .idle => null,
         };
         if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = pr, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
@@ -4447,12 +4483,12 @@ pub fn cellText(self: *App, kind: columns_mod.Kind, idx: u32, a: entries.Attribu
 /// 列表里的名字是完整路径、不对应当前文件夹的视图（回收站、最近使用的文件）：
 /// 不能新建、重命名、粘贴进来，也不算文件夹大小。
 pub fn flatView(self: *const App) bool {
-    return binview.active(self) or recentview.active(self) or libview.active(self) or networkview.active(self);
+    return binview.active(self) or recentview.active(self) or libview.active(self) or networkview.active(self) or galleryview.active(self);
 }
 
 /// 不是文件系统路径的视图（回收站、最近使用的文件、库、网络）。
 pub fn isVirtualPath(p: []const u16) bool {
-    return binview.isBinPath(p) or recentview.isRecentPath(p) or recentview.isHomePath(p) or libview.isLibPath(p) or networkview.isNetworkPath(p);
+    return binview.isBinPath(p) or recentview.isRecentPath(p) or recentview.isHomePath(p) or libview.isLibPath(p) or networkview.isNetworkPath(p) or galleryview.isGalleryPath(p);
 }
 
 /// 名称列再分出一列（搜索结果的“所在文件夹”、回收站的“原位置”、最近使用的文件和库里的“所在文件夹”）。
@@ -4462,7 +4498,7 @@ pub fn splitNameColumn(self: *const App) bool {
 
 /// 列表里的名字就是完整路径（最近使用的文件、库里面）。
 pub fn fullNames(self: *const App) bool {
-    return recentview.active(self) or libview.inLibrary(self);
+    return recentview.active(self) or libview.inLibrary(self) or galleryview.active(self);
 }
 
 /// 列标题文字（此电脑、回收站、最近使用的文件里有几列换了名字）。
