@@ -19,6 +19,7 @@ pub const lzma = @import("lzma.zig");
 pub const sevenzip = @import("sevenzip.zig");
 pub const xz = @import("xz.zig");
 pub const crc32 = @import("crc32.zig");
+pub const inflate = @import("inflate.zig");
 pub const compare = @import("compare.zig");
 pub const lnk = @import("lnk.zig");
 pub const library = @import("library.zig");
@@ -47,6 +48,7 @@ test {
     _ = sevenzip;
     _ = xz;
     _ = crc32;
+    _ = inflate;
     _ = compare;
     _ = lnk;
     _ = library;

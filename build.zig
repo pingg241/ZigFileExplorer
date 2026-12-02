@@ -85,6 +85,8 @@ pub fn build(b: *std.Build) void {
             .target = host,
             .optimize = optimize,
         }),
+        // 用 LLVM 后端：crc32.zig 的 PCLMULQDQ 路径只在 LLVM 下编进去，测试要覆盖到它
+        .use_llvm = true,
     });
     const test_step = b.step("test", "在构建主机上运行核心模块的单元测试");
     test_step.dependOn(&b.addRunArtifact(core_tests).step);

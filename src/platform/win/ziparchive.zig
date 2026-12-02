@@ -423,6 +423,8 @@ const Ctx = struct {
     fn worker(c: *Ctx) void {
         var pbuf: [core.path.max_len + 1]u16 = undefined;
         var wbuf: [256 * 1024]u8 = undefined;
+        var scratch: zip.Scratch = .{ .gpa = std.heap.page_allocator }; // 解码表、整条输出缓冲：每个线程一份
+        defer scratch.deinit();
         while (true) {
             const k = c.next.fetchAdd(1, .monotonic);
             if (k >= c.files.len) return;
@@ -432,7 +434,7 @@ const Ctx = struct {
                 _ = c.stats.failed.fetchAdd(1, .monotonic);
                 continue;
             };
-            switch (writeOne(c.a, e, c.folders, p, &wbuf)) {
+            switch (writeOne(c.a, e, c.folders, p, &wbuf, &scratch)) {
                 .ok => {
                     _ = c.stats.files.fetchAdd(1, .monotonic);
                     _ = c.stats.bytes.fetchAdd(e.size, .monotonic);
@@ -446,7 +448,7 @@ const Ctx = struct {
 
 const WriteResult = enum { ok, exists, failed };
 
-fn writeOne(a: *const Archive, e: Entry, folders: []const ?[]u8, path: [:0]const u16, buf: []u8) WriteResult {
+fn writeOne(a: *const Archive, e: Entry, folders: []const ?[]u8, path: [:0]const u16, buf: []u8, scratch: *zip.Scratch) WriteResult {
     const h = win32.CreateFileW(path, win32.GENERIC_WRITE | 0x00010000, 0, null, win32.CREATE_NEW, win32.FILE_ATTRIBUTE_NORMAL, null); // | DELETE：失败时删掉半截文件
     if (h == win32.INVALID_HANDLE_VALUE) {
         return if (windows.GetLastError() == .FILE_EXISTS) .exists else .failed;
@@ -454,7 +456,7 @@ fn writeOne(a: *const Archive, e: Entry, folders: []const ?[]u8, path: [:0]const
     defer windows.CloseHandle(h);
     var fw: FileWriter = .init(h, buf);
     const ok = switch (e.src) {
-        .zip => |z| if (zip.extract(a.bytes, z, &fw.writer)) true else |_| false,
+        .zip => |z| if (zip.extractWith(a.bytes, z, &fw.writer, scratch)) true else |_| false,
         .tar => |off| blk: {
             fw.writer.writeAll(a.bytes[off..][0..@intCast(e.size)]) catch break :blk false;
             fw.writer.flush() catch break :blk false;

@@ -3004,9 +3004,10 @@ fn benchTar(gpa: std.mem.Allocator, base: [:0]const u16) !void {
     }
     try out.print("压缩包里共 {d} 个条目。Shell 打开压缩包会在进程里留缓存，所以第 1 次和之后分开列。\n\n", .{total});
     try out.print("| 打开 tar.gz、列出根文件夹 | 第 1 次 | 之后最快（3 次） | 根下条目 |\n|---|---:|---:|---:|\n", .{});
-    try out.print("| **zfe：整个解到内存（Zig 标准库 gzip）+ std.tar 解析条目头** | {d:.1} ms | {d:.1} ms | {d} |\n", .{ open_t.first, open_t.best, root_n });
+    try out.print("| **zfe：整个解到内存（自写 DEFLATE 解码）+ std.tar 解析条目头** | {d:.1} ms | {d:.1} ms | {d} |\n", .{ open_t.first, open_t.best, root_n });
     try shellOpenRow(gpa, tp, "tar");
     try out.flush();
+    try gunzipRows(gpa, tp);
 
     const cpus = @min(16, std.Thread.getCpuCount() catch 4);
     var counts: [3]TreeCount = .{ .{}, .{}, .{} };
@@ -3016,6 +3017,71 @@ fn benchTar(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         .{ .name = "Windows 自带 tar.exe（bsdtar / libarchive，资源管理器打开 tar 用的同一个库）", .threads = 0, .dir = L("tgz-bsdtar") },
     }, tarCmd, &counts);
     try out.print("\n检查：解出的文件数和字节数{s}。\n", .{if (ok) "一致" else "不一致"});
+    try out.flush();
+}
+
+/// 整个文件读进内存。
+fn readWholeFile(gpa: std.mem.Allocator, path: [:0]const u16) ![]u8 {
+    const h = win32.CreateFileW(path, win32.GENERIC_READ, 1, null, win32.OPEN_EXISTING, win32.FILE_FLAG_SEQUENTIAL_SCAN, null);
+    if (h == win32.INVALID_HANDLE_VALUE) return error.OpenFailed;
+    defer _ = windows.CloseHandle(h);
+    var bytes: std.ArrayList(u8) = .empty;
+    errdefer bytes.deinit(gpa);
+    var buf: [1 << 16]u8 = undefined;
+    while (true) {
+        var got: u32 = 0;
+        if (!win32.ReadFile(h, &buf, buf.len, &got, null).toBool()) return error.ReadFailed;
+        if (got == 0) break;
+        try bytes.appendSlice(gpa, buf[0..got]);
+    }
+    return bytes.toOwnedSlice(gpa);
+}
+
+/// 标准库解开（可能多个成员的）gzip：zfe 换成自写解码器之前的做法。
+fn stdGunzip(gpa: std.mem.Allocator, bytes: []const u8, limit: usize) ![]u8 {
+    var in: std.Io.Reader = .fixed(bytes);
+    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+    defer gpa.free(window);
+    var outl: std.ArrayList(u8) = .empty;
+    errdefer outl.deinit(gpa);
+    while (true) {
+        var d: std.compress.flate.Decompress = .init(&in, .gzip, window);
+        const part = try d.reader.allocRemaining(gpa, .limited(limit - outl.items.len));
+        defer gpa.free(part);
+        try outl.appendSlice(gpa, part);
+        const rest = in.buffered();
+        if (rest.len < 2 or rest[0] != 0x1F or rest[1] != 0x8B) break;
+    }
+    return outl.toOwnedSlice(gpa);
+}
+
+/// gzip 解压单独比：自写 DEFLATE 解码器 vs Zig 标准库（文件已在内存里，只算解压 + 校验）。
+fn gunzipRows(gpa: std.mem.Allocator, path: [:0]const u16) !void {
+    const bytes = try readWholeFile(gpa, path);
+    defer gpa.free(bytes);
+    const limit: usize = 4 << 30;
+    var best: [2]f64 = .{ std.math.inf(f64), std.math.inf(f64) };
+    var hashes: [2]u64 = .{ 0, 1 };
+    var len: usize = 0;
+    for (0..3) |_| {
+        for (0..2) |k| {
+            const t0 = qpc();
+            const r = if (k == 0) try core.inflate.gunzip(gpa, bytes, limit) else try stdGunzip(gpa, bytes, limit);
+            best[k] = @min(best[k], msSince(t0));
+            hashes[k] = std.hash.Wyhash.hash(0, r);
+            len = r.len;
+            gpa.free(r);
+        }
+    }
+    const mbs = struct {
+        fn f(n: usize, ms: f64) f64 {
+            return @as(f64, @floatFromInt(n)) / (1 << 20) / (ms / 1000);
+        }
+    }.f;
+    try out.print("\n只算 gzip 解压（{d} 字节解开成 {d} 字节，文件已在内存里，3 次取最快）：\n\n| 做法 | 耗时 | 吞吐 |\n|---|---:|---:|\n", .{ bytes.len, len });
+    try out.print("| **zfe 自写 DEFLATE 解码（整块输出、64 位位缓冲、查表）+ CRC32（PCLMULQDQ：{s}）** | {d:.1} ms | {d:.0} MiB/s |\n", .{ if (core.crc32.usesClmul()) "用上了" else "没用上，查表", best[0], mbs(len, best[0]) });
+    try out.print("| Zig 标准库 std.compress.flate（流式，64 KiB 窗口） | {d:.1} ms | {d:.0} MiB/s |\n", .{ best[1], mbs(len, best[1]) });
+    try out.print("\n检查：两边解出的内容{s}，自写快 {d:.2} 倍。\n", .{ if (hashes[0] == hashes[1]) "一致" else "不一致", best[1] / best[0] });
     try out.flush();
 }
 
@@ -3199,10 +3265,15 @@ fn benchXz(gpa: std.mem.Allocator) !void {
         const t1 = qpc();
         const c2 = core.crc32.hash(buf);
         const m32 = msSince(t1);
+        const t1b = qpc();
+        var tc: core.crc32.Crc32 = .{};
+        tc.updateTable(buf);
+        const c2b = tc.final();
+        const m32t = msSince(t1b);
         const t2 = qpc();
         const c3 = std.hash.Crc32.hash(buf);
         const m32std = msSince(t2);
-        try out.print("单算校验：CRC64（自写 slicing-by-8）{d:.1} ms；CRC32 自写 slicing-by-16 {d:.1} ms，标准库 std.hash.Crc32 {d:.1} ms（{s}）。\n\n", .{ m64, m32, m32std, if (c2 == c3) "结果一致" else "结果不一致" });
+        try out.print("单算校验：CRC64（自写 slicing-by-8）{d:.1} ms；CRC32 自写 {s} {d:.1} ms，自写只查表（slicing-by-16）{d:.1} ms，标准库 std.hash.Crc32 {d:.1} ms（{s}）。\n\n", .{ m64, if (core.crc32.usesClmul()) "PCLMULQDQ 折叠" else "（这台机器没有 PCLMULQDQ，也是查表）", m32, m32t, m32std, if (c2 == c3 and c2b == c3) "结果一致" else "结果不一致" });
         std.mem.doNotOptimizeAway(c);
     }
     try out.print("| 解开整个 xz | 耗时 | 结果 |\n|---|---:|---|\n", .{});

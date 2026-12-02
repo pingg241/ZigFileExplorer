@@ -2,13 +2,14 @@
 //! Windows 11 的资源管理器也能打开这些（23H2 起，靠 libarchive）。
 //!
 //! 压缩的先整个解到内存：xz 用自己的解码器（xz.zig，多块并行），它不认的过滤器再退回标准库；
-//! gzip / zstd 用 Zig 标准库（std.compress.flate / zstd）。之后和 .tar 一样：
+//! gzip 用自己的 DEFLATE 解码器（inflate.zig），zstd 用 Zig 标准库（std.compress.zstd）。之后和 .tar 一样：
 //! 条目头交给 std.tar.Iterator 解析（ustar、GNU 长名字、PAX 路径都认），记下每个文件的数据在解开后的
 //! 字节里的偏移，打开、解压都直接从那里切片，不用再走一遍流（所以解压文件也能多线程）。
 
 const std = @import("std");
 const zip = @import("zip.zig");
 const xz = @import("xz.zig");
+const inflate = @import("inflate.zig");
 
 pub const Kind = enum { plain, gzip, xz, zstd };
 
@@ -30,27 +31,9 @@ pub fn decompress(gpa: std.mem.Allocator, kind: Kind, bytes: []const u8, limit: 
     var in: std.Io.Reader = .fixed(bytes);
     return switch (kind) {
         .plain => unreachable,
-        .gzip => blk: {
-            // 可能是几个 gzip 成员首尾相接（RFC 1952 第 2.2 节；zfe 自己多线程压的 tar.gz 就是这样）：
-            // 一个成员解完，后面还是 1F 8B 就接着解
-            const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
-            defer gpa.free(window);
-            var out: std.ArrayList(u8) = .empty;
-            errdefer out.deinit(gpa);
-            while (true) {
-                var d: std.compress.flate.Decompress = .init(&in, .gzip, window);
-                const part = try readAll(gpa, &d.reader, limit - out.items.len);
-                if (out.items.len == 0) {
-                    out = .fromOwnedSlice(part); // 只有一个成员（最常见）：不再复制
-                } else {
-                    defer gpa.free(part);
-                    try out.appendSlice(gpa, part);
-                }
-                const rest = in.buffered();
-                if (rest.len < 2 or rest[0] != 0x1F or rest[1] != 0x8B) break;
-            }
-            break :blk out.toOwnedSlice(gpa);
-        },
+        // 可能是几个 gzip 成员首尾相接（RFC 1952 第 2.2 节；zfe 自己多线程压的 tar.gz 就是这样），
+        // inflate.zig 一个个接着解，每个成员都校验 CRC-32 和 ISIZE
+        .gzip => inflate.gunzip(gpa, bytes, limit),
         .xz => blk: {
             if (xz.decompress(gpa, gpa, bytes, limit, threads)) |out| {
                 break :blk out;

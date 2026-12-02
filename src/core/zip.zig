@@ -1,5 +1,6 @@
 //! ZIP 读取：直接在内存（映射进来的整个文件）上解析中央目录，列条目不用解压任何东西；
-//! 解压单个条目用标准库的 flate（store / deflate 两种方法，覆盖绝大多数 zip）。
+//! 解压单个条目：store / deflate 两种方法（覆盖绝大多数 zip）；deflate 用自己的解码器（inflate.zig），
+//! 特别大的条目退回标准库的流式 flate。
 //! 每个条目的数据互不依赖，所以调用方可以多线程并行解压（资源管理器的 zip 文件夹是一个一个来的）。
 //!
 //! 格式依据 PKWARE APPNOTE.TXT（https://pkwaredownloads.blob.core.windows.net/pem/APPNOTE.txt）：
@@ -13,9 +14,10 @@
 
 const std = @import("std");
 const crc32 = @import("crc32.zig");
+const inflate = @import("inflate.zig");
 const flate = std.compress.flate;
 
-pub const Error = error{ NotZip, Truncated, Unsupported, Encrypted, BadData, CrcMismatch };
+pub const Error = error{ NotZip, Truncated, Unsupported, Encrypted, BadData, CrcMismatch, OutOfMemory };
 
 pub const Entry = struct {
     /// 名字的原始字节（UTF-8 或 OEM 代码页，看 `utf8`），用 `/` 分隔
@@ -180,10 +182,59 @@ pub fn data(bytes: []const u8, e: Entry) Error![]const u8 {
     return bytes[start..][0..@intCast(e.csize)];
 }
 
+/// 解 deflate 条目用的可复用内存（每个线程一份）：解码表（约 88 KiB）和整条输出缓冲。
+pub const Scratch = struct {
+    gpa: std.mem.Allocator,
+    d: ?*inflate.Decoder = null,
+    buf: []u8 = &.{},
+
+    pub fn deinit(s: *Scratch) void {
+        if (s.d) |d| s.gpa.destroy(d);
+        s.gpa.free(s.buf);
+        s.* = undefined;
+    }
+};
+
+/// 条目比这大就不整条解到内存，改用标准库的流式解码（64 KiB 窗口）。
+pub const whole_max: u64 = 256 << 20;
+
 /// 把条目解压到 `out`，校验 CRC-32。最后会 flush `out`。
 pub fn extract(bytes: []const u8, e: Entry, out: *std.Io.Writer) (Error || std.Io.Writer.Error)!void {
+    var s: Scratch = .{ .gpa = std.heap.page_allocator };
+    defer s.deinit();
+    return extractWith(bytes, e, out, &s);
+}
+
+/// 同 `extract`，deflate 条目用 `s` 里的内存（解很多条目时省得每次分配）。
+pub fn extractWith(bytes: []const u8, e: Entry, out: *std.Io.Writer, s: *Scratch) (Error || std.Io.Writer.Error)!void {
     if (e.encrypted) return error.Encrypted;
     const src = try data(bytes, e);
+    if (e.method == 8 and e.size <= whole_max) {
+        // 大小事先知道（中央目录），整条解进一块内存：输出就是字典，走 inflate.zig 的快路径
+        const size: usize = @intCast(e.size);
+        if (s.buf.len < size) {
+            s.gpa.free(s.buf);
+            s.buf = &.{};
+            s.buf = s.gpa.alloc(u8, @max(size, 64 * 1024)) catch return error.OutOfMemory;
+        }
+        const d = s.d orelse blk: {
+            const d = s.gpa.create(inflate.Decoder) catch return error.OutOfMemory;
+            d.fixed_built = false;
+            s.d = d;
+            break :blk d;
+        };
+        var o: inflate.Out = .{ .buf = s.buf, .limit = size };
+        _ = inflate.inflateWith(d, &o, src) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.BadData, error.TooBig => error.BadData,
+        };
+        if (o.len != size) return error.BadData;
+        const got = s.buf[0..size];
+        if (crc32.Crc32.hash(got) != e.crc) return error.CrcMismatch;
+        try out.writeAll(got);
+        try out.flush();
+        return;
+    }
     var hbuf: [64 * 1024]u8 = undefined;
     var hw = out.hashed(crc32.Crc32.init(), &hbuf);
     switch (e.method) {
