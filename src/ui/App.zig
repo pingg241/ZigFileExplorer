@@ -263,6 +263,10 @@ drop_target: ?*dragdrop.Target = null,
 bin_items: binview.Items = .empty,
 /// 当前打开的压缩包（zipview.zig）
 zip: ?*ziparchive.Archive = null,
+/// 哪些子文件夹的大小已经算好（在 list 的 size 列里；跟着标签页走）
+dir_known: std.DynamicBitSetUnmanaged = .{},
+/// “大小”列显示文件夹大小（只在本机固定磁盘上算）
+folder_sizes: bool = true,
 zip_open_ns: u64 = 0,
 /// 和资源管理器共用的显示设置（隐藏项、扩展名），见 settings.zig
 view_opts: settings_mod.Shell = .{},
@@ -278,6 +282,7 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     errdefer gpa.destroy(self);
     self.* = .{ .gpa = gpa, .pal = theme.current() };
     self.theme_mode = settings_mod.readTheme();
+    self.folder_sizes = settings_mod.readFolderSizes();
     self.pal = self.wantPalette();
     self.view_opts = settings_mod.readShell();
     entries.setVisibility(self.view_opts.visibility());
@@ -397,8 +402,54 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
         self.status = .loading;
         self.restartWatcher();
     }
-    _ = try self.loader.start(target, self.sort_key, self.sort_dir);
+    const sizes = self.wantFolderSizes(target);
+    var known: std.ArrayList(loader_mod.Known) = .empty;
+    defer known.deinit(self.gpa);
+    // 静默刷新（目录变化等）：已经算好的子文件夹大小带过去，不重算；F5 重算
+    if (sizes and mode == .silent and self.dirSizesValid()) {
+        const sz = self.list.items.items(.size);
+        var it = self.dir_known.iterator(.{});
+        while (it.next()) |i| known.append(self.gpa, .{ .name = self.list.name(@intCast(i)), .bytes = sz[i] }) catch break;
+    }
+    _ = try self.loader.start(target, self.sort_key, self.sort_dir, sizes, known.items);
     self.invalidate();
+}
+
+/// 这个文件夹要不要算子文件夹大小：设置开着、是本机固定磁盘（网络盘、U 盘、光驱上不在后台遍历）。
+fn wantFolderSizes(self: *const App, target: []const u16) bool {
+    if (!self.folder_sizes) return false;
+    if (target.len < 3 or target[1] != ':' or target[2] != '\\') return false;
+    const root: [4:0]u16 = .{ target[0], ':', '\\', 0 };
+    return win32.GetDriveTypeW(&root) == 3; // DRIVE_FIXED
+}
+
+/// dir_known 对得上当前列表（不是搜索结果、回收站、压缩包、此电脑）。
+pub fn dirSizesValid(self: *const App) bool {
+    return self.dir_known.bit_length == self.list.len() and self.dir_known.bit_length > 0 and !self.search.active and !binview.active(self) and self.zip == null and self.path.items.len > 0;
+}
+
+pub fn dirSizeKnown(self: *const App, idx: u32) bool {
+    return self.dirSizesValid() and self.dir_known.isSet(idx);
+}
+
+/// 后台算好了一批子文件夹大小：填进列表。
+fn onDirSize(self: *App, b: *loader_mod.SizeBatch, final: bool) void {
+    defer if (final) b.destroy(self.gpa);
+    b.posted.store(false, .release);
+    if (!self.loader.isCurrent(b.gen) or !self.dirSizesValid() or self.list.len() != b.list_len) return;
+    const sz = self.list.items.items(.size);
+    var any = false;
+    for (b.totals, b.idx, b.names, 0..) |*t, idx, name, i| {
+        if (b.applied.isSet(i) or !t.done.load(.acquire)) continue;
+        b.applied.set(i);
+        if (!std.mem.eql(u16, self.list.name(idx), name)) continue;
+        sz[idx] = t.bytes.load(.monotonic);
+        self.dir_known.set(idx);
+        any = true;
+    }
+    // 按大小排着的时候，等这一批全部算完再重排一次（边算边排会让行跳来跳去）
+    if (final and self.sort_key == .size) return self.resort();
+    if (any) self.invalidate();
 }
 
 pub fn stopWatcher(self: *App) void {
@@ -622,6 +673,9 @@ fn onScanDone(self: *App, r: *loader_mod.Result) void {
         self.list.deinit(self.gpa);
         self.list = r.list;
         r.list = .{};
+        self.dir_known.deinit(self.gpa);
+        self.dir_known = r.dir_known;
+        r.dir_known = .{};
         self.status = .{ .ok = .{ .elapsed_ns = r.elapsed_ns, .sort_ns = r.sort_ns } };
         // 扫描期间用户可能改了排序方式
         if (r.sort_key != self.sort_key or r.sort_dir != self.sort_dir)
@@ -699,6 +753,11 @@ fn setSort(self: *App, key: entries.SortKey) void {
         self.sort_key = key;
         self.sort_dir = .asc;
     }
+    self.resort();
+}
+
+/// 按当前排序方式重排（焦点和范围起点跟着条目走）。
+fn resort(self: *App) void {
     // 选择按条目下标记录，不受排序影响；焦点和范围起点是“显示行”，要换算回去
     const focus_idx: ?u32 = if (self.focus) |row| self.rowIdx(row) else null;
     const anchor_idx: ?u32 = if (self.anchor) |row| self.rowIdx(row) else null;
@@ -2417,6 +2476,19 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .toggle_hidden => self.setShell(.hidden, !self.view_opts.show_hidden),
         .toggle_protected => self.setShell(.protected, !self.view_opts.show_protected),
         .toggle_ext => self.setShell(.ext, !self.view_opts.show_ext),
+        .sort_name => self.setSort(.name),
+        .sort_modified => self.setSort(.modified),
+        .sort_type => self.setSort(.type),
+        .sort_size => self.setSort(.size),
+        .toggle_folder_sizes => {
+            self.folder_sizes = !self.folder_sizes;
+            settings_mod.writeFolderSizes(self.folder_sizes);
+            if (!self.folder_sizes) {
+                self.dir_known.unsetAll();
+                self.invalidate();
+            } else if (self.path.items.len > 0) try self.refresh();
+            if (self.folder_sizes) self.setNotice("“大小”列显示文件夹大小", .{}, false) else self.setNotice("不再显示文件夹大小", .{}, false);
+        },
         .theme_system => self.setTheme(.system),
         .theme_light => self.setTheme(.light),
         .theme_dark => self.setTheme(.dark),
@@ -2853,6 +2925,18 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         loader_mod.WM_SCAN_DONE => {
             split_mod.onScanDone(self, @ptrFromInt(@as(usize, @bitCast(lp))), onScanDone);
+            return 0;
+        },
+        loader_mod.WM_DIRSIZE => {
+            const b: *loader_mod.SizeBatch = @ptrFromInt(@as(usize, @bitCast(lp)));
+            const final = wp == 1;
+            if (b.owner == self.loader) {
+                self.onDirSize(b, final);
+            } else if (self.split.other != null and b.owner == self.split.other.?.loader) {
+                const sv = split_mod.enter(self);
+                self.onDirSize(b, final);
+                split_mod.leave(self, sv);
+            } else if (final) b.destroy(self.gpa);
             return 0;
         },
         win32.WM_SETCURSOR => {
@@ -3324,7 +3408,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
             break :blk typename.driveType(&root);
         } else self.type_names.get(name, a.DIRECTORY);
         p.text(type_text, self.gfx.text, .{ .left = tl + pad, .top = y, .right = tl + col_type_w - 8, .bottom = y + row_h }, pal.text2);
-        if (!a.DIRECTORY) {
+        if (!a.DIRECTORY or self.dirSizeKnown(idx)) {
             p.text(core.format.sizeColumn(&tbuf, sizes[idx]), self.gfx.text_right, .{ .left = tl + col_type_w, .top = y, .right = cr - pad, .bottom = y + row_h }, pal.text2);
         }
     }

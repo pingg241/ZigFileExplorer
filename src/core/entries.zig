@@ -240,7 +240,8 @@ fn Comparator(comptime key: SortKey, comptime dir: Direction) type {
 
             var o: std.math.Order = switch (key) {
                 .name => natural.compare(c.nameOf(a), c.nameOf(b)),
-                .size => if (da) .eq else std.math.order(c.size[a], c.size[b]),
+                // 文件夹的 size 是算好的文件夹大小（没算的是 0，于是按名字排）
+                .size => std.math.order(c.size[a], c.size[b]),
                 .modified => std.math.order(c.mtime[a], c.mtime[b]),
                 .type => if (da) .eq else natural.compare(extension(c.nameOf(a)), extension(c.nameOf(b))),
             };

@@ -220,7 +220,7 @@ fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name:
     } else self.type_names.get(name, a.DIRECTORY);
     p.text(type_text, self.gfx.text, .{ .left = tx, .top = t, .right = r.right - 6, .bottom = t + tile_line }, pal.text2);
     t += tile_line;
-    if (!a.DIRECTORY and !drives_view) {
+    if ((!a.DIRECTORY or self.dirSizeKnown(idx)) and !drives_view) {
         var buf: [40]u16 = undefined;
         p.text(core.format.sizeColumn(&buf, self.list.items.items(.size)[idx]), self.gfx.text, .{ .left = tx, .top = t, .right = r.right - 6, .bottom = t + tile_line }, pal.text2);
     }

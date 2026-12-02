@@ -97,6 +97,18 @@ pub fn writeTheme(m: ThemeMode) void {
     _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, zfe_key, L("Theme"), win32.REG_DWORD, &v, @sizeOf(u32));
 }
 
+// ---------------------------------------------------------------- 文件夹大小
+
+/// “大小”列显示文件夹大小（默认开）。
+pub fn readFolderSizes() bool {
+    return (win32.readUserDword(zfe_key, L("FolderSizes")) orelse 1) != 0;
+}
+
+pub fn writeFolderSizes(on: bool) void {
+    const v: u32 = @intFromBool(on);
+    _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, zfe_key, L("FolderSizes"), win32.REG_DWORD, &v, @sizeOf(u32));
+}
+
 // ---------------------------------------------------------------- 扩展名
 
 pub const ExtKind = enum(u8) { unknown_type, known, never_show, always_show };

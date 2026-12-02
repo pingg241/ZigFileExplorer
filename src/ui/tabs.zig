@@ -43,8 +43,11 @@ pub const State = struct {
     /// 回收站视图的条目（binview.zig）和打开着的压缩包（zipview.zig），跟着标签页走
     bin_items: @import("binview.zig").Items = .empty,
     zip: ?*@import("../platform/win/ziparchive.zig").Archive = null,
+    /// 哪些子文件夹的大小已经算好（放在 list 的 size 列里）
+    dir_known: std.DynamicBitSetUnmanaged = .{},
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
+        s.dir_known.deinit(gpa);
         @import("../platform/win/recyclebin.zig").freeItems(gpa, &s.bin_items);
         if (s.zip) |z| z.close();
         s.path.deinit(gpa);

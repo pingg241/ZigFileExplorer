@@ -32,6 +32,7 @@ const recyclebin = @import("platform/win/recyclebin.zig");
 const ziparchive = @import("platform/win/ziparchive.zig");
 const zipcreate = @import("platform/win/zipcreate.zig");
 const typename = @import("ui/typename.zig");
+const foldersize = @import("platform/win/foldersize.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -104,6 +105,7 @@ pub fn main(init: std.process.Init) !void {
     try benchZip(gpa, base_z);
     try benchZipCreate(gpa, base_z);
     try benchTypeNames(gpa);
+    try benchFolderSizes(gpa);
 }
 
 fn windowsBuild() u32 {
@@ -2482,5 +2484,121 @@ fn benchTypeNames(gpa: std.mem.Allocator) !void {
         try out.print("| **zfe：每种扩展名问一次，之后查哈希表** | {d:.1} ms | {d:.2} µs |\n", .{ ms, ms * 1000 / n });
         std.mem.doNotOptimizeAway(sum);
     }
+    try out.flush();
+}
+
+// ---------------------------------------------------------------- 17. 文件夹大小
+
+const SizeSum = struct { bytes: u64 = 0, files: u64 = 0 };
+
+fn findSizeRec(pb: *PathBuf, sum: *SizeSum) void {
+    const base = pb.len;
+    pb.push(L("*"));
+    var fd: win32.WIN32_FIND_DATAW = undefined;
+    const h = win32.FindFirstFileExW(pb.z(), win32.FindExInfoBasic, &fd, win32.FindExSearchNameMatch, null, win32.FIND_FIRST_EX_LARGE_FETCH);
+    pb.len = base;
+    pb.buf[base] = 0;
+    if (h == win32.INVALID_HANDLE_VALUE) return;
+    defer _ = win32.FindClose(h);
+    while (true) {
+        const name = std.mem.sliceTo(&fd.cFileName, 0);
+        if (!(name.len == 1 and name[0] == '.') and !(name.len == 2 and name[0] == '.' and name[1] == '.')) {
+            const attrs: windows.FILE.ATTRIBUTE = @bitCast(fd.dwFileAttributes);
+            if (!attrs.DIRECTORY) {
+                sum.bytes += @as(u64, fd.nFileSizeHigh) << 32 | fd.nFileSizeLow;
+                sum.files += 1;
+            } else if (!attrs.REPARSE_POINT and pb.len + name.len + 2 < pb.buf.len) {
+                pb.push(name);
+                findSizeRec(pb, sum);
+                pb.len = base;
+                pb.buf[base] = 0;
+            }
+        }
+        if (!win32.FindNextFileW(h, &fd).toBool()) break;
+    }
+}
+
+fn benchFolderSizes(gpa: std.mem.Allocator) !void {
+    var win_buf: [300]u16 = undefined;
+    const sl = win32.GetSystemDirectoryW(&win_buf, win_buf.len);
+    if (sl < 4) return;
+    const cut = std.mem.lastIndexOfScalar(u16, win_buf[0..sl], '\\') orelse return;
+    win_buf[cut] = 0;
+    const root: [:0]const u16 = win_buf[0..cut :0];
+
+    // C:\Windows 下的每个子文件夹（不含目录联接），和在资源管理器里打开 C:\Windows 看到的一样
+    var names: std.ArrayList([]u16) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    {
+        var pb: PathBuf = .{};
+        _ = pb.set(root);
+        pb.push(L("*"));
+        var fd: win32.WIN32_FIND_DATAW = undefined;
+        const h = win32.FindFirstFileExW(pb.z(), win32.FindExInfoBasic, &fd, win32.FindExSearchNameMatch, null, 0);
+        if (h == win32.INVALID_HANDLE_VALUE) return;
+        defer _ = win32.FindClose(h);
+        while (true) {
+            const name = std.mem.sliceTo(&fd.cFileName, 0);
+            const attrs: windows.FILE.ATTRIBUTE = @bitCast(fd.dwFileAttributes);
+            if (attrs.DIRECTORY and !attrs.REPARSE_POINT and !(name.len == 1 and name[0] == '.') and !(name.len == 2 and name[0] == '.' and name[1] == '.')) {
+                try names.append(gpa, try gpa.dupe(u16, name));
+            }
+            if (!win32.FindNextFileW(h, &fd).toBool()) break;
+        }
+    }
+    var nt_buf: [core.path.max_len + 8]u16 = undefined;
+    const root_nt = try core.path.toNt(&nt_buf, root);
+
+    try out.print("\n### 17. 文件夹大小：C:\\Windows 下 {d} 个子文件夹各自的总大小（“大小”列）\n\n", .{names.items.len});
+    try out.print("| 做法 | 耗时 | 文件 | 字节 | 相对 zfe |\n|---|---:|---:|---:|---:|\n", .{});
+    try out.flush();
+
+    const totals = try gpa.alloc(foldersize.Total, names.items.len);
+    defer gpa.free(totals);
+    var gen: std.atomic.Value(u32) = .init(1);
+    var zfe_ms: f64 = 0;
+    const Variant = struct { label: []const u8, threads: u32 };
+    const variants = [_]Variant{
+        .{ .label = "**zfe：NT 枚举，所有子文件夹的目录放进同一个任务栈，多线程**", .threads = 0 },
+        .{ .label = "zfe：同上，单线程", .threads = 1 },
+    };
+    for (variants, 0..) |v, vi| {
+        var best: f64 = std.math.inf(f64);
+        var sum: SizeSum = .{};
+        for (0..2) |_| {
+            @memset(totals, .{});
+            const t0 = qpc();
+            try foldersize.run(gpa, root_nt, @ptrCast(names.items), totals, .{ .current = &gen, .mine = 1 }, null, v.threads);
+            best = @min(best, msSince(t0));
+            sum = .{};
+            for (totals) |*t| {
+                sum.bytes += t.bytes.load(.monotonic);
+                sum.files += t.files.load(.monotonic);
+            }
+        }
+        if (vi == 0) zfe_ms = best;
+        try out.print("| {s} | {d:.0} ms | {d} | {d} | {d:.2}× |\n", .{ v.label, best, sum.files, sum.bytes, best / zfe_ms });
+        try out.flush();
+    }
+    {
+        var best: f64 = std.math.inf(f64);
+        var sum: SizeSum = .{};
+        for (0..2) |_| {
+            sum = .{};
+            const t0 = qpc();
+            for (names.items) |n| {
+                var pb: PathBuf = .{};
+                _ = pb.set(root);
+                pb.push(n);
+                findSizeRec(&pb, &sum);
+            }
+            best = @min(best, msSince(t0));
+        }
+        try out.print("| FindFirstFileExW（Basic + LARGE_FETCH）逐个子文件夹递归，单线程 | {d:.0} ms | {d} | {d} | {d:.2}× |\n", .{ best, sum.files, sum.bytes, best / zfe_ms });
+    }
+    try out.print("\n两轮取好的一轮（目录缓存已热）。资源管理器的“大小”列不显示文件夹大小，要在属性里逐个看；都不进入目录联接，打不开的文件夹跳过。\n", .{});
     try out.flush();
 }
