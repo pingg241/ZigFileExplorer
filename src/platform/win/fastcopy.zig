@@ -39,7 +39,7 @@ pub const Stats = struct {
     /// 第一个失败的 Win32 错误码（0 = 没有失败）。
     first_error: std.atomic.Value(u32) = .init(0),
 
-    fn fail(s: *Stats, code: u32) void {
+    pub fn fail(s: *Stats, code: u32) void {
         _ = s.failed.fetchAdd(1, .monotonic);
         _ = s.first_error.cmpxchgStrong(0, if (code == 0) 1 else code, .monotonic, .monotonic);
     }

@@ -162,6 +162,29 @@ jobs:
           WaitFor { Test-Path (Join-Path $deep '新建文件夹 (3)') } 'Ctrl+W 关掉当前标签页后回到 deep 那个'
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
           Start-Sleep -Milliseconds 300
+
+          # 剪切粘贴（同一个盘）：剪贴板里放文件列表 + “Preferred DropEffect = 移动”，和资源管理器 Ctrl+X 一样
+          $cut = New-Item -ItemType Directory -Force (Join-Path $root 'cutsrc')
+          foreach ($i in 0..9) { Set-Content -Path (Join-Path $cut "c$i.txt") -Value "cut $i" }
+          New-Item -ItemType Directory -Force (Join-Path $cut 'sub') | Out-Null
+          $cutScript = Join-Path $env:RUNNER_TEMP 'cut.ps1'
+          @"
+          Add-Type -AssemblyName System.Windows.Forms
+          `$files = New-Object System.Collections.Specialized.StringCollection
+          foreach (`$f in Get-ChildItem '$cut') { [void]`$files.Add(`$f.FullName) }
+          `$d = New-Object System.Windows.Forms.DataObject
+          `$d.SetFileDropList(`$files)
+          `$d.SetData('Preferred DropEffect', (New-Object System.IO.MemoryStream(,[byte[]](2,0,0,0))))
+          [System.Windows.Forms.Clipboard]::SetDataObject(`$d, `$true)
+          "@ | Set-Content -Path $cutScript -Encoding utf8
+          powershell.exe -NoProfile -STA -File $cutScript
+          if ($LASTEXITCODE -ne 0) { throw "写剪贴板（剪切）失败" }
+          [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^v')
+          WaitFor { (Test-Path (Join-Path $deep 'c9.txt')) -and (Test-Path (Join-Path $deep 'sub')) -and (Get-ChildItem -Force $cut).Count -eq 0 } 'Ctrl+V 把剪切的 10 个文件和 1 个文件夹移动过来，源文件夹空了'
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-move"
           if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }
           Stop-Process -Id $p.Id
 

@@ -522,3 +522,5 @@ pub const FOLDERID_Pictures: windows.GUID = .{ .Data1 = 0x33e28130, .Data2 = 0x4
 pub const FOLDERID_Music: windows.GUID = .{ .Data1 = 0x4bd8d571, .Data2 = 0x6d19, .Data3 = 0x48d3, .Data4 = .{ 0xbe, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0e, 0x43 } };
 pub const FOLDERID_Videos: windows.GUID = .{ .Data1 = 0x18989b1d, .Data2 = 0x99b5, .Data3 = 0x455b, .Data4 = .{ 0x84, 0x1c, 0xab, 0x7c, 0x74, 0xe4, 0xdd, 0xfc } };
 pub const WM_MBUTTONUP = 0x0208;
+pub extern "user32" fn EmptyClipboard() callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetVolumePathNameW([*:0]const u16, [*]u16, u32) callconv(.winapi) BOOL;

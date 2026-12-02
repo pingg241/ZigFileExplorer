@@ -1188,7 +1188,7 @@ fn readClipboardCopy(self: *App, job: *CopyJob) bool {
         if (win32.GlobalLock(h)) |ptr| {
             const effect = @as(*align(1) const u32, @ptrCast(ptr)).*;
             _ = win32.GlobalUnlock(h);
-            if (effect & win32.DROPEFFECT_MOVE != 0) return false;
+            job.move = effect & win32.DROPEFFECT_MOVE != 0;
         }
     };
     const hdrop = win32.GetClipboardData(win32.CF_HDROP) orelse return false;
@@ -1223,8 +1223,29 @@ fn readClipboardCopy(self: *App, job: *CopyJob) bool {
         names[i] = self.gpa.dupe(u16, name) catch return false;
         job.names = names[0 .. i + 1];
     }
+    // 剪切：只有同一个卷才自己做（只改目录项，瞬间完成）；跨卷要复制再删除，交给系统（带进度和冲突处理）
+    if (job.move and !sameVolume(job.src_dir, cur)) return false;
     job.dst_dir = self.gpa.dupe(u16, cur) catch return false;
     return true;
+}
+
+fn sameVolume(a: []const u16, b: []const u16) bool {
+    // 超长路径（很少见）直接交给系统处理
+    var za: [1024]u16 = undefined;
+    var zb: [1024]u16 = undefined;
+    if (a.len >= za.len or b.len >= zb.len) return false;
+    @memcpy(za[0..a.len], a);
+    za[a.len] = 0;
+    @memcpy(zb[0..b.len], b);
+    zb[b.len] = 0;
+    // GetVolumePathNameW 认得挂载点（C:\mnt\d 可能是另一个卷）
+    var va: [1024]u16 = undefined;
+    var vb: [1024]u16 = undefined;
+    if (!win32.GetVolumePathNameW(za[0..a.len :0], &va, va.len).toBool()) return false;
+    if (!win32.GetVolumePathNameW(zb[0..b.len :0], &vb, vb.len).toBool()) return false;
+    const la = std.mem.indexOfScalar(u16, &va, 0) orelse return false;
+    const lb = std.mem.indexOfScalar(u16, &vb, 0) orelse return false;
+    return eqlIgnoreCase(va[0..la], vb[0..lb]);
 }
 
 const CopyJob = struct {
@@ -1238,6 +1259,8 @@ const CopyJob = struct {
     stats: fastcopy.Stats = .{},
     elapsed_ms: f64 = 0,
     err: ?fastcopy.Error = null,
+    /// 剪切粘贴（同一个卷）：逐个 MoveFileExW，不复制数据
+    move: bool = false,
 
     fn destroy(j: *CopyJob) void {
         for (j.names) |n| j.gpa.free(n);
@@ -1249,13 +1272,41 @@ const CopyJob = struct {
 
     fn run(j: *CopyJob) void {
         const t0 = qpc();
-        fastcopy.copyItems(j.gpa, j.src_dir, j.dst_dir, j.names, .{}, &j.stats) catch |e| {
+        if (j.move) j.moveAll() else fastcopy.copyItems(j.gpa, j.src_dir, j.dst_dir, j.names, .{}, &j.stats) catch |e| {
             j.err = e;
         };
         var freq: i64 = 1;
         _ = ntdll.RtlQueryPerformanceFrequency(&freq);
         j.elapsed_ms = @as(f64, @floatFromInt(qpc() - t0)) * 1000 / @as(f64, @floatFromInt(freq));
         if (!win32.PostMessageW(j.hwnd, WM_COPY_DONE, 0, @bitCast(@intFromPtr(j))).toBool()) j.destroy();
+    }
+
+    /// 同一个卷里移动：MoveFileExW 不带 COPY_ALLOWED，只改目录项（实测对比见 bench.zig 第 6 节）。
+    /// 目标已存在的情况读剪贴板时已经排除（交给系统对话框），这里不会覆盖任何东西。
+    fn moveAll(j: *CopyJob) void {
+        const a = j.gpa.alloc(u16, core.path.max_len + 1) catch return j.stats.fail(8);
+        defer j.gpa.free(a);
+        const b = j.gpa.alloc(u16, core.path.max_len + 1) catch return j.stats.fail(8);
+        defer j.gpa.free(b);
+        for (j.names) |name| {
+            const pa = core.path.join(a[0..core.path.max_len], j.src_dir, name) catch {
+                j.stats.fail(206); // ERROR_FILENAME_EXCED_RANGE
+                continue;
+            };
+            a[pa.len] = 0;
+            const pb = core.path.join(b[0..core.path.max_len], j.dst_dir, name) catch {
+                j.stats.fail(206);
+                continue;
+            };
+            b[pb.len] = 0;
+            const attrs = win32.GetFileAttributesW(a[0..pa.len :0]);
+            if (win32.MoveFileExW(a[0..pa.len :0], b[0..pb.len :0], 0).toBool()) {
+                const is_dir = attrs != win32.INVALID_FILE_ATTRIBUTES and attrs & win32.FILE_ATTRIBUTE_DIRECTORY != 0;
+                _ = (if (is_dir) &j.stats.dirs else &j.stats.files).fetchAdd(1, .monotonic);
+            } else {
+                j.stats.fail(@intFromEnum(std.os.windows.GetLastError()));
+            }
+        }
     }
 };
 
@@ -1266,14 +1317,20 @@ fn onCopyDone(self: *App, job: *CopyJob) void {
     const files = job.stats.files.load(.monotonic) + job.stats.links.load(.monotonic);
     const dirs = job.stats.dirs.load(.monotonic);
     const failed = job.stats.failed.load(.monotonic);
+    const verb: []const u8 = if (job.move) "移动" else "复制";
     if (job.err) |e| {
-        self.setNotice("复制失败：{t}", .{e}, true);
+        self.setNotice("{s}失败：{t}", .{ verb, e }, true);
     } else if (failed > 0) {
         const code = job.stats.firstError() orelse 0;
         const name: []const u8 = if (std.enums.tagName(std.os.windows.Win32Error, @fromBackingInt(@intCast(@as(u16, @truncate(code)))))) |n| n else "?";
-        self.setNotice("已复制 {d} 个文件、{d} 个文件夹，用时 {d:.0} ms；{d} 个项目复制失败（{s}）", .{ files, dirs, job.elapsed_ms, failed, name }, true);
+        self.setNotice("已{s} {d} 个文件、{d} 个文件夹，用时 {d:.0} ms；{d} 个项目{s}失败（{s}）", .{ verb, files, dirs, job.elapsed_ms, failed, verb, name }, true);
     } else {
-        self.setNotice("已复制 {d} 个文件、{d} 个文件夹，用时 {d:.0} ms", .{ files, dirs, job.elapsed_ms }, false);
+        self.setNotice("已{s} {d} 个文件、{d} 个文件夹，用时 {d:.0} ms", .{ verb, files, dirs, job.elapsed_ms }, false);
+        // 剪切的东西粘贴完就清空剪贴板（资源管理器的行为），避免再粘贴一次时找不到源文件
+        if (job.move and win32.OpenClipboard(self.hwnd).toBool()) {
+            _ = win32.EmptyClipboard();
+            _ = win32.CloseClipboard();
+        }
     }
     // 仍在同一个文件夹：刷新并选中刚粘贴的项目（和资源管理器一样）
     if (eqlIgnoreCase(self.path.items, job.dst_dir)) {

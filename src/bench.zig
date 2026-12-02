@@ -71,6 +71,7 @@ pub fn main(init: std.process.Init) !void {
     try benchRename(gpa, base_z, scale);
     try benchCopyTree(gpa, base_z, scale);
     try benchCopyBig(gpa, base_z, scale);
+    try benchMove(gpa, base_z, scale);
 }
 
 fn windowsBuild() u32 {
@@ -896,4 +897,163 @@ fn benchCopyBig(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
         try out.flush();
     }
     try out.print("\n大文件瓶颈在磁盘本身，各做法差距小；zfe 单文件用 CopyFile2，是因为它还会走服务器端复制、ODX 卸载和 ReFS 块克隆。\n", .{});
+}
+
+// ============================================================================ 6. 同一个盘里移动（剪切 + 粘贴）
+
+const MoveFn = *const fn (std.mem.Allocator, [:0]const u16, nt.HANDLE, [:0]const u16, nt.HANDLE, []const []const u16) anyerror!void;
+
+/// 目录句柄做根打开文件，再用 FileRenameInformation 把它挂到目标目录句柄下（不解析完整路径）。
+fn moveNt(gpa: std.mem.Allocator, a_path: [:0]const u16, a: nt.HANDLE, b_path: [:0]const u16, b: nt.HANDLE, names: []const []const u16) !void {
+    _ = gpa;
+    _ = a_path;
+    _ = b_path;
+    for (names) |name| {
+        const h = switch (nt.open(a, name, .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true } } }, .OPEN, .{ .no_follow = true, .backup = true }, .{})) {
+            .ok => |h| h,
+            .err => |e| {
+                std.debug.print("NT 打开失败：{t}\n", .{e});
+                return error.MoveFailed;
+            },
+        };
+        defer nt.close(h);
+        const rc = nt.rename(h, b, name, false);
+        if (rc != .SUCCESS) {
+            std.debug.print("NT 移动失败：{t}\n", .{rc});
+            return error.MoveFailed;
+        }
+    }
+}
+
+/// zfe 剪切粘贴（同一个卷）用的做法：逐个 MoveFileExW，不带 COPY_ALLOWED，跨卷时失败而不是偷偷复制。
+fn moveMoveFileEx(gpa: std.mem.Allocator, a_path: [:0]const u16, a: nt.HANDLE, b_path: [:0]const u16, b: nt.HANDLE, names: []const []const u16) !void {
+    _ = gpa;
+    _ = a;
+    _ = b;
+    var x: PathBuf = .{};
+    var y: PathBuf = .{};
+    for (names) |name| {
+        _ = x.set(a_path);
+        x.push(name);
+        _ = y.set(b_path);
+        y.push(name);
+        if (!win32.MoveFileExW(x.z(), y.z(), 0).toBool()) return error.MoveFailed;
+    }
+}
+
+/// 一次 SHFileOperationW(FO_MOVE)，源是全部文件（双 0 结尾的列表）。
+fn moveSHFileOperation(gpa: std.mem.Allocator, a_path: [:0]const u16, a: nt.HANDLE, b_path: [:0]const u16, b: nt.HANDLE, names: []const []const u16) !void {
+    _ = a;
+    _ = b;
+    var from: std.ArrayList(u16) = .empty;
+    defer from.deinit(gpa);
+    for (names) |name| {
+        try from.appendSlice(gpa, a_path);
+        try from.append(gpa, '\\');
+        try from.appendSlice(gpa, name);
+        try from.append(gpa, 0);
+    }
+    try from.append(gpa, 0);
+    var to: PathBuf = .{};
+    _ = to.set(b_path);
+    to.buf[to.len + 1] = 0;
+    var op: shell.SHFILEOPSTRUCTW = .{ .wFunc = shell.FO_MOVE, .pFrom = from.items.ptr, .pTo = &to.buf, .fFlags = shell.FOF_NO_UI };
+    if (shell.SHFileOperationW(&op) != 0) return error.ShellFailed;
+}
+
+/// 资源管理器剪切粘贴走的路径：一个 IFileOperation，每个文件一次 MoveItem，最后一次 PerformOperations。
+fn moveIFileOperation(gpa: std.mem.Allocator, a_path: [:0]const u16, a: nt.HANDLE, b_path: [:0]const u16, b: nt.HANDLE, names: []const []const u16) !void {
+    _ = gpa;
+    _ = a;
+    _ = b;
+    const op = try shell.IFileOperation.create();
+    defer op.release();
+    try op.setOperationFlags(shell.FOF_NO_UI);
+    const dest = try shell.IShellItem.fromPath(b_path);
+    defer dest.release();
+    var x: PathBuf = .{};
+    for (names) |name| {
+        _ = x.set(a_path);
+        x.push(name);
+        const item = try shell.IShellItem.fromPath(x.z());
+        defer item.release();
+        try op.moveItem(item, dest);
+    }
+    try op.performOperations();
+    if (op.anyOperationsAborted()) return error.Aborted;
+}
+
+fn benchMove(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
+    const n: usize = 1000 * scale;
+    const names = try gpa.alloc([]u16, n);
+    defer gpa.free(names);
+    const storage = try gpa.alloc(u16, n * 16);
+    defer gpa.free(storage);
+    for (0..n) |i| {
+        var nb: [32]u16 = undefined;
+        const s = asciiName(&nb, "m{d}.txt", .{i});
+        names[i] = storage[i * 16 ..][0..s.len];
+        @memcpy(names[i], s);
+    }
+    const methods = [_]struct { label: []const u8, f: MoveFn }{
+        .{ .label = "**MoveFileExW 逐个（zfe 采用）**", .f = moveMoveFileEx },
+        .{ .label = "NtSetInformationFile 相对句柄", .f = moveNt },
+        .{ .label = "SHFileOperationW（FO_MOVE，一次全部）", .f = moveSHFileOperation },
+        .{ .label = "IFileOperation::MoveItem（资源管理器剪切粘贴）", .f = moveIFileOperation },
+    };
+
+    try out.print("\n### 6. 同一个盘里移动（剪切 + 粘贴 {d} 个文件到另一个文件夹，来回各一遍取好的一遍）\n\n", .{n});
+    try out.print("| 做法 | 总耗时 | 每个 | 相对 zfe |\n|---|---:|---:|---:|\n", .{});
+    try out.flush();
+
+    var pa: PathBuf = .{};
+    _ = pa.set(base);
+    pa.pushAscii("moveA", .{});
+    var pb: PathBuf = .{};
+    _ = pb.set(base);
+    pb.pushAscii("moveB", .{});
+    var ntb: [4200]u16 = undefined;
+    const ha = try ntCreateDir(null, toNt(&ntb, pa.slice()));
+    defer nt.close(ha);
+    const hb = try ntCreateDir(null, toNt(&ntb, pb.slice()));
+    defer nt.close(hb);
+    for (names) |s| try ntCreateFile(ha, s, false);
+
+    var zfe_ms: f64 = 0;
+    for (methods, 0..) |m, mi| {
+        var best: f64 = std.math.inf(f64);
+        var failed: ?anyerror = null;
+        for (0..2) |_| {
+            var t0 = qpc();
+            m.f(gpa, pa.z(), ha, pb.z(), hb, names) catch |e| {
+                failed = e;
+            };
+            if (failed != null) break;
+            best = @min(best, msSince(t0));
+            t0 = qpc();
+            m.f(gpa, pb.z(), hb, pa.z(), ha, names) catch |e| {
+                failed = e;
+            };
+            if (failed != null) break;
+            best = @min(best, msSince(t0));
+        }
+        if (failed) |e| {
+            try out.print("| {s} | 失败：{t} | | |\n", .{ m.label, e });
+            // 把文件都挪回 A
+            var x: PathBuf = .{};
+            var y: PathBuf = .{};
+            for (names) |s| {
+                _ = x.set(pb.z());
+                x.push(s);
+                _ = y.set(pa.z());
+                y.push(s);
+                _ = win32.MoveFileExW(x.z(), y.z(), 0);
+            }
+        } else {
+            if (mi == 0) zfe_ms = best;
+            try out.print("| {s} | {d:.1} ms | {d:.1} µs | {d:.2}× |\n", .{ m.label, best, best * 1000 / @as(f64, @floatFromInt(n)), best / zfe_ms });
+        }
+        try out.flush();
+    }
+    try out.print("\n同一个卷里移动只是改目录项，不复制数据。资源管理器（IFileOperation）每个文件都要过一遍 Shell 命名空间和复制引擎。\n", .{});
 }
