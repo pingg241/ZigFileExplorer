@@ -141,6 +141,7 @@ pub const VK_UP = 0x26;
 pub const VK_RIGHT = 0x27;
 pub const VK_DOWN = 0x28;
 pub const VK_F5 = 0x74;
+pub const VK_F6 = 0x75;
 
 /// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ((DPI_AWARENESS_CONTEXT)-4)
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: *anyopaque = @ptrFromInt(@as(usize, @bitCast(@as(isize, -4))));

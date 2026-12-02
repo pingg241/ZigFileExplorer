@@ -50,6 +50,8 @@ pub const Cmd = enum {
     theme_system,
     theme_light,
     theme_dark,
+    copy_to_other,
+    move_to_other,
 };
 
 const Info = struct { label: []const u16, keys: []const u16, alias: []const u16 };
@@ -95,6 +97,8 @@ pub fn info(c: Cmd) Info {
         .theme_system => .{ .label = L("主题：跟随系统"), .keys = L(""), .alias = L("theme system default") },
         .theme_light => .{ .label = L("主题：浅色"), .keys = L(""), .alias = L("theme light mode") },
         .theme_dark => .{ .label = L("主题：深色"), .keys = L(""), .alias = L("theme dark mode") },
+        .copy_to_other => .{ .label = L("复制到另一栏"), .keys = L("Shift+F5"), .alias = L("copy to other pane") },
+        .move_to_other => .{ .label = L("移动到另一栏"), .keys = L("Shift+F6"), .alias = L("move to other pane") },
     };
 }
 

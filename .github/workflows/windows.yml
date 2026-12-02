@@ -510,6 +510,21 @@ jobs:
           Start-Sleep -Milliseconds 300
           [System.Windows.Forms.SendKeys]::SendWait('^v')
           WaitFor { (Get-ChildItem $sr.FullName -Filter 's*.txt').Count -eq 3 } '双栏：左栏复制的 3 个文件粘贴到右栏'
+          # Shift+F6 移动到另一栏、Shift+F5 复制到另一栏（双栏文件管理器的老习惯）
+          Set-Content -Path (Join-Path $sr.FullName 'mv.txt') -Value 'mv'
+          Start-Sleep -Milliseconds 1200
+          [System.Windows.Forms.SendKeys]::SendWait('mv')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('+{F6}')
+          WaitFor { (Test-Path (Join-Path $sl.FullName 'mv.txt')) -and -not (Test-Path (Join-Path $sr.FullName 'mv.txt')) } '双栏：Shift+F6 把 mv.txt 移到左栏'
+          [System.Windows.Forms.SendKeys]::SendWait('{TAB}')
+          Start-Sleep -Milliseconds 1000
+          [System.Windows.Forms.SendKeys]::SendWait('mv')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('+{F5}')
+          WaitFor { (Test-Path (Join-Path $sl.FullName 'mv.txt')) -and (Test-Path (Join-Path $sr.FullName 'mv.txt')) } '双栏：Shift+F5 把 mv.txt 复制回右栏'
+          [System.Windows.Forms.SendKeys]::SendWait('{TAB}')
+          Start-Sleep -Milliseconds 300
           # 另一栏也监视目录：右栏是当前栏时，往左栏的文件夹里加文件，左栏应自己刷新（看截图）
           Set-Content -Path (Join-Path $sl 'added-while-inactive.txt') -Value 'x'
           Start-Sleep -Milliseconds 1200

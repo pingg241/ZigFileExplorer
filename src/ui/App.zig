@@ -1043,7 +1043,8 @@ fn onKey(self: *App, vk: usize) !void {
         win32.VK_END => self.moveSel(std.math.maxInt(i32)),
         win32.VK_RETURN => try self.openSelected(),
         win32.VK_BACK => try self.goUp(),
-        win32.VK_F5 => try self.refresh(),
+        win32.VK_F5 => if (shift) self.transferToOther(false) else try self.refresh(),
+        win32.VK_F6 => if (shift) self.transferToOther(true),
         win32.VK_TAB => split_mod.focusOther(self),
         else => {},
     }
@@ -1418,16 +1419,7 @@ fn tryFastPaste(self: *App) bool {
         job.destroy();
         return false;
     }
-    const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, CopyJob.run, .{job}) catch {
-        job.destroy();
-        return false;
-    };
-    t.detach();
-    // 和资源管理器一样，几次粘贴可以同时进行；状态栏显示合计进度
-    self.copy_jobs.append(self.gpa, job) catch {};
-    _ = win32.SetTimer(self.hwnd, timer_progress, 100, null);
-    self.invalidate();
-    return true;
+    return self.startJob(job);
 }
 
 /// 从剪贴板读要复制的文件。只要有一条不满足自己复制的条件就返回 false。
@@ -1447,18 +1439,27 @@ fn readClipboardCopy(self: *App, job: *CopyJob) bool {
     const hdrop = win32.GetClipboardData(win32.CF_HDROP) orelse return false;
     const count = win32.DragQueryFileW(hdrop, 0xFFFFFFFF, null, 0);
     if (count == 0) return false;
+    var arena: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena.deinit();
+    const fulls = arena.allocator().alloc([]const u16, count) catch return false;
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    for (fulls, 0..) |*f, i| {
+        const n = win32.DragQueryFileW(hdrop, @intCast(i), &buf, buf.len);
+        if (n == 0 or n >= buf.len) return false;
+        f.* = arena.allocator().dupe(u16, buf[0..n]) catch return false;
+    }
+    return self.prepareJob(job, fulls, self.path.items);
+}
 
-    const names = self.gpa.alloc([]u16, count) catch return false;
+/// 检查能不能自己复制 / 移动 `fulls`（完整路径）到 `dst` 文件夹，能就把任务填好。
+/// 条件：来源都在同一个文件夹、不是复制回来源文件夹、不是复制进自己的子文件夹、目标没有同名项、
+/// 移动时同一个卷。任何一条不满足返回 false（交给 Shell，它有冲突对话框和进度窗口）。
+fn prepareJob(self: *App, job: *CopyJob, fulls: []const []const u16, dst: []const u16) bool {
+    const names = self.gpa.alloc([]u16, fulls.len) catch return false;
     job.names_buf = names;
     job.names = names[0..0];
-    var buf: [core.path.max_len + 1]u16 = undefined;
     var dst_buf: [core.path.max_len + 1]u16 = undefined;
-    const cur = self.path.items;
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        const n = win32.DragQueryFileW(hdrop, i, &buf, buf.len);
-        if (n == 0 or n >= buf.len) return false;
-        const full = buf[0..n];
+    for (fulls, 0..) |full, i| {
         const dir = core.path.parent(full) orelse return false; // 整个盘
         const name = full[dir.len + @intFromBool(dir[dir.len - 1] != '\\') ..];
         if (name.len == 0) return false;
@@ -1466,20 +1467,86 @@ fn readClipboardCopy(self: *App, job: *CopyJob) bool {
             job.src_dir = self.gpa.dupe(u16, dir) catch return false;
         } else if (!eqlIgnoreCase(job.src_dir, dir)) return false; // 来源不在同一个文件夹
         // 粘贴回来源文件夹（要生成“- 副本”）
-        if (eqlIgnoreCase(dir, cur)) return false;
+        if (eqlIgnoreCase(dir, dst)) return false;
         // 复制进自己或自己的子文件夹
-        if (cur.len >= full.len and startsWithIgnoreCase(cur, full) and (cur.len == full.len or cur[full.len] == '\\')) return false;
+        if (dst.len >= full.len and startsWithIgnoreCase(dst, full) and (dst.len == full.len or dst[full.len] == '\\')) return false;
         // 目标已存在：需要问用户（替换 / 跳过 / 合并），交给系统对话框
-        const dst = core.path.join(dst_buf[0..core.path.max_len], cur, name) catch return false;
-        dst_buf[dst.len] = 0;
-        if (win32.GetFileAttributesW(dst_buf[0..dst.len :0]) != win32.INVALID_FILE_ATTRIBUTES) return false;
+        const target = core.path.join(dst_buf[0..core.path.max_len], dst, name) catch return false;
+        dst_buf[target.len] = 0;
+        if (win32.GetFileAttributesW(dst_buf[0..target.len :0]) != win32.INVALID_FILE_ATTRIBUTES) return false;
         names[i] = self.gpa.dupe(u16, name) catch return false;
         job.names = names[0 .. i + 1];
     }
-    // 剪切：只有同一个卷才自己做（只改目录项，瞬间完成）；跨卷要复制再删除，交给系统（带进度和冲突处理）
-    if (job.move and !sameVolume(job.src_dir, cur)) return false;
-    job.dst_dir = self.gpa.dupe(u16, cur) catch return false;
+    // 移动：只有同一个卷才自己做（只改目录项，瞬间完成）；跨卷要复制再删除，交给系统（带进度和冲突处理）
+    if (job.move and !sameVolume(job.src_dir, dst)) return false;
+    job.dst_dir = self.gpa.dupe(u16, dst) catch return false;
     return true;
+}
+
+/// 启动一个已经填好的复制 / 移动任务（后台线程）。失败时释放任务并返回 false。
+fn startJob(self: *App, job: *CopyJob) bool {
+    const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, CopyJob.run, .{job}) catch {
+        job.destroy();
+        return false;
+    };
+    t.detach();
+    // 和资源管理器一样，几次粘贴可以同时进行；状态栏显示合计进度
+    self.copy_jobs.append(self.gpa, job) catch {};
+    _ = win32.SetTimer(self.hwnd, timer_progress, 100, null);
+    self.invalidate();
+    return true;
+}
+
+/// 双栏：把选中项复制 / 移动到另一栏当前的文件夹（双栏文件管理器的 F5 / F6）。
+/// 能自己做就走自己的并行复制 / 同卷改名，否则交给 IFileOperation（冲突对话框、进度窗口、可撤销）。
+fn transferToOther(self: *App, move: bool) void {
+    const verb: []const u8 = if (move) "移动" else "复制";
+    const o = self.split.other orelse return self.setNotice("先打开双栏（Ctrl+\\）", .{}, false);
+    const dst = o.state.path.items;
+    if (dst.len == 0 or o.state.zip != null or std.mem.eql(u16, dst, binview.path)) return self.setNotice("另一栏不是一个普通文件夹，没法{s}过去", .{verb}, true);
+    if (zipview.active(self) or binview.active(self) or self.path.items.len == 0) return self.setNotice("这里的项目没法直接{s}", .{verb}, true);
+    if (self.selected.count() == 0) return;
+    self.endRename(true);
+    var arena: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena.deinit();
+    var fulls: std.ArrayList([]const u16) = .empty;
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    var it = self.selected.iterator(.{});
+    while (it.next()) |i| {
+        const p = self.fullPathZ(&buf, @intCast(i)) orelse continue;
+        fulls.append(arena.allocator(), arena.allocator().dupe(u16, p) catch return) catch return;
+    }
+    if (fulls.items.len == 0) return;
+    const dst_copy = arena.allocator().dupe(u16, dst) catch return;
+    if (self.gpa.create(CopyJob)) |job| {
+        job.* = .{ .gpa = self.gpa, .hwnd = self.hwnd, .move = move };
+        if (self.prepareJob(job, fulls.items, dst_copy)) {
+            if (self.startJob(job)) return;
+        } else job.destroy();
+    } else |_| {}
+    self.shellTransfer(fulls.items, dst_copy, move) catch |e| self.shellFailed(if (move) "move" else "copy", e);
+}
+
+fn shellTransfer(self: *App, fulls: []const []const u16, dst: []const u16, move: bool) !void {
+    const op = try shell.IFileOperation.create();
+    defer op.release();
+    try op.setOwnerWindow(self.hwnd);
+    try op.setOperationFlags(0x40); // FOF_ALLOWUNDO：进资源管理器的撤销记录
+    var zb: [core.path.max_len + 1]u16 = undefined;
+    if (dst.len >= zb.len) return error.NameTooLong;
+    @memcpy(zb[0..dst.len], dst);
+    zb[dst.len] = 0;
+    const dest = try shell.IShellItem.fromPath(zb[0..dst.len :0].ptr);
+    defer dest.release();
+    for (fulls) |f| {
+        if (f.len >= zb.len) continue;
+        @memcpy(zb[0..f.len], f);
+        zb[f.len] = 0;
+        const item = try shell.IShellItem.fromPath(zb[0..f.len :0].ptr);
+        defer item.release();
+        if (move) try op.moveItem(item, dest) else try op.copyItem(item, dest);
+    }
+    try op.performOperations();
 }
 
 fn sameVolume(a: []const u16, b: []const u16) bool {
@@ -2293,6 +2360,8 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .theme_system => self.setTheme(.system),
         .theme_light => self.setTheme(.light),
         .theme_dark => self.setTheme(.dark),
+        .copy_to_other => self.transferToOther(false),
+        .move_to_other => self.transferToOther(true),
     }
 }
 
