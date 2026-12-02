@@ -210,6 +210,29 @@ jobs:
           Start-Sleep -Milliseconds 300
           [System.Windows.Forms.SendKeys]::SendWait('^v')
           WaitFor { Test-Path (Join-Path $dst 'one - 副本.txt') } '粘贴回同一个文件夹：生成「one - 副本.txt」'
+          # 「让我决定每个文件」：e1 只勾左边（替换）、e2 只勾右边（跳过）、e3 两边都勾（保留两者）
+          foreach ($k in 1..3) {
+            Set-Content -Path (Join-Path $src "e$k.txt") -Value "new$k"
+            Set-Content -Path (Join-Path $dst "e$k.txt") -Value "old$k"
+          }
+          $eachList = (1..3 | ForEach-Object { "'" + (Join-Path $src "e$_.txt") + "'" }) -join ','
+          powershell.exe -NoProfile -Command "Set-Clipboard -Path $eachList"
+          if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^v')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{DOWN}{ENTER}')
+          Start-Sleep -Milliseconds 600
+          [System.Windows.Forms.SendKeys]::SendWait(' {DOWN}{RIGHT} {DOWN}{LEFT} {RIGHT} ')
+          Start-Sleep -Milliseconds 400
+          Snap "e2e-conflict-each"
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          WaitFor { Test-Path (Join-Path $dst 'e3 (2).txt') } '让我决定每个文件：e3 两边都留，新的叫 e3 (2).txt'
+          Start-Sleep -Milliseconds 500
+          if ((Get-Content (Join-Path $dst 'e1.txt')) -ne 'new1') { Snap "e2e-fail"; throw "只勾左边的 e1.txt 没被替换" }
+          if ((Get-Content (Join-Path $dst 'e2.txt')) -ne 'old2') { Snap "e2e-fail"; throw "只勾右边的 e2.txt 被改了" }
+          if ((Get-Content (Join-Path $dst 'e3.txt')) -ne 'old3' -or (Get-Content (Join-Path $dst 'e3 (2).txt')) -ne 'new3') { Snap "e2e-fail"; throw "两边都勾的 e3 不对" }
+          "✓ 让我决定每个文件：替换 / 跳过 / 保留两者 各一个"
           if ($p.HasExited) { throw "zfe.exe 处理同名冲突后退出，代码 $($p.ExitCode)" }
 
           [System.Windows.Forms.SendKeys]::SendWait('^+n')

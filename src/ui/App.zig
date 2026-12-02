@@ -1887,8 +1887,37 @@ pub fn onConflictChoice(self: *App, job: *CopyJob, choice: ?transfer.Choice) voi
         .replace => job.exists = .overwrite,
         .skip => job.exists = .skip,
         .keep_both => job.keep_both = true,
+        .decide => unreachable, // 第二页选完走 onConflictEach
     }
     const verb: []const u8 = if (job.move) "移动" else "复制";
+    if (!self.startJob(job)) self.setNotice("没能开始{s}（内存不足或起不了后台线程）", .{verb}, true);
+}
+
+/// 冲突对话框第二页选好了：每个同名文件只勾左边 = 替换，只勾右边 = 跳过，两边都勾 = 保留两者。
+/// 跳过的项直接从任务里拿掉；其余同名的按“替换”交给 fastcopy，保留两者的起新名字。
+pub fn onConflictEach(self: *App, job: *CopyJob, rows: []const transfer.Row) void {
+    for (rows) |r| {
+        if (r.keep_src and r.keep_dst) {
+            job.flags[r.idx].both = true;
+        } else if (!r.keep_src) job.flags[r.idx].skip = true;
+    }
+    var k: usize = 0;
+    for (job.names, 0..) |name, i| {
+        if (job.flags[i].skip) {
+            job.gpa.free(name);
+            continue;
+        }
+        job.names_buf[k] = name;
+        job.flags[k] = job.flags[i];
+        k += 1;
+    }
+    job.names = job.names_buf[0..k];
+    job.exists = .overwrite;
+    const verb: []const u8 = if (job.move) "移动" else "复制";
+    if (k == 0) {
+        job.destroy();
+        return self.setNotice("同名的都跳过了，没有要{s}的", .{verb}, false);
+    }
     if (!self.startJob(job)) self.setNotice("没能开始{s}（内存不足或起不了后台线程）", .{verb}, true);
 }
 
@@ -1983,7 +2012,7 @@ fn resolveDstNames(job: *CopyJob) bool {
     var full: [core.path.max_len + 1]u16 = undefined;
     for (job.names, 0..) |name, i| {
         const f = job.flags[i];
-        const style: ?core.copyname.Style = if (job.same_folder) .copy else if (f.conflict and job.keep_both) .numbered else null;
+        const style: ?core.copyname.Style = if (job.same_folder) .copy else if (f.conflict and (job.keep_both or f.both)) .numbered else null;
         const chosen: []const u16 = if (style) |st| blk: {
             var n: u32 = if (st == .copy) 1 else 2;
             while (n < 10000) : (n += 1) {
@@ -2182,7 +2211,8 @@ pub const CopyJob = struct {
     /// 进度卡片展开成带曲线的大卡片
     expanded: bool = false,
 
-    pub const Flags = packed struct(u8) { dir: bool = false, conflict: bool = false, renamed: bool = false, _: u5 = 0 };
+    /// both / skip：冲突对话框“让我决定每个文件”里这一项选了保留两者 / 跳过
+    pub const Flags = packed struct(u8) { dir: bool = false, conflict: bool = false, renamed: bool = false, both: bool = false, skip: bool = false, _: u3 = 0 };
 
     pub fn destroy(j: *CopyJob) void {
         for (j.names) |n| j.gpa.free(n);
@@ -3637,6 +3667,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.ext_cache.deinit();
             self.undo.deinit(self.gpa);
             // 还在跑的复制 / 删除：线程发完成消息失败后自己释放
+            transfer.deinit(self);
             if (self.xfer.job) |j| j.destroy(); // 冲突对话框还开着：没开始，直接释放
             self.xfer.job = null;
             self.copy_jobs.deinit(self.gpa);

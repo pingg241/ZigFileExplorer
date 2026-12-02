@@ -1,7 +1,8 @@
 //! 复制 / 移动的两块界面（都是自己画的，跟着深色 / 浅色主题）：
 //!
 //! * 同名冲突对话框：目标里已经有同名项目时，开始之前问一次，和资源管理器的三个选项一样——
-//!   替换目标中的文件 / 跳过这些文件 / 保留两者（新的改名为“名字 (2).扩展名”）。
+//!   替换目标中的文件 / 跳过这些文件 / 保留两者（新的改名为“名字 (2).扩展名”），
+//!   同名的都是文件时还有“让我决定每个文件”（逐个比日期和大小，见 conflicteach.zig）。
 //!   同名文件夹总是合并（资源管理器也是），选的处理方式作用于里面的同名文件。
 //!   对话框开着时窗口的其余部分不接受输入。
 //! * 进度面板：文件区右下角，每个进行中的任务一张卡片：进度条、已复制 / 总量、速度、剩余时间，
@@ -14,19 +15,26 @@ const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
 const history = @import("history.zig");
+const each_mod = @import("conflicteach.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
-pub const Choice = enum { replace, skip, keep_both };
+pub const Choice = enum { replace, skip, keep_both, decide };
+pub const Row = each_mod.Row;
 
 pub const State = struct {
     /// 等用户回答的任务（对话框开着）
     job: ?*App.CopyJob = null,
-    /// 0..2 = 三个选项，3 = 取消
+    /// 0..n_opts-1 = 选项，n_opts = 取消
     focus: u8 = 0,
+    /// 第二页“让我决定每个文件”
+    each: ?*each_mod.Each = null,
 };
 
-const n_buttons = 4;
+/// 选项有几个：同名的都是文件时多一个“让我决定每个文件”。
+fn nOpts(job: *const App.CopyJob) u8 {
+    return if (job.conflict_dirs == 0) 4 else 3;
+}
 const dlg_w: f32 = 460;
 const opt_h: f32 = 58;
 const card_w: f32 = 360;
@@ -52,15 +60,49 @@ pub fn ask(self: *App, job: *App.CopyJob) void {
 
 fn answer(self: *App, c: ?Choice) void {
     const job = self.xfer.job orelse return;
+    if (c == .decide) {
+        self.xfer.each = each_mod.create(self.gpa, job);
+        self.invalidate();
+        if (self.xfer.each != null) return;
+        return answer(self, null); // 内存不足
+    }
     self.xfer.job = null;
     self.invalidate();
     self.onConflictChoice(job, c);
 }
 
+/// 第二页“返回” / “继续”。
+fn answerEach(self: *App, o: each_mod.Outcome) void {
+    const e = self.xfer.each orelse return;
+    switch (o) {
+        .none => {},
+        .back => {
+            self.xfer.each = null;
+            e.destroy(self.gpa);
+        },
+        .cont => {
+            const job = self.xfer.job.?;
+            self.xfer.each = null;
+            self.xfer.job = null;
+            each_mod.finalize(e);
+            self.onConflictEach(job, e.rows);
+            e.destroy(self.gpa);
+        },
+    }
+    self.invalidate();
+}
+
+/// 窗口销毁时：对话框还开着的任务由 App 释放，这里只释放第二页。
+pub fn deinit(self: *App) void {
+    if (self.xfer.each) |e| e.destroy(self.gpa);
+    self.xfer.each = null;
+}
+
 // ---------------------------------------------------------------- 对话框几何
 
 fn dialogRect(self: *const App) d2d.RectF {
-    const h: f32 = 96 + 3 * (opt_h + 6) + 56;
+    const n: f32 = @floatFromInt(nOpts(self.xfer.job.?));
+    const h: f32 = 96 + n * (opt_h + 6) + 56;
     const cx = self.width / 2;
     const cy = self.height / 2;
     return .{ .left = cx - dlg_w / 2, .top = cy - h / 2, .right = cx + dlg_w / 2, .bottom = cy + h / 2 };
@@ -68,7 +110,7 @@ fn dialogRect(self: *const App) d2d.RectF {
 
 fn buttonRect(self: *const App, i: u8) d2d.RectF {
     const r = dialogRect(self);
-    if (i < 3) {
+    if (i < nOpts(self.xfer.job.?)) {
         const top = r.top + 96 + @as(f32, @floatFromInt(i)) * (opt_h + 6);
         return .{ .left = r.left + 20, .top = top, .right = r.right - 20, .bottom = top + opt_h };
     }
@@ -77,19 +119,20 @@ fn buttonRect(self: *const App, i: u8) d2d.RectF {
 
 fn buttonAt(self: *const App, x: f32, y: f32) ?u8 {
     var i: u8 = 0;
-    while (i < n_buttons) : (i += 1) {
+    while (i <= nOpts(self.xfer.job.?)) : (i += 1) {
         const b = buttonRect(self, i);
         if (x >= b.left and x < b.right and y >= b.top and y < b.bottom) return i;
     }
     return null;
 }
 
-fn choiceOf(i: u8) ?Choice {
+fn choiceOf(self: *const App, i: u8) ?Choice {
+    if (i >= nOpts(self.xfer.job.?)) return null;
     return switch (i) {
         0 => .replace,
         1 => .skip,
         2 => .keep_both,
-        else => null,
+        else => .decide,
     };
 }
 
@@ -98,6 +141,31 @@ fn choiceOf(i: u8) ?Choice {
 /// 对话框开着时，窗口的输入消息都先到这里；返回 true 表示吃掉了。
 pub fn onMessage(self: *App, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) bool {
     if (self.xfer.job == null) return false;
+    if (self.xfer.each) |e| switch (msg) {
+        win32.WM_MOUSEMOVE => {
+            self.mouse_x = self.toDip(win32.xParam(lp));
+            self.mouse_y = self.toDip(win32.yParam(lp));
+            self.invalidate();
+            return true;
+        },
+        win32.WM_LBUTTONDOWN => {
+            answerEach(self, each_mod.onMouseDown(self, e, self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp))));
+            self.invalidate();
+            return true;
+        },
+        win32.WM_MOUSEWHEEL => {
+            const delta: i16 = @bitCast(win32.hiword(@as(isize, @bitCast(wp))));
+            each_mod.onWheel(self, e, @as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA);
+            self.invalidate();
+            return true;
+        },
+        win32.WM_KEYDOWN => {
+            answerEach(self, each_mod.onKey(self, e, wp));
+            self.invalidate();
+            return true;
+        },
+        else => {},
+    };
     switch (msg) {
         win32.WM_MOUSEMOVE => {
             self.mouse_x = self.toDip(win32.xParam(lp));
@@ -107,14 +175,14 @@ pub fn onMessage(self: *App, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) bool 
         win32.WM_LBUTTONDOWN => {
             const x = self.toDip(win32.xParam(lp));
             const y = self.toDip(win32.yParam(lp));
-            if (buttonAt(self, x, y)) |i| answer(self, choiceOf(i));
+            if (buttonAt(self, x, y)) |i| answer(self, choiceOf(self, i));
         },
         win32.WM_KEYDOWN => switch (wp) {
             win32.VK_ESCAPE => answer(self, null),
-            win32.VK_RETURN, win32.VK_SPACE => answer(self, choiceOf(self.xfer.focus)),
+            win32.VK_RETURN, win32.VK_SPACE => answer(self, choiceOf(self, self.xfer.focus)),
             win32.VK_DOWN => move(self, 1),
-            win32.VK_UP => move(self, n_buttons - 1),
-            win32.VK_TAB => move(self, if (App.keyDown(win32.VK_SHIFT)) n_buttons - 1 else 1),
+            win32.VK_UP => move(self, nOpts(self.xfer.job.?)),
+            win32.VK_TAB => move(self, if (App.keyDown(win32.VK_SHIFT)) nOpts(self.xfer.job.?) else 1),
             else => {},
         },
         win32.WM_LBUTTONUP, win32.WM_LBUTTONDBLCLK, win32.WM_RBUTTONDOWN, win32.WM_RBUTTONUP, win32.WM_CONTEXTMENU, win32.WM_MOUSEWHEEL, win32.WM_CHAR, win32.WM_SYSKEYDOWN, win32.WM_MBUTTONDOWN => {},
@@ -124,7 +192,7 @@ pub fn onMessage(self: *App, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) bool 
 }
 
 fn move(self: *App, step: u8) void {
-    self.xfer.focus = (self.xfer.focus + step) % n_buttons;
+    self.xfer.focus = (self.xfer.focus + step) % (nOpts(self.xfer.job.?) + 1);
     self.invalidate();
 }
 
@@ -147,6 +215,7 @@ fn paintDialog(self: *App, p: App.Painter, job: *App.CopyJob) void {
     const pal = self.pal;
     // 整个窗口压暗：告诉用户现在只能回答这个问题
     p.fill(.{ .left = 0, .top = 0, .right = self.width, .bottom = self.height }, .{ .r = 0, .g = 0, .b = 0, .a = if (pal.dark) 0.45 else 0.25 });
+    if (self.xfer.each) |e| return each_mod.paint(self, p, job, e);
     const r = dialogRect(self);
     shadow(p, pal.dark, r, 8);
     p.fillRound(r, 8, pal.toolbar);
@@ -175,12 +244,13 @@ fn paintDialog(self: *App, p: App.Painter, job: *App.CopyJob) void {
         const c = core.copyname.candidate(&cand, job.names[i], job.flags[i].dir, .numbered, 2) orelse break :blk L("自动改名");
         break :blk fmt(&kb, "新的改名为“{f}”", .{W(c)});
     };
-    const options = [3][2][]const u16{
+    const options = [4][2][]const u16{
         .{ L("替换目标中的文件"), if (job.conflict_dirs > 0) L("同名文件夹合并，里面的同名文件被替换") else L("用要放进去的文件替换已有的") },
         .{ L("跳过这些文件"), if (job.conflict_dirs > 0) L("同名文件夹合并，里面已有的同名文件不动") else L("同名的不动，只放其余的") },
         .{ L("保留两者"), keep_example },
+        .{ L("让我决定每个文件"), L("逐个比较修改日期和大小，勾选要保留的") },
     };
-    for (options, 0..) |o, k| {
+    for (options[0..nOpts(job)], 0..) |o, k| {
         const i: u8 = @intCast(k);
         const b = buttonRect(self, i);
         const hot = hover == i;
@@ -192,10 +262,11 @@ fn paintDialog(self: *App, p: App.Painter, job: *App.CopyJob) void {
         p.text(o[0], self.gfx.address, .{ .left = b.left + 38, .top = b.top + 8, .right = b.right - 12, .bottom = b.top + 32 }, pal.text);
         p.text(o[1], self.gfx.text, .{ .left = b.left + 38, .top = b.top + 30, .right = b.right - 12, .bottom = b.bottom - 6 }, pal.text2);
     }
-    const c = buttonRect(self, 3);
-    const chot = hover == 3;
+    const ci = nOpts(job);
+    const c = buttonRect(self, ci);
+    const chot = hover == ci;
     p.fillRound(c, 4, if (chot) pal.hover else pal.field);
-    p.strokeRound(App.insetRect(c, 0.5), 4, if (self.xfer.focus == 3) pal.accent else pal.field_border, 1);
+    p.strokeRound(App.insetRect(c, 0.5), 4, if (self.xfer.focus == ci) pal.accent else pal.field_border, 1);
     p.text(L("取消"), self.gfx.hint, c, pal.text);
 }
 

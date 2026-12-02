@@ -140,6 +140,11 @@ const Ctx = struct {
                 if (w.window.len == 0) w.window = try c.gpa.alloc(u8, flate.max_window_len);
                 w.gz.clearRetainingCapacity();
                 var aw: std.Io.Writer.Allocating = .fromArrayList(c.gpa, &w.gz);
+                // Compress.init 断言输出的缓冲区比 8 字节大（第一段时 gz 还是空的）；顺便按压一半预留
+                aw.ensureUnusedCapacity(len / 2 + 4096) catch {
+                    w.gz = aw.toArrayList();
+                    return error.OutOfMemory;
+                };
                 const r = gzipMember(&w.c, w.window, w.raw.items, &aw.writer, c.opts.level);
                 w.gz = aw.toArrayList();
                 r catch return error.OutOfMemory;
