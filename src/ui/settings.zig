@@ -40,12 +40,14 @@ comptime {
 const bit_all_objects: u32 = 1 << 0;
 const bit_extensions: u32 = 1 << 1;
 const bit_comp_color: u32 = 1 << 4; // fShowCompColor
+const bit_info_tip: u32 = 1 << 11; // fShowInfoTip
 const bit_super_hidden: u32 = 1 << 15;
 // 第二个位域：fSepProcess、fStartPanelOn、fShowStartPage 之后第 3 位是 fAutoCheckSelect
 const bit2_auto_check_select: u32 = 1 << 3;
 const SSF_SHOWALLOBJECTS: u32 = 0x00000001;
 const SSF_SHOWEXTENSIONS: u32 = 0x00000002;
 const SSF_SHOWCOMPCOLOR: u32 = 0x00000008;
+const SSF_SHOWINFOTIP: u32 = 0x00002000;
 const SSF_SHOWSUPERHIDDEN: u32 = 0x00040000;
 const SSF_AUTOCHECKSELECT: u32 = 0x00800000;
 
@@ -59,6 +61,8 @@ pub const Shell = struct {
     check_boxes: bool = false,
     /// “用彩色显示加密或压缩的 NTFS 文件”（fShowCompColor）
     comp_color: bool = false,
+    /// “为文件夹和桌面项显示提示信息”（fShowInfoTip）
+    info_tip: bool = true,
 
     pub fn visibility(s: Shell) core.entries.Visibility {
         return .{ .hide_hidden = !s.show_hidden, .hide_protected = !s.show_protected };
@@ -67,13 +71,14 @@ pub const Shell = struct {
 
 pub fn readShell() Shell {
     var ss: SHELLSTATEW = .{};
-    SHGetSetSettings(&ss, SSF_SHOWALLOBJECTS | SSF_SHOWEXTENSIONS | SSF_SHOWSUPERHIDDEN | SSF_AUTOCHECKSELECT | SSF_SHOWCOMPCOLOR, 0);
+    SHGetSetSettings(&ss, SSF_SHOWALLOBJECTS | SSF_SHOWEXTENSIONS | SSF_SHOWSUPERHIDDEN | SSF_AUTOCHECKSELECT | SSF_SHOWCOMPCOLOR | SSF_SHOWINFOTIP, 0);
     return .{
         .show_hidden = ss.flags & bit_all_objects != 0,
         .show_protected = ss.flags & bit_super_hidden != 0,
         .show_ext = ss.flags & bit_extensions != 0,
         .check_boxes = ss.flags2 & bit2_auto_check_select != 0,
         .comp_color = ss.flags & bit_comp_color != 0,
+        .info_tip = ss.flags & bit_info_tip != 0,
     };
 }
 

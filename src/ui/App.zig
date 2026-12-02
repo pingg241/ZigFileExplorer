@@ -25,6 +25,7 @@ const fastcopy = @import("../platform/win/fastcopy.zig");
 const foldersize = @import("../platform/win/foldersize.zig");
 const transfer = @import("transfer.zig");
 const propcols = @import("propcols.zig");
+const infotip = @import("infotip.zig");
 const watcher_mod = @import("../platform/win/watcher.zig");
 const benchmode = @import("../benchmode.zig");
 const addressbar = @import("address.zig");
@@ -267,6 +268,7 @@ mouse_in: bool = false,
 xfer: transfer.State = .{},
 /// Shell 属性列的缓存和后台线程
 props: propcols.State = .{},
+tip: infotip.State = .{},
 last_hit: Hit = .none,
 /// 拖动经过时要高亮的放置目标（OLE 拖动循环里收不到 WM_MOUSEMOVE，悬停效果靠它）
 drop_hit: Hit = .none,
@@ -831,6 +833,7 @@ fn onScanDone(self: *App, r: *loader_mod.Result) void {
         } else groupview.compute(self);
     }
     self.resetSelection() catch {};
+    infotip.hide(self);
     propcols.onNavigate(self);
     self.applyAfterLoad();
     self.invalidate();
@@ -1534,11 +1537,13 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
     const hit = self.hitTest(x, y);
     if (!std.meta.eql(hit, self.last_hit)) {
         self.last_hit = hit;
+        infotip.onHover(self, hit);
         self.invalidate();
     }
 }
 
 fn onMouseLeave(self: *App) void {
+    infotip.hide(self);
     self.mouse_in = false;
     self.last_hit = .none;
     self.invalidate();
@@ -3449,10 +3454,12 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_MOUSEWHEEL => {
+            infotip.hide(self);
             self.onWheel(@bitCast(win32.hiword(@as(isize, @bitCast(wp)))));
             return 0;
         },
         win32.WM_LBUTTONDOWN => {
+            infotip.hide(self);
             self.onMouseDown(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
             return 0;
         },
@@ -3468,6 +3475,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_RBUTTONDOWN => {
+            infotip.hide(self);
             self.onRightDown(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
             return 0;
         },
@@ -3486,6 +3494,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
                 _ = win32.KillTimer(hwnd, timer_refresh);
                 self.refresh_pending = false;
                 self.refreshSilent();
+            } else if (wp == infotip.timer_tip) {
+                infotip.onTimer(self);
             } else if (wp == marquee.timer_scroll) {
                 marquee.onTimer(self);
             } else if (wp == preview_mod.timer_preview) {
@@ -3617,6 +3627,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 1; // 文档要求处理后返回 TRUE
         },
         win32.WM_KEYDOWN => {
+            infotip.hide(self);
             self.onKey(wp) catch |e| self.report(e);
             return 0;
         },
@@ -3913,6 +3924,7 @@ fn paint(self: *App) void {
     self.paintStatus(p);
     palette_mod.paint(self, p);
     transfer.paint(self, p);
+    infotip.paint(self, p);
 
     const hr = rt.endDraw();
     if (self.bench) |b| self.benchAfterPaint(b);
@@ -4182,7 +4194,7 @@ const DetailRows = struct {
 };
 
 /// 第 `idx` 个条目在某一列里显示的文字（画行和“调到合适宽度”共用）。
-fn cellText(self: *App, kind: columns_mod.Kind, idx: u32, a: entries.Attributes, drives_view: bool, buf: *[40]u16) []const u16 {
+pub fn cellText(self: *App, kind: columns_mod.Kind, idx: u32, a: entries.Attributes, drives_view: bool, buf: *[40]u16) []const u16 {
     const s = self.list.items.slice();
     if (drives_view and kind != .type) return drivesview.cellText(kind, self.list.name(idx), buf);
     switch (kind) {

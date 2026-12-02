@@ -1173,6 +1173,14 @@ jobs:
           Start-Sleep -Milliseconds 300
           [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
           Start-Sleep -Milliseconds 300
+          # 悬停提示：鼠标停在第 3 行上，过了系统的悬停时间弹出类型、尺寸、大小、修改日期
+          MoveTo ([int]($origin.X + (230 + 160) * $scale)) ([int]($origin.Y + (118 + 28 * 2 + 14) * $scale))
+          MoveTo ([int]($origin.X + (230 + 162) * $scale)) ([int]($origin.Y + (118 + 28 * 2 + 14) * $scale))
+          Start-Sleep -Milliseconds 1500
+          Snap "e2e-infotip"
+          if ($p.HasExited) { throw "zfe.exe 弹出悬停提示后退出，代码 $($p.ExitCode)" }
+          MoveTo ([int]($origin.X + 40 * $scale)) ([int]($origin.Y + 20 * $scale))
+          "✓ 悬停提示"
           # 恢复默认的列（菜单最后一项）
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
           Start-Sleep -Milliseconds 500
