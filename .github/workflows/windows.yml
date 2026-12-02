@@ -49,7 +49,8 @@ jobs:
           "zip：$((Get-Item $zip).Length) 字节"
           # 基准第 20 节：同一批文件用系统自带的 tar.exe（bsdtar）打成 tar.gz
           $tgz = Join-Path $env:RUNNER_TEMP 'zfe-bench.tar.gz'
-          tar.exe -czf $tgz -C $src .
+          # 写全路径：PATH 里 Git 带的 GNU tar 排在前面，它把 D:\... 当成远程主机名
+          & "$env:SystemRoot\System32\tar.exe" -czf $tgz -C $src . 2>&1
           if ($LASTEXITCODE -ne 0) { throw "tar.exe 打包失败" }
           "ZFE_BENCH_TGZ=$tgz" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "tar.gz：$((Get-Item $tgz).Length) 字节"
@@ -366,7 +367,7 @@ jobs:
 
           # tar.gz：同一批文件用系统的 tar.exe 打包，地址栏打开、键入选中“内层”文件夹、全部解压到 pack2
           $tgz = Join-Path $root 'pack2.tar.gz'
-          tar.exe -czf $tgz -C (Join-Path $root 'zipsrc') .
+          & "$env:SystemRoot\System32\tar.exe" -czf $tgz -C (Join-Path $root 'zipsrc') . 2>&1
           if ($LASTEXITCODE -ne 0) { throw "tar.exe 打包失败" }
           [System.Windows.Forms.SendKeys]::SendWait('^l')
           Start-Sleep -Milliseconds 300

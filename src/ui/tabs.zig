@@ -79,6 +79,10 @@ pub const Tabs = struct {
     /// 当前标签页对应的那一项是空的（数据在 App 里）。
     items: std.ArrayList(State) = .empty,
     active: usize = 0,
+    /// 最近关掉的标签页的路径（Ctrl+Shift+T 按后关先开的顺序重新打开），最多记 `max_closed` 个
+    closed: std.ArrayList([]u16) = .empty,
+    /// 正按着拖动的标签页（拖过别的标签页就和它换位置，和浏览器一样）
+    drag: ?usize = null,
 
     pub fn init(t: *Tabs, gpa: std.mem.Allocator) !void {
         try t.items.append(gpa, .{});
@@ -159,12 +163,28 @@ pub fn open(self: *App, path: []const u16) void {
     self.invalidate();
 }
 
+const max_closed = 20;
+
+fn rememberClosed(self: *App, i: usize) void {
+    const p = self.gpa.dupe(u16, tabPath(self, i)) catch return;
+    if (self.tabs.closed.items.len >= max_closed) self.gpa.free(self.tabs.closed.orderedRemove(0));
+    self.tabs.closed.append(self.gpa, p) catch self.gpa.free(p);
+}
+
+/// 重新打开最近关掉的标签页（Ctrl+Shift+T）。
+pub fn reopenClosed(self: *App) void {
+    const p = self.tabs.closed.pop() orelse return;
+    defer self.gpa.free(p);
+    open(self, p);
+}
+
 /// 关闭第 i 个标签页。关掉最后一个就关窗口。
 pub fn close(self: *App, i: usize) void {
     if (count(self) <= 1) {
         _ = win32.PostMessageW(self.hwnd, win32.WM_CLOSE, 0, 0);
         return;
     }
+    rememberClosed(self, i);
     if (i == self.tabs.active) {
         // 切到右边那个（没有就左边），再关掉原来的
         const next = if (i + 1 < count(self)) i + 1 else i - 1;
@@ -174,6 +194,74 @@ pub fn close(self: *App, i: usize) void {
     s.deinit(self.gpa);
     if (self.tabs.active > i) self.tabs.active -= 1;
     self.invalidate();
+}
+
+/// 关闭第 i 个以外的所有标签页（右键菜单“关闭其他标签页”）。
+pub fn closeOthers(self: *App, i: usize) void {
+    activate(self, i);
+    var k = count(self);
+    while (k > 0) {
+        k -= 1;
+        if (k != self.tabs.active) close(self, k);
+    }
+}
+
+/// 关闭第 i 个右边的所有标签页。
+pub fn closeRight(self: *App, i: usize) void {
+    if (self.tabs.active > i) activate(self, i);
+    while (count(self) > i + 1) close(self, count(self) - 1);
+}
+
+/// 复制第 i 个标签页：紧挨着它新开一个，打开同一个文件夹。
+pub fn duplicate(self: *App, i: usize) void {
+    activate(self, i);
+    openCurrent(self);
+}
+
+/// 把第 `from` 个标签页挪到第 `to` 个位置（拖动标签页排序）。
+pub fn move(self: *App, from: usize, to: usize) void {
+    const n = count(self);
+    if (from >= n or to >= n or from == to) return;
+    const s = self.tabs.items.orderedRemove(from);
+    self.tabs.items.insert(self.gpa, to, s) catch return; // 刚删掉一个，容量够，不会失败
+    const a = self.tabs.active;
+    self.tabs.active = if (a == from) to else if (from < a and to >= a) a - 1 else if (from > a and to <= a) a + 1 else a;
+    self.invalidate();
+}
+
+const cmd_new = 1;
+const cmd_duplicate = 2;
+const cmd_window = 3;
+const cmd_close = 4;
+const cmd_close_others = 5;
+const cmd_close_right = 6;
+const cmd_reopen = 7;
+
+/// 标签页的右键菜单（和 Windows 11 资源管理器的一样，再加“重新打开关闭的标签页”）。
+pub fn contextMenu(self: *App, i: usize, pt: win32.POINT) void {
+    const menu = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(menu);
+    const gray: u32 = 0x1; // MF_GRAYED
+    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_new, L("新建标签页\tCtrl+T"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_duplicate, L("复制标签页"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_window, L("在新窗口中打开"));
+    _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_close, L("关闭标签页\tCtrl+W"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING | (if (count(self) > 1) 0 else gray), cmd_close_others, L("关闭其他标签页"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING | (if (i + 1 < count(self)) 0 else gray), cmd_close_right, L("关闭右侧的标签页"));
+    _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    _ = win32.AppendMenuW(menu, win32.MF_STRING | (if (self.tabs.closed.items.len > 0) 0 else gray), cmd_reopen, L("重新打开关闭的标签页\tCtrl+Shift+T"));
+    const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
+    switch (cmd) {
+        cmd_new => openCurrent(self),
+        cmd_duplicate => duplicate(self, i),
+        cmd_window => self.newWindowAt(tabPath(self, i)),
+        cmd_close => close(self, i),
+        cmd_close_others => closeOthers(self, i),
+        cmd_close_right => closeRight(self, i),
+        cmd_reopen => reopenClosed(self),
+        else => {},
+    }
 }
 
 pub fn cycle(self: *App, delta: isize) void {
@@ -222,9 +310,27 @@ pub fn hitTest(self: *const App, x: f32, y: f32) App.Hit {
     return .none;
 }
 
+/// 拖动标签页：鼠标横向移到哪个标签页的位置，就把拖着的挪到那里。返回 true 表示在拖。
+pub fn dragTo(self: *App, x: f32) bool {
+    const from = self.tabs.drag orelse return false;
+    const w = tabWidth(self);
+    if (w <= 0) return true;
+    const pos = (x - x0) / w;
+    const to: usize = if (pos < 0) 0 else @min(count(self) - 1, @as(usize, @intFromFloat(pos)));
+    if (to != from) {
+        move(self, from, to);
+        self.tabs.drag = to;
+    }
+    return true;
+}
+
 pub fn onMouseDown(self: *App, hit: App.Hit) void {
     switch (hit) {
-        .tab => |i| activate(self, i),
+        .tab => |i| {
+            activate(self, i);
+            self.tabs.drag = self.tabs.active;
+            _ = win32.SetCapture(self.hwnd);
+        },
         .tab_close => |i| close(self, i),
         .tab_new => openCurrent(self),
         else => {},

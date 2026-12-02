@@ -1186,7 +1186,7 @@ fn onKey(self: *App, vk: usize) !void {
         'V' => return self.pasteHere(),
         'L' => return addressbar.beginEdit(self),
         'F', 'E' => return searchbox.beginEdit(self),
-        'T' => return tabs_mod.openCurrent(self),
+        'T' => return if (shift) tabs_mod.reopenClosed(self) else tabs_mod.openCurrent(self),
         'W' => return tabs_mod.close(self, self.tabs.active),
         win32.VK_TAB => return tabs_mod.cycle(self, if (shift) -1 else 1),
         '1'...'8' => return tabs_mod.activate(self, vk - '1'),
@@ -1277,6 +1277,7 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
         split_mod.dragTo(self, x);
         return;
     }
+    if (tabs_mod.dragTo(self, x)) return;
     if (self.preview.drag != null) {
         preview_mod.dragTo(self, x);
         self.clampScroll();
@@ -1418,6 +1419,7 @@ fn onMouseUp(self: *App, x: f32, y: f32) void {
         self.nav.drag = null;
         self.split.drag = null;
         self.preview.drag = null;
+        self.tabs.drag = null;
         _ = win32.ReleaseCapture();
         self.invalidate();
     }
@@ -2002,6 +2004,7 @@ fn onContextMenu(self: *App, lp: win32.LPARAM) void {
     switch (self.hitTest(self.toDip(client.x), self.toDip(client.y))) {
         .row => self.showContextMenu(pt, true),
         .list_blank => self.showContextMenu(pt, false),
+        .tab, .tab_close => |i| tabs_mod.contextMenu(self, i, pt),
         else => {},
     }
 }
@@ -2757,17 +2760,22 @@ fn openTerminal(self: *App) void {
 
 /// 新窗口（Ctrl+N）：再开一个 zfe，打开当前文件夹。
 fn newWindow(self: *App) void {
+    self.newWindowAt(if (binview.active(self)) &.{} else self.path.items);
+}
+
+/// 新窗口打开 `path`（空 = 此电脑）。
+pub fn newWindowAt(self: *App, path: []const u16) void {
     var exe: [core.path.max_len + 1]u16 = undefined;
     const n = win32.GetModuleFileNameW(null, &exe, exe.len);
     if (n == 0 or n >= exe.len) return;
     exe[n] = 0;
     var args: [core.path.max_len + 3]u16 = undefined;
     var a: usize = 0;
-    if (self.path.items.len > 0 and !binview.active(self) and self.path.items.len < core.path.max_len) {
+    if (path.len > 0 and path.len < core.path.max_len) {
         args[0] = '"';
-        @memcpy(args[1..][0..self.path.items.len], self.path.items);
-        a = 1 + self.path.items.len;
-        if (self.path.items[self.path.items.len - 1] == '\\') {
+        @memcpy(args[1..][0..path.len], path);
+        a = 1 + path.len;
+        if (path[path.len - 1] == '\\') {
             args[a] = '\\';
             a += 1;
         }

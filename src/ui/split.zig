@@ -139,6 +139,8 @@ fn close(self: *App) void {
     o.state.deinit(self.gpa);
     for (o.tabs.items.items) |*t| t.deinit(self.gpa);
     o.tabs.items.deinit(self.gpa);
+    for (o.tabs.closed.items) |c| self.gpa.free(c);
+    o.tabs.closed.deinit(self.gpa);
     self.gpa.destroy(o);
     self.split.other = null;
     self.split.drag = null;
