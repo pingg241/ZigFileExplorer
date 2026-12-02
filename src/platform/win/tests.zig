@@ -211,6 +211,7 @@ test "第三方覆盖图标：CI 登记的测试处理程序给名字带 zfe-ov 
     try t.expect(overlays.registeredCount() > 0);
     _ = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
     defer win32.CoUninitialize();
+    std.debug.print("FileIconInit：{}\n", .{overlays.fileIconInit(true)});
 
     var db: [300]u16 = undefined;
     const dir = tempDir(&db, "overlay");

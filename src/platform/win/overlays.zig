@@ -39,6 +39,20 @@ pub fn registeredCount() u32 {
     return subkeys;
 }
 
+extern "kernel32" fn GetProcAddress(win32.HMODULE, usize) callconv(.winapi) ?*const anyopaque;
+extern "kernel32" fn LoadLibraryW([*:0]const u16) callconv(.winapi) ?win32.HMODULE;
+
+/// FileIconInit（shell32 序号 660，没有头文件）：初始化本进程的系统图像列表。文档要求用系统图像列表的程序
+/// 启动时和收到 WM_SETTINGCHANGE（SPI_SETNONCLIENTMETRICS）时调一次；不调的话覆盖图（包括第三方处理程序的）
+/// 不会进本进程的系统图像列表，处理程序说“是”也拿不到覆盖序号（CI 实测）。
+/// https://learn.microsoft.com/en-us/windows/win32/shell/fileiconinit
+pub fn fileIconInit(restore_cache: bool) bool {
+    const shell32 = LoadLibraryW(L("shell32.dll")) orelse return false;
+    const p = GetProcAddress(shell32, 660) orelse return false; // MAKEINTRESOURCE(660)
+    const f: *const fn (win32.BOOL) callconv(.winapi) win32.BOOL = @ptrCast(p);
+    return f(.fromBool(restore_cache)).toBool();
+}
+
 /// Shell 的覆盖图标管理器（CFSIconOverlayManager，shlobj.h 的 IShellIconOverlayManager）。
 /// 槽位按 mingw-w64 的 shlobj.h：GetFileOverlayInfo 3、GetReservedOverlayInfo 4、RefreshOverlayImages 5、
 /// LoadNonloadedOverlayIdentifiers 6、OverlayIndexFromImageIndex 7。

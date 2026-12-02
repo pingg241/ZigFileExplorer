@@ -432,6 +432,8 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
     self.loader.* = .{ .gpa = gpa, .hwnd = self.hwnd };
     self.dpi = @floatFromInt(win32.GetDpiForWindow(self.hwnd));
     if (self.dpi == 0) self.dpi = 96;
+    // 用系统图像列表的程序启动时要调 FileIconInit（不然第三方覆盖图标进不了本进程的图像列表）
+    _ = @import("../platform/win/overlays.zig").fileIconInit(true);
     self.icons.init(gpa, self.hwnd);
     self.icons.setScale(self.dpi / 96.0);
     self.icons_big.init(gpa, self.hwnd);
@@ -3808,6 +3810,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_SETTINGCHANGE, win32.WM_THEMECHANGED => {
+            // FileIconInit 的文档：系统图像列表要在 SPI_SETNONCLIENTMETRICS 变了时重新初始化
+            if (msg == win32.WM_SETTINGCHANGE and wp == 0x002A) _ = @import("../platform/win/overlays.zig").fileIconInit(false);
             // 用户在“设置”里切换深浅色时会广播 WM_SETTINGCHANGE；重读一次注册表很便宜
             self.onThemeMaybeChanged();
             // 资源管理器里改了“隐藏的项目 / 文件扩展名”也会广播 WM_SETTINGCHANGE；重读一下很便宜
