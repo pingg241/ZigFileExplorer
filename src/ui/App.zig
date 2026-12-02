@@ -2774,7 +2774,13 @@ fn copyPath(self: *App) void {
     var count: usize = 0;
     var it = self.selected.iterator(.{});
     while (it.next()) |idx| {
-        const p: []const u16 = if (binview.active(self)) self.list.name(@intCast(idx)) else (self.fullPathZ(buf, @intCast(idx)) orelse continue);
+        // 回收站：原来的完整路径；压缩包里：压缩包路径接上里面的相对路径（“…\a.zip\内层\b.txt”）
+        const p: []const u16 = if (binview.active(self))
+            self.list.name(@intCast(idx))
+        else if (zipview.active(self))
+            (core.path.join(buf[0..core.path.max_len], self.path.items, self.list.name(@intCast(idx))) catch continue)
+        else
+            (self.fullPathZ(buf, @intCast(idx)) orelse continue);
         if (count > 0) text.appendSlice(self.gpa, L("\r\n")) catch return;
         text.append(self.gpa, '"') catch return;
         text.appendSlice(self.gpa, p) catch return;
