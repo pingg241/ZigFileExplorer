@@ -529,6 +529,22 @@ jobs:
           Set-Content -Path (Join-Path $sl 'added-while-inactive.txt') -Value 'x'
           Start-Sleep -Milliseconds 1200
           Snap "e2e-split"
+          # 比较两栏（命令面板拼音首字母 bjll）：只在左栏有的 added-while-inactive.txt 应被选中
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('bjll')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-compare"
+          [System.Windows.Forms.SendKeys]::SendWait('{TAB}')
+          Start-Sleep -Milliseconds 300
+          Set-Clipboard -Value 'none'
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          $want = '"' + (Join-Path $sl.FullName 'added-while-inactive.txt') + '"'
+          WaitFor { (Get-Clipboard -Raw) -eq $want } '比较两栏：选中了只在左栏有的 added-while-inactive.txt'
+          [System.Windows.Forms.SendKeys]::SendWait('{TAB}')
+          Start-Sleep -Milliseconds 300
 
           # 图标视图：关掉双栏，进一个放了图片的文件夹，Ctrl+Shift+2 切到大图标（缩略图在后台取）
           [System.Windows.Forms.SendKeys]::SendWait('^\')

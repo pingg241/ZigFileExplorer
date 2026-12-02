@@ -1527,6 +1527,45 @@ fn transferToOther(self: *App, move: bool) void {
     self.shellTransfer(fulls.items, dst_copy, move) catch |e| self.shellFailed(if (move) "move" else "copy", e);
 }
 
+/// 双栏“比较两栏”：两边不一样的项选中（只在一边有、较新、大小不同），接着可以 Shift+F5 复制过去。
+fn comparePanes(self: *App) void {
+    const o = self.split.other orelse return self.setNotice("先打开双栏（Ctrl+\\）", .{}, false);
+    const plain = struct {
+        fn f(path: []const u16, zip: bool) bool {
+            return path.len > 0 and !zip and !std.mem.eql(u16, path, binview.path);
+        }
+    }.f;
+    if (self.search.active or !plain(self.path.items, self.zip != null) or !plain(o.state.path.items, o.state.zip != null))
+        return self.setNotice("两栏都得是普通文件夹（不能是搜索结果、回收站或压缩包）", .{}, true);
+    self.endRename(true);
+    if (self.selected.bit_length < self.list.len()) self.resetSelection() catch return;
+    if (o.state.selected.bit_length < o.state.list.len()) {
+        o.state.selected.resize(self.gpa, o.state.list.len(), false) catch return;
+    }
+    self.selected.unsetAll();
+    o.state.selected.unsetAll();
+    const t0 = qpc();
+    const r = core.compare.diff(self.gpa, &self.list, &o.state.list, &self.selected, &o.state.selected) catch |e| return self.report(e);
+    const ms = @as(f64, @floatFromInt(nsSince(t0))) / std.time.ns_per_ms;
+    // 焦点放到第一个不同的项上
+    for (self.list.order.items, 0..) |idx, row| {
+        if (self.selected.isSet(idx)) {
+            self.focus = @intCast(row);
+            self.anchor = self.focus;
+            self.ensureVisible();
+            break;
+        }
+    }
+    const here = r.only_a + r.newer_a + r.size_differs;
+    const there = r.only_b + r.newer_b + r.size_differs;
+    if (here == 0 and there == 0) {
+        self.setNotice("两栏一样：{d} 项名字、大小和修改时间都相同（用时 {d:.1} ms）", .{ r.same, ms }, false);
+    } else {
+        self.setNotice("已选中不同的项：这一栏 {d} 项（只在这边 {d}，较新 {d}），另一栏 {d} 项（只在那边 {d}，较新 {d}），大小不同 {d}；Shift+F5 可复制过去", .{ here, r.only_a, r.newer_a, there, r.only_b, r.newer_b, r.size_differs }, false);
+    }
+    self.invalidate();
+}
+
 fn shellTransfer(self: *App, fulls: []const []const u16, dst: []const u16, move: bool) !void {
     const op = try shell.IFileOperation.create();
     defer op.release();
@@ -2362,6 +2401,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .theme_dark => self.setTheme(.dark),
         .copy_to_other => self.transferToOther(false),
         .move_to_other => self.transferToOther(true),
+        .compare_panes => self.comparePanes(),
     }
 }
 

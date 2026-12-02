@@ -43,7 +43,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   比走 IFileOperation 快（基准第 13 节）；回收站设置成“直接删除”、超过容量、组策略、文件被占用等情况都交回 Shell 按它的规则处理
 - **回收站**：导航栏或地址栏（`shell:RecycleBinFolder`）进入；自己读 `$Recycle.Bin`，显示原位置和删除日期，
   还原、永久删除、清空回收站；把文件拖到导航栏的“回收站”上就是删除到回收站（基准第 13 节）
-- **双栏**：两栏各自独立、都实时刷新；Shift+F5 / Shift+F6 把选中项复制 / 移动到另一栏
+- **双栏**：两栏各自独立、都实时刷新；Shift+F5 / Shift+F6 把选中项复制 / 移动到另一栏；“比较两栏”选中两边不一样的项（只在一边、较新、大小不同）
 - **搜索**：当前文件夹里递归搜文件名，支持多个词、通配符、引号，以及**拼音和拼音首字母**（`wdwj`、`wodewenjian`、
   `wode文件` 都能找到“我的文件”，多音字每个读音都算）。以管理员运行时，本地 NTFS 卷在后台读 MFT 建整卷文件名索引，
   之后跟着 USN 日志更新，搜索直接在内存里多线程匹配（基准第 11 节）；没有管理员权限或不是 NTFS 时多线程 NT 枚举
@@ -95,6 +95,7 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   zip.zig          zip 中央目录解析、单个条目解压（store / deflate，CRC 校验，挡住 zip slip）
   pinyin.zig       拼音匹配；pinyin.bin 由 tools/gen_pinyin.py 从 pypinyin 的数据生成（MIT，见 THIRD_PARTY.md）
   textsniff.zig    文本编码判断（预览窗格）
+  compare.zig      比较两个文件夹（双栏“比较两栏”）
   index.zig        整卷文件名索引（按列存储、父文件夹链判断范围、多线程搜索、增量更新）
   dirinfo.zig path.zig format.zig filetype.zig
 src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文件核对过）
