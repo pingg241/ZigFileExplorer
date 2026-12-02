@@ -1410,7 +1410,8 @@ fn onSysKey(self: *App, vk: usize) !bool {
         win32.VK_RIGHT => try self.goForward(),
         win32.VK_UP => try self.goUp(),
         'D' => addressbar.beginEdit(self), // Alt+D
-        'P' => preview_mod.toggle(self), // Alt+P（和资源管理器一样）
+        // Alt+P 预览窗格，Alt+Shift+P 详细信息窗格（和资源管理器一样）
+        'P' => preview_mod.toggleMode(self, if (keyDown(win32.VK_SHIFT)) .details else .preview),
         else => return false,
     }
     return true;
@@ -2801,6 +2802,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .search => searchbox.beginEdit(self),
         .split => split_mod.toggle(self),
         .preview => preview_mod.toggle(self),
+        .details_pane => preview_mod.toggleMode(self, .details),
         .view_details => grid.setView(self, .details),
         .view_medium => grid.setView(self, .medium),
         .view_large => grid.setView(self, .large),

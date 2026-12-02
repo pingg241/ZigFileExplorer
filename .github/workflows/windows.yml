@@ -124,7 +124,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库、网络
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库、详细信息窗格、网络
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -1047,6 +1047,14 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait('zfelib')
           Start-Sleep -Milliseconds 300
           Snap "e2e-library-docs"
+          # 详细信息窗格：选中这一项时按 Alt+Shift+P 打开，看一眼再关掉
+          [System.Windows.Forms.SendKeys]::SendWait('%+p')
+          Start-Sleep -Milliseconds 1200
+          Snap "e2e-details-pane"
+          if ($p.HasExited) { throw "zfe.exe 打开详细信息窗格后退出，代码 $($p.ExitCode)" }
+          [System.Windows.Forms.SendKeys]::SendWait('%+p')
+          Start-Sleep -Milliseconds 300
+          "✓ 详细信息窗格"
           Set-Clipboard -Value 'none'
           [System.Windows.Forms.SendKeys]::SendWait('^+c')
           Start-Sleep -Milliseconds 400

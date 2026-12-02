@@ -9,7 +9,7 @@ fn widen(dst: []u16, ascii: []const u8) []u16 {
 }
 
 /// 千位分隔：1234567 -> "1,234,567"
-fn writeGrouped(out: []u8, v: u64) []u8 {
+pub fn writeGrouped(out: []u8, v: u64) []u8 {
     var tmp: [32]u8 = undefined;
     const digits = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch unreachable;
     var n: usize = 0;

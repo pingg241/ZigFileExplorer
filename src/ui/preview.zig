@@ -18,6 +18,7 @@ const shell = @import("../platform/win/shell.zig");
 const com = @import("../platform/win/com.zig");
 const prevhost = @import("../platform/win/prevhost.zig");
 const icons = @import("icons.zig");
+const detailspane = @import("detailspane.zig");
 const App = @import("App.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -66,11 +67,17 @@ const Job = struct {
     path: [:0]u16,
     dir: bool,
     px: i32,
+    /// 详细信息窗格：只要缩略图或图标
+    image_only: bool,
     out: Content = .none,
 };
 
+/// 右边这块窗格现在是预览还是详细信息（资源管理器里两个只能开一个）。
+pub const Mode = enum { preview, details };
+
 pub const Preview = struct {
     on: bool = false,
+    mode: Mode = .preview,
     width: f32 = default_w,
     drag: ?f32 = null,
     /// 每换一次预览对象加一；后台结果的代号对不上就丢掉
@@ -116,12 +123,19 @@ pub const Preview = struct {
 // ---------------------------------------------------------------- 开关、几何
 
 pub fn toggle(self: *App) void {
+    toggleMode(self, .preview);
+}
+
+/// Alt+P / Alt+Shift+P：开着的就是这个模式则关掉，否则打开（或从另一个模式切过来）。
+pub fn toggleMode(self: *App, m: Mode) void {
     const pv = &self.preview;
-    pv.on = !pv.on;
-    if (!pv.on) {
+    const was = pv.on and pv.mode == m;
+    if (pv.on) {
         pv.reset(self.gpa);
         _ = win32.KillTimer(self.hwnd, timer_preview);
     }
+    pv.on = !was;
+    pv.mode = m;
     self.clampScroll();
     self.invalidate();
 }
@@ -178,7 +192,7 @@ pub fn buttonRect(self: *const App) d2d.RectF {
 pub fn paintButton(self: *App, p: App.Painter, hit: App.Hit) void {
     const pal = self.pal;
     const r = buttonRect(self);
-    if (self.preview.on) {
+    if (self.preview.on and self.preview.mode == .preview) {
         p.fillRound(r, App.corner, if (hit == .preview_toggle) pal.sel_hover else pal.sel);
     } else if (hit == .preview_toggle) {
         p.fillRound(r, App.corner, pal.hover);
@@ -205,6 +219,12 @@ pub fn sync(self: *App) void {
     var dir = false;
     const want: []const u16 = blk: {
         if (self.path.items.len == 0) break :blk &.{}; // 此电脑：不预览驱动器
+        if (pv.mode == .details) {
+            // 详细信息窗格跟着选择走（选中一项才有缩略图），不跟焦点
+            const idx = detailspane.target(self) orelse break :blk &.{};
+            dir = self.list.items.items(.attrs)[idx].DIRECTORY;
+            break :blk self.fullPathZ(&buf, idx) orelse &.{};
+        }
         const row = self.focus orelse break :blk &.{};
         if (row >= self.list.order.items.len) break :blk &.{};
         const idx = self.list.order.items[row];
@@ -229,7 +249,7 @@ pub fn onTimer(self: *App) void {
     const job = gpa.create(Job) catch return;
     const r = rect(self);
     const scale = self.dpi / 96.0;
-    const box = @max(64, @min(r.right - r.left - 2 * pad, r.bottom - r.top - 2 * pad - info_h));
+    const box = if (pv.mode == .details) detailsImageSide(self) else @max(64, @min(r.right - r.left - 2 * pad, r.bottom - r.top - 2 * pad - info_h));
     job.* = .{
         .gpa = gpa,
         .hwnd = self.hwnd,
@@ -240,6 +260,7 @@ pub fn onTimer(self: *App) void {
         },
         .dir = pv.dir,
         .px = @intFromFloat(@min(1600, box * scale)),
+        .image_only = pv.mode == .details,
     };
     const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, work, .{job}) catch {
         gpa.free(job.path);
@@ -266,7 +287,7 @@ pub fn onDone(self: *App, job: *Job) void {
     pv.content = job.out;
     pv.pending = false;
     pv.scroll = 0;
-    if (pv.content == .handler) pv.host.open(self, pv.content.handler, job.path, pv.gen, bodyRect(self));
+    if (pv.content == .handler and pv.mode == .preview) pv.host.open(self, pv.content.handler, job.path, pv.gen, bodyRect(self));
     self.invalidate();
 }
 
@@ -295,6 +316,14 @@ fn work(job: *Job) void {
 }
 
 fn load(job: *const Job) Content {
+    if (job.image_only) {
+        var dc: ?win32.HDC = null;
+        defer if (dc) |d| {
+            _ = win32.DeleteDC(d);
+        };
+        if (!job.dir) if (thumbOf(job.gpa, &dc, job.path, job.px)) |c| return c;
+        return iconOf(job.gpa, &dc, job.path);
+    }
     return loadPath(job.gpa, job.path, job.dir, job.px);
 }
 
@@ -386,6 +415,14 @@ pub fn paint(self: *App, p: App.Painter) void {
     const dragging = pv.drag != null or self.currentHit() == .preview_split;
     if (dragging) p.fill(.{ .left = r.left - 1.5, .top = r.top, .right = r.left + 1.5, .bottom = r.bottom }, pal.accent) else p.vline(r.left, r.top, r.bottom, pal.line);
 
+    if (self.gfx.target_gen != pv.bmp_target) {
+        // 渲染目标重建过：旧位图作废
+        if (pv.bmp) |b| b.release();
+        pv.bmp = null;
+        pv.bmp_target = self.gfx.target_gen;
+    }
+    if (pv.mode == .details) return detailspane.paint(self, p, r, detailsImageRect(self), paintDetailsImage);
+
     const inner: d2d.RectF = .{ .left = r.left + pad, .top = r.top + pad, .right = r.right - pad, .bottom = r.bottom - pad };
     if (pv.path.items.len == 0) {
         p.text(L("选择要预览的文件"), self.gfx.hint, inner, pal.text3);
@@ -393,13 +430,6 @@ pub fn paint(self: *App, p: App.Painter) void {
     }
     const body = bodyRect(self);
     paintInfo(self, p, .{ .left = inner.left, .top = body.bottom + 8, .right = inner.right, .bottom = inner.bottom });
-
-    if (self.gfx.target_gen != pv.bmp_target) {
-        // 渲染目标重建过：旧位图作废
-        if (pv.bmp) |b| b.release();
-        pv.bmp = null;
-        pv.bmp_target = self.gfx.target_gen;
-    }
     switch (pv.content) {
         .none => if (!pv.pending) p.text(L("没有预览"), self.gfx.hint, body, pal.text3),
         .failed => p.text(L("没有预览"), self.gfx.hint, body, pal.text3),
@@ -413,6 +443,26 @@ pub fn paint(self: *App, p: App.Painter) void {
             }
         },
         .text => |t| paintText(self, p, body, t.chars, t.truncated),
+    }
+}
+
+/// 详细信息窗格上方缩略图的边长：窗格宽度，最多占窗格高度的四成。
+fn detailsImageSide(self: *const App) f32 {
+    const r = rect(self);
+    return @max(48, @min(r.right - r.left - 2 * pad, (r.bottom - r.top) * 0.4));
+}
+
+fn detailsImageRect(self: *const App) d2d.RectF {
+    const r = rect(self);
+    const side = detailsImageSide(self);
+    const cx = (r.left + r.right) / 2;
+    return .{ .left = cx - side / 2, .top = r.top + pad, .right = cx + side / 2, .bottom = r.top + pad + side };
+}
+
+fn paintDetailsImage(self: *App, p: App.Painter, box: d2d.RectF) void {
+    switch (self.preview.content) {
+        .image => |im| paintImage(self, p, box, im.img, im.icon),
+        else => {},
     }
 }
 
