@@ -834,6 +834,7 @@ fn onScanDone(self: *App, r: *loader_mod.Result) void {
     }
     self.resetSelection() catch {};
     infotip.hide(self);
+    if (self.view_opts.nav_expand) self.revealInNav();
     propcols.onNavigate(self);
     self.applyAfterLoad();
     self.invalidate();
@@ -1409,7 +1410,8 @@ fn onKey(self: *App, vk: usize) !void {
         'X' => return self.invokeOnSelection("cut"),
         'V' => return self.pasteHere(),
         'L' => return addressbar.beginEdit(self),
-        'F', 'E' => return searchbox.beginEdit(self),
+        'F' => return searchbox.beginEdit(self),
+        'E' => return if (shift) self.expandNavToCurrent() else searchbox.beginEdit(self),
         'T' => return if (shift) tabs_mod.reopenClosed(self) else tabs_mod.openCurrent(self),
         'W' => return tabs_mod.close(self, self.tabs.active),
         win32.VK_TAB => return tabs_mod.cycle(self, if (shift) -1 else 1),
@@ -3153,6 +3155,15 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         },
         .map_drive => netview.mapDrive(self),
         .disconnect_drive => netview.disconnectDrive(self),
+        .expand_nav => self.expandNavToCurrent(),
+        .toggle_nav_expand => {
+            self.view_opts.nav_expand = !self.view_opts.nav_expand;
+            settings_mod.writeNavExpand(self.view_opts.nav_expand);
+            if (self.view_opts.nav_expand) {
+                self.revealInNav();
+                self.setNotice("导航窗格会展开到打开的文件夹（和资源管理器共用这个设置）", .{}, false);
+            } else self.setNotice("导航窗格不再自动展开到打开的文件夹", .{}, false);
+        },
         .toggle_folder_sizes => {
             self.folder_sizes = !self.folder_sizes;
             settings_mod.writeFolderSizes(self.folder_sizes);
@@ -3209,6 +3220,18 @@ fn setShell(self: *App, which: settings_mod.Which, on: bool) void {
     };
     if (now != on) return self.setNotice("没能更改“{s}”的设置（可能被组策略锁定）", .{what}, true);
     self.setNotice("{s}{s}（资源管理器里也一样）", .{ if (on) "显示" else "不显示", what }, false);
+}
+
+/// 导航窗格展开到当前文件夹并滚到它（Ctrl+Shift+E；开了“展开到打开的文件夹”时每次换文件夹都做）。
+fn revealInNav(self: *App) void {
+    if (self.path.items.len == 0) return;
+    const i = self.nav.reveal(self.gpa, self.path.items) orelse return;
+    navpane.scrollTo(self, i);
+    self.invalidate();
+}
+
+pub fn expandNavToCurrent(self: *App) void {
+    self.revealInNav();
 }
 
 /// 重读资源管理器的显示设置；隐藏规则变了就就地重新过滤两栏（后台标签页切过去时会重扫）。

@@ -249,6 +249,42 @@ pub const Pane = struct {
         pane.nodes.items[pane.nodes.items.len - 1].has_children = false;
     }
 
+    /// 展开到 `path`（“此电脑”→ 驱动器 → 一层层文件夹），返回它的节点；中途某一层不在树里
+    /// （隐藏 / 系统文件夹不列）就停在最深的那一层。只认盘符路径。
+    pub fn reveal(pane: *Pane, gpa: Allocator, path: []const u16) ?usize {
+        if (path.len < 2 or path[1] != ':') return null;
+        var i: usize = blk: {
+            for (pane.nodes.items, 0..) |n, k| if (n.kind == .computer) break :blk k;
+            return null;
+        };
+        pane.expand(gpa, i) catch return null;
+        i = blk: {
+            var k = i + 1;
+            while (k < pane.nodes.items.len and pane.nodes.items[k].depth > pane.nodes.items[i].depth) : (k += 1) {
+                const n = pane.nodes.items[k];
+                if (n.kind == .drive and eqlIgnoreCase(n.path[0..2], path[0..2])) break :blk k;
+            }
+            return null;
+        };
+        while (true) {
+            const np = pane.nodes.items[i].path;
+            // np 是 path 的前缀：驱动器是 "C:"，文件夹不带末尾的 ''
+            const start = if (np.len > 0 and np[np.len - 1] == '\\') np.len else np.len + 1;
+            if (start >= path.len) return i;
+            const rest = path[start..];
+            const end = start + (std.mem.indexOfScalar(u16, rest, '\\') orelse rest.len);
+            const want = path[0..end];
+            pane.expand(gpa, i) catch return i;
+            const d = pane.nodes.items[i].depth;
+            var k = i + 1;
+            const next: ?usize = while (k < pane.nodes.items.len and pane.nodes.items[k].depth > d) : (k += 1) {
+                const n = pane.nodes.items[k];
+                if (n.depth == d + 1 and n.path.len == want.len and eqlIgnoreCase(n.path, want)) break k;
+            } else null;
+            i = next orelse return i;
+        }
+    }
+
     pub fn contentHeight(pane: *const Pane) f32 {
         var h: f32 = 0;
         for (pane.nodes.items) |n| h += nodeHeight(n);
@@ -313,6 +349,14 @@ pub fn bottom(self: *const App) f32 {
 
 fn maxScroll(self: *const App) f32 {
     return @max(0, self.nav.contentHeight() - (bottom(self) - top()));
+}
+
+/// 滚到让节点 i 露出来（已经看得见就不动）。
+pub fn scrollTo(self: *App, i: usize) void {
+    const y = nodeTop(self, i);
+    const view_h = bottom(self) - top();
+    if (y < top()) self.nav.scroll -= top() - y + 4 else if (y + row_h > bottom(self)) self.nav.scroll += y + row_h - bottom(self) + 4;
+    if (view_h > 0) clampScroll(self);
 }
 
 pub fn clampScroll(self: *App) void {

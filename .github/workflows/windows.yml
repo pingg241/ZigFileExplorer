@@ -607,9 +607,24 @@ jobs:
           New-Item -ItemType Directory -Force $tchk | Out-Null
           tar.exe -xzf $newtgz -C $tchk
           "tar.exe 解开 pack.tar.gz 的退出码 $LASTEXITCODE"
-          if ((Get-Content (Join-Path $tchk 'pack\内层\说明.txt')) -ne 'hello zip') { Snap "e2e-fail"; throw "tar.exe 从 pack.tar.gz 解出来的中文名或内容不对" }
+          Get-ChildItem -Recurse $tchk | ForEach-Object { '  tar.exe 解出：' + $_.FullName.Substring($tchk.Length) }
           if (-not (Test-Path (Join-Path $tchk 'pack\top.txt'))) { Snap "e2e-fail"; throw "tar.exe 没从 pack.tar.gz 解出 top.txt" }
-          if (-not $p.HasExited) { "✓ 压缩为 TAR.GZ 文件（系统的 tar.exe 能解开，中文名和内容一致）" } else { throw "zfe 退出了" }
+          # 中文名另外用 .NET 的 TarReader 读：上一轮 tar.exe 退出码 0 却找不到“内层\说明.txt”，
+          # 猜是它在英文系统上按当前代码页转名字（上面列出的解出结果可以印证），所以名字和内容以 TarReader 为准
+          Add-Type -AssemblyName System.Formats.Tar
+          $fs = [System.IO.File]::OpenRead($newtgz)
+          $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionMode]::Decompress)
+          $tr = New-Object System.Formats.Tar.TarReader($gz)
+          $names = @()
+          $txt = $null
+          while ($null -ne ($e = $tr.GetNextEntry())) {
+            $names += $e.Name
+            if ($e.Name -eq 'pack/内层/说明.txt' -and $null -ne $e.DataStream) { $txt = (New-Object System.IO.StreamReader($e.DataStream)).ReadToEnd().Trim() }
+          }
+          $tr.Dispose(); $gz.Dispose(); $fs.Dispose()
+          "TarReader 读到：$($names -join ', ')"
+          if ($txt -ne 'hello zip') { Snap "e2e-fail"; throw "TarReader 在 pack.tar.gz 里没读到 pack/内层/说明.txt 或内容不对（$txt）" }
+          if (-not $p.HasExited) { "✓ 压缩为 TAR.GZ 文件（tar.exe 能解开，.NET TarReader 读到的中文名和内容一致）" } else { throw "zfe 退出了" }
 
           # 隐藏的项目：Ctrl+H 切换（和资源管理器共用设置）。用 Ctrl+A + Ctrl+Shift+C 复制路径看“选得到”哪些项：
           # 隐藏项不显示时也不能被全选到（否则会被一起删掉）
@@ -1181,6 +1196,12 @@ jobs:
           if ($p.HasExited) { throw "zfe.exe 弹出悬停提示后退出，代码 $($p.ExitCode)" }
           MoveTo ([int]($origin.X + 40 * $scale)) ([int]($origin.Y + 20 * $scale))
           "✓ 悬停提示"
+          # Ctrl+Shift+E：导航窗格展开到当前文件夹（此电脑 → C: → … → pics）
+          [System.Windows.Forms.SendKeys]::SendWait('^+e')
+          Start-Sleep -Milliseconds 1200
+          Snap "e2e-nav-expand"
+          if ($p.HasExited) { throw "zfe.exe 展开导航窗格后退出，代码 $($p.ExitCode)" }
+          "✓ 导航窗格展开到当前文件夹"
           # 恢复默认的列（菜单最后一项）
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
           Start-Sleep -Milliseconds 500

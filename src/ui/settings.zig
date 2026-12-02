@@ -63,6 +63,9 @@ pub const Shell = struct {
     comp_color: bool = false,
     /// “为文件夹和桌面项显示提示信息”（fShowInfoTip）
     info_tip: bool = true,
+    /// 导航窗格“展开到打开的文件夹”：HKCU\…\Explorer\Advanced 的 NavPaneExpandToCurrentFolder（DWORD，默认 0）。
+    /// 不在 SHELLSTATE 里，资源管理器在“文件夹选项 → 查看 → 导航窗格”里改的就是这个值。
+    nav_expand: bool = false,
 
     pub fn visibility(s: Shell) core.entries.Visibility {
         return .{ .hide_hidden = !s.show_hidden, .hide_protected = !s.show_protected };
@@ -79,7 +82,16 @@ pub fn readShell() Shell {
         .check_boxes = ss.flags2 & bit2_auto_check_select != 0,
         .comp_color = ss.flags & bit_comp_color != 0,
         .info_tip = ss.flags & bit_info_tip != 0,
+        .nav_expand = (win32.readUserDword(adv_key, L("NavPaneExpandToCurrentFolder")) orelse 0) != 0,
     };
+}
+
+const adv_key = L("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+
+/// 改“展开到打开的文件夹”（和资源管理器同一个值）。
+pub fn writeNavExpand(on: bool) void {
+    const v: u32 = @intFromBool(on);
+    _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, adv_key, L("NavPaneExpandToCurrentFolder"), win32.REG_DWORD, &v, @sizeOf(u32));
 }
 
 pub const Which = enum { hidden, protected, ext, check_boxes, comp_color };
