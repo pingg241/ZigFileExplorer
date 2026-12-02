@@ -92,9 +92,8 @@ jobs:
           Start-Sleep -Milliseconds 300
 
           [System.Windows.Forms.SendKeys]::SendWait('^v')
-          WaitFor { Test-Path (Join-Path $dst 'tree\d2\f199.txt') } 'Ctrl+V 粘贴了整棵树'
-          $n = (Get-ChildItem -Recurse -File (Join-Path $dst 'tree')).Count
-          if ($n -ne 600) { Snap "e2e-fail"; throw "粘贴后有 $n 个文件，应为 600" }
+          # 并行复制：文件完成的顺序不固定，所以等总数到 600，而不是等某一个文件出现
+          WaitFor { (Test-Path (Join-Path $dst 'tree')) -and (Get-ChildItem -Recurse -File (Join-Path $dst 'tree')).Count -eq 600 } 'Ctrl+V 粘贴了整棵树（600 个文件）'
           Start-Sleep -Milliseconds 500
           Snap "e2e-paste"
 

@@ -129,7 +129,7 @@ function Add-Table([string] $title, $samples, $rows) {
 
 Add-Content -Path $summary -Encoding utf8 -Value @(
     "## zfe 与 Arke $ver 对比", '',
-    "同一台机器、同一个 10 万项文件夹，两个程序交替运行，各 $Runs 次取中位数（先各热身一次不计）。“zfe ÷ Arke”小于 1 表示 zfe 更快 / 更省。", '')
+    "同一台机器、同一个 10 万项文件夹，两个程序交替运行，各 $Runs 次取中位数（先各热身一次不计）。「zfe ÷ Arke」小于 1 表示 zfe 更快 / 更省。", '')
 
 # 文件夹由 Arke 自己生成（和它的 perf.yml 一样），保证是它设计的测试数据
 $made = Invoke-List $Arke
