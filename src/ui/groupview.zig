@@ -47,6 +47,7 @@ fn firstDayOfWeek() u3 {
 
 pub fn active(self: *const App) bool {
     if (self.group_by == .none) return false;
+    if (self.view == .list) return false; // 列表视图按列排、横向滚动，不分组
     const gs = self.groups.items;
     if (gs.len == 0) return false;
     const last = gs[gs.len - 1];

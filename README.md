@@ -105,7 +105,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 | 标签页 | Ctrl+T 新建，Ctrl+W 关闭，Ctrl+Tab 切换，中键在新标签页打开文件夹 |
 | 双栏 | Ctrl+\ 或工具栏按钮开关，Tab 或点击切换当前栏；Shift+F5 复制到另一栏，Shift+F6 移动到另一栏（能自己做就走并行复制 / 同卷改名，有冲突用自己的对话框） |
 | 预览窗格 | Alt+P 或工具栏按钮，左边缘拖动调整宽度；Alt+Shift+P 详细信息窗格 |
-| 视图 | Ctrl+Shift+1 超大图标，Ctrl+Shift+2 大图标，Ctrl+Shift+3 中等图标，Ctrl+Shift+4 小图标，Ctrl+Shift+6 详细信息，Ctrl+Shift+7 平铺，Ctrl+Shift+8 内容，Ctrl+滚轮缩放 |
+| 视图 | Ctrl+Shift+1 超大图标，Ctrl+Shift+2 大图标，Ctrl+Shift+3 中等图标，Ctrl+Shift+4 小图标，Ctrl+Shift+5 列表，Ctrl+Shift+6 详细信息，Ctrl+Shift+7 平铺，Ctrl+Shift+8 内容，Ctrl+滚轮缩放 |
 
 ## 目录结构
 

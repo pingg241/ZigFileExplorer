@@ -1,7 +1,8 @@
-//! 图标视图（超大 / 大 / 中等 / 小图标、平铺、内容），和资源管理器的 Ctrl+Shift+1 / 2 / 3 / 4 / 7 / 8 对应。
+//! 图标视图（超大 / 大 / 中等 / 小图标、列表、平铺、内容），和资源管理器的 Ctrl+Shift+1 / 2 / 3 / 4 / 5 / 7 / 8 对应。
 //!
 //! 同一份条目列表，只是排成网格：中等以上每格一个图标或缩略图，下面最多两行文件名；
 //! 小图标和平铺是“横排”的格子：图标在左，文字在右（平铺再多两行：类型、大小）。
+//! 列表视图和小图标一样的格子，但按列排：从上往下排满一列再排下一列，横向滚动（滚动条在下面）。
 //! 内容视图一行一项、占满整个宽度：左边图标、名称和类型，右边修改日期和大小，行之间有分隔线。
 //! 图标和缩略图来自第二个 icons.Cache（像素尺寸跟着视图走）：
 //!   * 有缩略图处理程序的类型（图片、视频、PDF……）用 IShellItemImageFactory 只取缩略图；
@@ -29,6 +30,7 @@ pub const View = enum(u8) {
     xlarge,
     tiles,
     content,
+    list,
 
     pub fn label(v: View) []const u8 {
         return switch (v) {
@@ -39,6 +41,7 @@ pub const View = enum(u8) {
             .xlarge => "超大图标",
             .tiles => "平铺",
             .content => "内容",
+            .list => "列表",
         };
     }
 };
@@ -59,10 +62,11 @@ pub fn cell(v: View) Cell {
         .tiles => return .{ .w = 300, .h = 68, .icon = 48, .horiz = true },
         // 宽度跟着窗口走（cellOf 里填）
         .content => return .{ .w = 0, .h = 58, .icon = 32, .horiz = true },
+        .list => return .{ .w = list_col_w, .h = 24, .icon = 16, .horiz = true },
         else => {},
     }
     const icon: f32, const w: f32 = switch (v) {
-        .details, .medium, .small, .tiles, .content => .{ 48, 100 },
+        .details, .medium, .small, .tiles, .content, .list => .{ 48, 100 },
         .large => .{ 96, 136 },
         .xlarge => .{ 256, 284 },
     };
@@ -77,7 +81,7 @@ fn textX(c: Cell) f32 {
     return if (c.icon <= 16) small_text_x else 8 + c.icon + 10;
 }
 
-fn left(self: *const App) f32 {
+pub fn left(self: *const App) f32 {
     return self.listLeft() + side;
 }
 
@@ -86,6 +90,27 @@ pub fn cellOf(self: *const App) Cell {
     var c = cell(self.view);
     if (self.view == .content) c.w = @max(200, self.contentRight() - left(self) - 4);
     return c;
+}
+
+/// 列表视图一列的宽度。
+const list_col_w: f32 = 260;
+/// 列表视图下面留给横向滚动条的高度。
+pub const hbar_h: f32 = 12;
+
+/// 按列排、横向滚动（列表视图）。
+pub fn horizontal(self: *const App) bool {
+    return self.view == .list;
+}
+
+/// 列表视图一列放几个。
+pub fn perCol(self: *const App) u32 {
+    const h = cell(.list).h;
+    return @max(1, @as(u32, @intFromFloat(@max(0, @floor((self.listHeight() - hbar_h) / h)))));
+}
+
+/// 横向滚动时可见的宽度（滚动条按它算）。
+pub fn viewWidth(self: *const App) f32 {
+    return @max(0, self.contentRight() - left(self));
 }
 
 pub fn cols(self: *const App) u32 {
@@ -99,6 +124,12 @@ pub fn cols(self: *const App) u32 {
 pub fn cellRect(self: *const App, row: u32) d2d.RectF {
     const c = cellOf(self);
     if (groupview.active(self)) return rectAt(self, groupview.rowPos(self, row));
+    if (horizontal(self)) {
+        const k = perCol(self);
+        const x = left(self) + @as(f32, @floatFromInt(row / k)) * c.w - self.scroll;
+        const y = self.listTop() + @as(f32, @floatFromInt(row % k)) * c.h;
+        return .{ .left = x, .top = y, .right = x + c.w, .bottom = y + c.h };
+    }
     const n = cols(self);
     const x = left(self) + @as(f32, @floatFromInt(row % n)) * c.w;
     const y = self.listTop() + @as(f32, @floatFromInt(row / n)) * c.h - self.scroll;
@@ -143,6 +174,20 @@ pub fn hit(self: *const App, x: f32, y: f32) App.Hit {
     const n = cols(self);
     const lx = x - left(self);
     if (lx < 0) return .list_blank;
+    if (horizontal(self)) {
+        const k = perCol(self);
+        const ly = y - self.listTop();
+        if (ly < 0) return .list_blank;
+        const r: u32 = @intFromFloat(@floor(ly / c.h));
+        if (r >= k) return .list_blank;
+        const col: u32 = @intFromFloat(@floor((lx + self.scroll) / c.w));
+        const row = col * k + r;
+        if (row >= self.list.order.items.len) return .list_blank;
+        const cr = cellRect(self, row);
+        // 列表视图：只有图标和名字那一截算点中（和资源管理器一样，名字后面的空白是空白处）
+        if (x < cr.left + 2 or x > cr.right - 2) return .list_blank;
+        return .{ .row = row };
+    }
     const col: u32 = @intFromFloat(@floor(lx / c.w));
     if (col >= n) return .list_blank;
     const line: u32 = @intFromFloat(@max(0, @floor((y - self.listTop() + self.scroll) / c.h)));
@@ -177,6 +222,15 @@ pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
     const last = @min(total, (first_line + lines) * n);
     var ctx: Cells = .{ .self = self, .p = p, .h = h, .attrs = self.list.items.items(.attrs), .drives_view = self.path.items.len == 0, .scale = self.dpi / 96.0 };
     if (groupview.active(self)) return groupview.paint(self, p, h, &ctx, Cells.atPos);
+    if (horizontal(self)) {
+        const k = perCol(self);
+        const first_col: u32 = @intFromFloat(@max(0, @floor(self.scroll / c.w)));
+        const ncol: u32 = @intFromFloat(@ceil(viewWidth(self) / c.w) + 1);
+        var row = first_col * k;
+        const end = @min(total, (first_col + ncol) * k);
+        while (row < end) : (row += 1) ctx.draw(row, cellRect(self, row));
+        return;
+    }
 
     var row = first;
     while (row < last) : (row += 1) ctx.draw(row, cellRect(self, row));
@@ -384,15 +438,17 @@ pub fn onViewChanged(self: *App) void {
 pub fn setView(self: *App, v: View) void {
     if (self.view == v) return;
     self.endRename(true);
-    // 保持焦点项可见，滚动位置按新布局重算
+    // 保持焦点项可见，滚动位置按新布局重算；滚动方向变了（进出列表视图），旧的滚动量没有意义
+    const was_h = horizontal(self);
     self.view = v;
+    if (horizontal(self) != was_h) self.jumpTo(0);
     self.rememberView();
     onViewChanged(self);
 }
 
-/// Ctrl+滚轮：详细信息 ↔ 小 ↔ 中 ↔ 大 ↔ 超大（平铺从详细信息那一档开始）。
+/// Ctrl+滚轮：详细信息 ↔ 列表 ↔ 小 ↔ 中 ↔ 大 ↔ 超大（平铺、内容从详细信息那一档开始）。
 pub fn zoom(self: *App, bigger: bool) void {
-    const order = [_]View{ .details, .small, .medium, .large, .xlarge };
+    const order = [_]View{ .details, .list, .small, .medium, .large, .xlarge };
     const cur: i32 = for (order, 0..) |v, i| {
         if (v == self.view) break @intCast(i);
     } else 0;

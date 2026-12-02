@@ -970,9 +970,15 @@ pub fn listTop(self: *const App) f32 {
     return if (self.view == .details) chrome_h + header_h else chrome_h;
 }
 
-/// 一“行”有多高：详细信息视图是一行，图标视图是一排格子。
+/// 一“行”有多高：详细信息视图是一行，图标视图是一排格子；列表视图横向滚动，是一列有多宽。
 fn lineH(self: *const App) f32 {
+    if (grid.horizontal(self)) return grid.cellOf(self).w;
     return if (self.view == .details) row_h else grid.cellOf(self).h;
+}
+
+/// 沿滚动方向能看到多长：一般是列表的高度，列表视图是宽度。
+fn viewExtent(self: *const App) f32 {
+    return if (grid.horizontal(self)) grid.viewWidth(self) else self.listHeight();
 }
 
 /// 列表内容的总高度（不分组时 = 排数 × 每排高）。
@@ -989,11 +995,16 @@ pub fn rowTop(self: *const App, row: u32) f32 {
 
 fn lineCount(self: *const App) u32 {
     if (self.view == .details) return self.rowCount();
+    if (grid.horizontal(self)) {
+        const k = grid.perCol(self);
+        return (self.rowCount() + k - 1) / k;
+    }
     const n = grid.cols(self);
     return (self.rowCount() + n - 1) / n;
 }
 
 fn lineOf(self: *const App, row: u32) u32 {
+    if (grid.horizontal(self)) return row / grid.perCol(self);
     return if (self.view == .details) row else row / grid.cols(self);
 }
 
@@ -1095,7 +1106,7 @@ pub fn searchRect(self: *const App) d2d.RectF {
 }
 
 fn maxScroll(self: *const App) f32 {
-    return @max(0, self.contentHeight() - self.listHeight());
+    return @max(0, self.contentHeight() - self.viewExtent());
 }
 
 pub fn clampScroll(self: *App) void {
@@ -1119,12 +1130,29 @@ pub fn ensureVisible(self: *App) void {
     // 分组时每组第一排连同组标题一起露出来
     if (groupview.active(self) and groupview.inFirstLine(self, row)) y -= groupview.header_h;
     if (y < t) t = y;
-    if (y + lh > t + self.listHeight()) t = y + lh - self.listHeight();
+    const ext = self.viewExtent();
+    if (y + lh > t + ext) t = y + lh - ext;
     self.jumpTo(t);
 }
 
 /// 滚动条滑块的位置；内容不超过一屏时返回 null。
 fn thumbRect(self: *const App, wide: bool) ?d2d.RectF {
+    if (grid.horizontal(self)) {
+        // 列表视图：横向滚动条在列表下边
+        const view_w = self.viewExtent();
+        const content_w = self.contentHeight();
+        if (content_w <= view_w or view_w <= 0) return null;
+        const inset: f32 = 3;
+        const l0 = self.listLeft() + inset;
+        const track_w = self.contentRight() - inset - l0;
+        const thumb_w = @max(32, track_w * view_w / content_w);
+        const ms = self.maxScroll();
+        const frac = if (ms > 0) self.scroll / ms else 0;
+        const lx = l0 + (track_w - thumb_w) * frac;
+        const h: f32 = if (wide) 7 else 3;
+        const bottom = self.listTop() + self.listHeight() - inset;
+        return .{ .left = lx, .top = bottom - h, .right = lx + thumb_w, .bottom = bottom };
+    }
     const view_h = self.listHeight();
     const content_h = self.contentHeight();
     if (content_h <= view_h or view_h <= 0) return null;
@@ -1179,7 +1207,9 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
         return .{ .header = 0 };
     }
     if (y < self.listTop() + self.listHeight()) {
-        if (x >= self.contentRight() and self.thumbRect(false) != null) return .scrollbar;
+        if (grid.horizontal(self)) {
+            if (y >= self.listTop() + self.listHeight() - grid.hbar_h and x >= self.listLeft() and x < self.contentRight() and self.thumbRect(false) != null) return .scrollbar;
+        } else if (x >= self.contentRight() and self.thumbRect(false) != null) return .scrollbar;
         if (groupview.active(self)) {
             switch (groupview.at(self, y - self.listTop() + self.scroll)) {
                 .header => |gi| return .{ .group = gi },
@@ -1288,7 +1318,7 @@ fn moveSel(self: *App, delta: i64) void {
 
 /// ↑ / ↓ 移动几行：详细信息视图一行，图标视图一排（分组时按位置找上 / 下一排的同一列）。
 fn verticalStep(self: *const App, down: bool) i64 {
-    if (self.view == .details) return if (down) 1 else -1;
+    if (self.view == .details or grid.horizontal(self)) return if (down) 1 else -1;
     if (groupview.active(self)) {
         if (self.focus) |f| {
             const t = groupview.verticalTarget(self, f, down) orelse return 0;
@@ -1300,6 +1330,10 @@ fn verticalStep(self: *const App, down: bool) i64 {
 }
 
 fn pageRows(self: *const App) i64 {
+    if (grid.horizontal(self)) {
+        const cols_seen = @max(1, @as(i64, @intFromFloat(self.viewExtent() / self.lineH())) - 1);
+        return cols_seen * grid.perCol(self);
+    }
     const lines = @max(1, @as(i64, @intFromFloat(self.listHeight() / self.lineH())) - 1);
     return if (self.view == .details) lines else lines * grid.cols(self);
 }
@@ -1342,7 +1376,7 @@ fn startsWithIgnoreCase(s: []const u16, prefix: []const u16) bool {
 fn onKey(self: *App, vk: usize) !void {
     const ctrl = keyDown(win32.VK_CONTROL);
     const shift = keyDown(win32.VK_SHIFT);
-    // Ctrl+Shift+1 / 2 / 3 / 4 / 6 / 7 / 8：超大 / 大 / 中等 / 小图标 / 详细信息 / 平铺 / 内容（资源管理器的快捷键）
+    // Ctrl+Shift+1 / 2 / 3 / 4 / 5 / 6 / 7 / 8：超大 / 大 / 中等 / 小图标 / 列表 / 详细信息 / 平铺 / 内容（资源管理器的快捷键）
     if (ctrl and shift) switch (vk) {
         'P' => return palette_mod.openPalette(self),
         'C' => return self.copyPath(),
@@ -1351,6 +1385,7 @@ fn onKey(self: *App, vk: usize) !void {
         '3' => return grid.setView(self, .medium),
         '4' => return grid.setView(self, .small),
         '6' => return grid.setView(self, .details),
+        '5' => return grid.setView(self, .list),
         '7' => return grid.setView(self, .tiles),
         '8' => return grid.setView(self, .content),
         else => {},
@@ -1393,8 +1428,9 @@ fn onKey(self: *App, vk: usize) !void {
         },
         win32.VK_UP => self.moveSel(self.verticalStep(false)),
         win32.VK_DOWN => self.moveSel(self.verticalStep(true)),
-        win32.VK_LEFT => if (self.view != .details) self.moveSel(-1),
-        win32.VK_RIGHT => if (self.view != .details) self.moveSel(1),
+        // 列表视图按列排：左右是隔一列（同一行的上一个 / 下一个）
+        win32.VK_LEFT => if (grid.horizontal(self)) self.moveSel(-@as(i64, grid.perCol(self))) else if (self.view != .details) self.moveSel(-1),
+        win32.VK_RIGHT => if (grid.horizontal(self)) self.moveSel(grid.perCol(self)) else if (self.view != .details) self.moveSel(1),
         win32.VK_PRIOR => self.moveSel(-self.pageRows()),
         win32.VK_NEXT => self.moveSel(self.pageRows()),
         win32.VK_HOME => self.moveSel(std.math.minInt(i32)),
@@ -1448,7 +1484,7 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
     self.mouse_y = y;
     if (marquee.active(self)) return marquee.move(self, x, y);
     if (self.drag_grab) |grab| {
-        self.dragThumbTo(y - grab);
+        self.dragThumbTo((if (grid.horizontal(self)) x else y) - grab);
         return;
     }
     if (self.split.drag != null) {
@@ -1501,6 +1537,16 @@ fn onMouseLeave(self: *App) void {
 fn dragThumbTo(self: *App, thumb_top: f32) void {
     const t = self.thumbRect(true) orelse return;
     const inset: f32 = 3;
+    if (grid.horizontal(self)) {
+        // thumb_top 在这里是滑块的左边
+        const track_w = self.contentRight() - inset - (self.listLeft() + inset);
+        const range_w = track_w - (t.right - t.left);
+        if (range_w <= 0) return;
+        const frac = std.math.clamp((thumb_top - self.listLeft() - inset) / range_w, 0, 1);
+        self.jumpTo(frac * self.maxScroll());
+        self.invalidate();
+        return;
+    }
     const track_h = self.listHeight() - 2 * inset;
     const range = track_h - (t.bottom - t.top);
     if (range <= 0) return;
@@ -1554,13 +1600,17 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
         .group => |gi| self.selectGroup(gi, keyDown(win32.VK_CONTROL)),
         .scrollbar => {
             const t = self.thumbRect(true).?;
-            if (y >= t.top and y < t.bottom) {
-                self.drag_grab = y - t.top;
+            const hz = grid.horizontal(self);
+            const along = if (hz) x else y;
+            const lo = if (hz) t.left else t.top;
+            const hi = if (hz) t.right else t.bottom;
+            if (along >= lo and along < hi) {
+                self.drag_grab = along - lo;
                 _ = win32.SetCapture(self.hwnd);
             } else {
                 // 点轨道空白处：翻一页（和系统滚动条一致）
-                const page = self.listHeight() - self.lineH();
-                self.scroll_target += if (y < t.top) -page else page;
+                const page = self.viewExtent() - self.lineH();
+                self.scroll_target += if (along < lo) -page else page;
                 self.clampScroll();
                 self.startScrollAnimation();
             }
@@ -3011,6 +3061,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .view_small => grid.setView(self, .small),
         .view_tiles => grid.setView(self, .tiles),
         .view_content => grid.setView(self, .content),
+        .view_list => grid.setView(self, .list),
         .recycle_bin => try self.navigate(binview.path, .push),
         .empty_bin => {
             if (!binview.active(self)) try self.navigate(binview.path, .push);
@@ -4180,6 +4231,11 @@ pub fn paintScrollbar(self: *App, p: Painter, hit: Hit) void {
     const active = hit == .scrollbar or self.drag_grab != null;
     const t = self.thumbRect(active) orelse return;
     const pal = self.pal;
+    if (grid.horizontal(self)) {
+        if (active) p.fillRound(.{ .left = self.listLeft() + 1, .top = t.top - 2, .right = self.contentRight() - 1, .bottom = t.bottom + 2 }, 4, pal.track);
+        p.fillRound(t, (t.bottom - t.top) / 2, if (active) pal.thumb_hover else pal.thumb);
+        return;
+    }
     if (active) {
         p.fillRound(.{ .left = t.left - 2, .top = self.listTop() + 1, .right = t.right + 2, .bottom = self.listTop() + self.listHeight() - 1 }, 4, pal.track);
     }

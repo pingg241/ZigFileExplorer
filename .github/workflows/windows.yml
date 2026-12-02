@@ -1068,11 +1068,17 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait('^+8')
           Start-Sleep -Milliseconds 1500
           Snap "e2e-content-view"
+          # 列表视图（Ctrl+Shift+5：按列排、横向滚动），End 跳到最后一项会横向滚过去
+          [System.Windows.Forms.SendKeys]::SendWait('^+5')
+          Start-Sleep -Milliseconds 1500
+          [System.Windows.Forms.SendKeys]::SendWait('{END}')
+          Start-Sleep -Milliseconds 800
+          Snap "e2e-list-view"
           [System.Windows.Forms.SendKeys]::SendWait('^+4')
           Start-Sleep -Milliseconds 1500
           Snap "e2e-small-icons"
-          if ($p.HasExited) { throw "zfe.exe 切到平铺 / 内容 / 小图标后退出，代码 $($p.ExitCode)" }
-          "✓ 平铺、内容、小图标"
+          if ($p.HasExited) { throw "zfe.exe 切到平铺 / 内容 / 列表 / 小图标后退出，代码 $($p.ExitCode)" }
+          "✓ 平铺、内容、列表、小图标"
 
           # 预览窗格：Alt+P 打开，输入文件名开头选中文本文件、再选中图片
           Set-Content -Path (Join-Path $pics 'notes.txt') -Value ("预览窗格测试`r`n第二行：中文和 English 混排`r`n" + ("0123456789 " * 40)) -Encoding UTF8
