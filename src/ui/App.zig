@@ -187,6 +187,8 @@ rename_after_load: bool = false,
 watcher: ?*watcher_mod.Watcher = null,
 /// 每次换目录加一；旧目录监视线程发来的过期消息据此丢弃。
 watch_tag: usize = 0,
+/// 这一栏有一次防抖中的刷新（切换当前栏时要跟着栏走，见 split.focusOther）
+refresh_pending: bool = false,
 /// 右键菜单弹出期间，把子菜单绘制消息转给 Shell 扩展。
 menu_handler: shell.IContextMenu.Handler = .{},
 /// 原地重命名用的原生编辑框（输入法、剪贴板、撤销都由系统提供）。
@@ -1332,10 +1334,10 @@ pub const WM_DIR_CHANGED = win32.WM_APP + 2;
 const WM_DELETE_DONE = win32.WM_APP + 3;
 const WM_RENAME_END = win32.WM_APP + 4;
 const WM_COPY_DONE = win32.WM_APP + 5;
-const timer_refresh: usize = 1;
+pub const timer_refresh: usize = 1;
 const timer_progress: usize = 2;
 /// 目录变化通知合并窗口：批量复制时一秒钟可能有几千条通知，合并成一次重扫。
-const refresh_debounce_ms = 150;
+pub const refresh_debounce_ms = 150;
 
 pub fn setNotice(self: *App, comptime fmt: []const u8, args: anytype, is_error: bool) void {
     var tmp: [512]u8 = undefined;
@@ -2717,6 +2719,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         win32.WM_TIMER => {
             if (wp == timer_refresh) {
                 _ = win32.KillTimer(hwnd, timer_refresh);
+                self.refresh_pending = false;
                 self.refreshSilent();
             } else if (wp == marquee.timer_scroll) {
                 marquee.onTimer(self);
@@ -2724,6 +2727,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
                 preview_mod.onTimer(self);
             } else if (wp == split_mod.timer_refresh_other) {
                 _ = win32.KillTimer(hwnd, split_mod.timer_refresh_other);
+                if (self.split.other) |o| o.refresh_pending = false;
                 split_mod.refreshOther(self);
             } else if (wp == timer_progress or wp == searchbox.timer_progress) {
                 self.invalidate();
@@ -2760,8 +2764,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         WM_DIR_CHANGED => {
             // 旧目录的通知直接丢弃；连续的通知只会不断推迟同一个定时器
             if (wp == self.watch_tag) {
+                self.refresh_pending = true;
                 _ = win32.SetTimer(hwnd, timer_refresh, refresh_debounce_ms, null);
             } else if (split_mod.ownsWatchTag(self, wp)) {
+                self.split.other.?.refresh_pending = true;
                 _ = win32.SetTimer(hwnd, split_mod.timer_refresh_other, refresh_debounce_ms, null);
             }
             return 0;

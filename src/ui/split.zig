@@ -32,6 +32,7 @@ pub const Pane = struct {
     loader: *loader_mod.Loader,
     watcher: ?*watcher_mod.Watcher = null,
     watch_tag: usize = 0,
+    refresh_pending: bool = false,
 };
 
 pub const Split = struct {
@@ -53,6 +54,7 @@ fn swapPane(self: *App, o: *Pane) void {
     std.mem.swap(*loader_mod.Loader, &self.loader, &o.loader);
     std.mem.swap(?*watcher_mod.Watcher, &self.watcher, &o.watcher);
     std.mem.swap(usize, &self.watch_tag, &o.watch_tag);
+    std.mem.swap(bool, &self.refresh_pending, &o.refresh_pending);
 }
 
 pub fn isOn(self: *const App) bool {
@@ -153,6 +155,12 @@ pub fn focusOther(self: *App) void {
     self.rename_after_load = false;
     self.notice.clearRetainingCapacity();
     swapPane(self, o);
+    // 防抖中的刷新跟着栏走：原来给“另一栏”定的定时器，现在要刷新的是当前栏，反之亦然
+    // （不这样的话，刚复制进另一栏、马上按 Tab 切过去，那一栏会一直显示旧内容）
+    _ = win32.KillTimer(self.hwnd, App.timer_refresh);
+    _ = win32.KillTimer(self.hwnd, timer_refresh_other);
+    if (self.refresh_pending) _ = win32.SetTimer(self.hwnd, App.timer_refresh, App.refresh_debounce_ms, null);
+    if (o.refresh_pending) _ = win32.SetTimer(self.hwnd, timer_refresh_other, App.refresh_debounce_ms, null);
     self.split.right_active = !self.split.right_active;
     self.updateTitle();
     addressbar.rebuild(self);

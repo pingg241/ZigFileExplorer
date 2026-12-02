@@ -194,7 +194,7 @@ const Ctx = struct {
             var it: core.dirinfo.Iterator = .init(buf[0..iosb.Information]);
             while (it.next() catch break) |e| {
                 const descend = e.attrs.DIRECTORY and !e.attrs.REPARSE_POINT;
-                const hit = c.matcher.matches(e.name);
+                const hit = c.matcher.matchesEntry(e.name, e.attrs.DIRECTORY, e.size, e.mtime);
                 if (!descend and !hit) continue;
                 const rel = joinRel(c.gpa, node.rel, e.name) catch continue;
                 if (hit) {
@@ -338,7 +338,7 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
     const n = found.ends.items.len;
     const n_threads: usize = @max(1, @min(8, @min(std.Thread.getCpuCount() catch 1, (n + 511) / 512)));
     const Part = struct {
-        fn run(gpa_: std.mem.Allocator, f: *const Found, root: ?HANDLE, s: *Sink, c: Cancel, from: usize, to: usize) void {
+        fn run(gpa_: std.mem.Allocator, f: *const Found, root: ?HANDLE, m: *const core.search.Matcher, s: *Sink, c: Cancel, from: usize, to: usize) void {
             var local: core.entries.List = .{};
             defer {
                 s.merge(gpa_, &local);
@@ -360,6 +360,8 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
                         continue; // 文件已经不在了（索引还没跟上删除）
                     }
                 }
+                // 大小 / 修改时间的筛选：索引里没有，查到了才能判断
+                if (!m.filter.okMeta(e.attrs.DIRECTORY, e.size, e.mtime)) continue;
                 local.append(gpa_, p, e) catch {};
                 if (local.len() >= flush_every) s.merge(gpa_, &local);
             }
@@ -370,12 +372,12 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
     for (1..n_threads) |k| {
         const from = @min(n, k * chunk);
         const to = @min(n, (k + 1) * chunk);
-        threads[k] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Part.run, .{ gpa, &found, root_h, sink, cancel, from, to }) catch blk: {
-            Part.run(gpa, &found, root_h, sink, cancel, from, to);
+        threads[k] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Part.run, .{ gpa, &found, root_h, matcher, sink, cancel, from, to }) catch blk: {
+            Part.run(gpa, &found, root_h, matcher, sink, cancel, from, to);
             break :blk null;
         };
     }
-    Part.run(gpa, &found, root_h, sink, cancel, 0, @min(n, chunk));
+    Part.run(gpa, &found, root_h, matcher, sink, cancel, 0, @min(n, chunk));
     for (threads) |th| if (th) |t| t.join();
     return true;
 }

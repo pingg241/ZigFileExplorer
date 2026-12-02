@@ -47,7 +47,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   还原、永久删除、清空回收站；把文件拖到导航栏的“回收站”上就是删除到回收站（基准第 13 节）
 - **双栏**：两栏各自独立、都实时刷新；Shift+F5 / Shift+F6 把选中项复制 / 移动到另一栏；“比较两栏”选中两边不一样的项（只在一边、较新、大小不同）
 - **搜索**：当前文件夹里递归搜文件名，支持多个词、通配符、引号，以及**拼音和拼音首字母**（`wdwj`、`wodewenjian`、
-  `wode文件` 都能找到“我的文件”，多音字每个读音都算）。以管理员运行时，本地 NTFS 卷在后台读 MFT 建整卷文件名索引，
+  `wode文件` 都能找到“我的文件”，多音字每个读音都算）。还能按属性筛选：`size:>10MB`、`size:1MB..5MB`、`datemodified:thisweek`、`modified:>2026-01-01`、`ext:jpg;png`、`kind:folder` / `picture` / `video` / `music` / `document`，键名也可以写中文（`大小:` `修改日期:` `扩展名:` `类型:`），和文件名关键词随意组合。以管理员运行时，本地 NTFS 卷在后台读 MFT 建整卷文件名索引，
   之后跟着 USN 日志更新，搜索直接在内存里多线程匹配（基准第 11 节）；没有管理员权限或不是 NTFS 时多线程 NT 枚举
 - **视图**：详细信息 / 中等图标 / 大图标 / 超大图标；图片、视频等在图标视图里显示缩略图（后台线程取，
   只取屏幕上看得见的，按扩展名记住哪些类型没有缩略图，不再白取）
@@ -95,6 +95,7 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   entries.zig      按列存储的目录条目 + comptime 特化的排序
   natural.zig      UTF-16 自然排序比较
   search.zig       文件名匹配（多词、通配符、大小写折叠）
+  searchfilter.zig 搜索里的属性筛选（size: datemodified: ext: kind:）
   zip.zig          zip 中央目录解析、单个条目解压（store / deflate，CRC 校验，挡住 zip slip），以及写 zip 的头和结尾（含 ZIP64）
   pinyin.zig       拼音匹配；pinyin.bin 由 tools/gen_pinyin.py 从 pypinyin 的数据生成（MIT，见 THIRD_PARTY.md）
   textsniff.zig    文本编码判断（预览窗格）

@@ -3,11 +3,15 @@
 //!   * 空格分开的几个词必须都出现（顺序不限）；
 //!   * 带 `*` 或 `?` 的词按通配符匹配整个文件名（`*.txt`、`IMG_????.jpg`）；
 //!   * 用引号括起来的一段当作一个词（可以包含空格）；
-//!   * 含英文字母的词也按拼音 / 拼音首字母匹配中文名字（pinyin.zig）。
+//!   * 含英文字母的词也按拼音 / 拼音首字母匹配中文名字（pinyin.zig）；
+//!   * `size:` `datemodified:` `ext:` `kind:` 这类属性筛选（searchfilter.zig）。
 //! 直接在 UTF-16 上比较，不转码。
 
 const std = @import("std");
 const pinyin = @import("pinyin.zig");
+const filter_mod = @import("searchfilter.zig");
+pub const Filter = filter_mod.Filter;
+pub const Clock = filter_mod.Clock;
 
 pub const max_terms = 16;
 
@@ -23,9 +27,15 @@ pub const Matcher = struct {
     buf: []u16,
     terms: [max_terms]Term = undefined,
     n: usize = 0,
+    filter: Filter = .{},
 
     /// `pattern` 会被复制（折叠大小写后存进 buf）。空查询（全是空格）返回 null。
     pub fn init(gpa: std.mem.Allocator, pattern: []const u16) !?Matcher {
+        return initWith(gpa, pattern, .{});
+    }
+
+    /// 同 `init`，日期筛选（today、thisweek……）按 `clock` 算。
+    pub fn initWith(gpa: std.mem.Allocator, pattern: []const u16, clock: Clock) !?Matcher {
         const buf = try gpa.alloc(u16, pattern.len);
         errdefer gpa.free(buf);
         var m: Matcher = .{ .buf = buf };
@@ -39,24 +49,34 @@ pub const Matcher = struct {
             const start = w;
             var glob = false;
             var letters = false;
+            // 词中间的引号（datemodified:"this week"）：引号里的空格不断词
+            var inq = quoted;
             while (i < pattern.len) : (i += 1) {
                 const c = pattern[i];
-                if (quoted and c == '"') {
-                    i += 1;
-                    break;
+                if (c == '"') {
+                    if (quoted and inq) {
+                        i += 1;
+                        break;
+                    }
+                    inq = !inq;
+                    continue;
                 }
-                if (!quoted and c == ' ') break;
+                if (!inq and c == ' ') break;
                 if (c == '*' or c == '?') glob = true;
                 buf[w] = fold(c);
                 if (buf[w] >= 'A' and buf[w] <= 'Z') letters = true;
                 w += 1;
+            }
+            if (w > start and !quoted and filter_mod.parse(&m.filter, buf[start..w], clock)) {
+                // 筛选条件：不当作文件名关键词（ext: 的值还指向 buf，所以不回收这段）
+                continue;
             }
             if (w > start) {
                 m.terms[m.n] = .{ .text = buf[start..w], .glob = glob, .pinyin = letters and !glob };
                 m.n += 1;
             }
         }
-        if (m.n == 0) {
+        if (m.n == 0 and !m.filter.active()) {
             gpa.free(buf);
             return null;
         }
@@ -67,6 +87,17 @@ pub const Matcher = struct {
         gpa.free(m.buf);
     }
 
+    /// 名字 + 只看名字和文件夹与否的筛选（ext:、kind:）。
+    pub fn matchesName(m: *const Matcher, name: []align(1) const u16, is_dir: bool) bool {
+        return m.filter.okName(name, is_dir) and m.matches(name);
+    }
+
+    /// 全部条件（搜索时有大小和修改时间的地方用）。
+    pub fn matchesEntry(m: *const Matcher, name: []align(1) const u16, is_dir: bool, size: u64, mtime: i64) bool {
+        return m.filter.okMeta(is_dir, size, mtime) and m.matchesName(name, is_dir);
+    }
+
+    /// 只比文件名关键词（命令面板之类没有属性的地方）。
     pub fn matches(m: *const Matcher, name: []align(1) const u16) bool {
         for (m.terms[0..m.n]) |term| {
             const ok = if (term.glob) globMatch(term.text, name) else contains(name, term.text) or
@@ -167,4 +198,26 @@ test Matcher {
     try expectMatch("ndbg pdf", "2024年度报告.pdf", true);
     try expectMatch("ndbg *.docx", "2024年度报告.pdf", false);
     try t.expect((try Matcher.init(t.allocator, L("   "))) == null);
+}
+
+test "属性筛选和文件名关键词一起用" {
+    var m = (try Matcher.init(t.allocator, L("report ext:pdf;docx size:>1kb"))).?;
+    defer m.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 1), m.n);
+    try t.expect(m.matchesEntry(L("Q3 Report.PDF"), false, 5000, 0));
+    try t.expect(!m.matchesEntry(L("Q3 Report.PDF"), false, 500, 0));
+    try t.expect(!m.matchesEntry(L("Q3 Report.txt"), false, 5000, 0));
+    try t.expect(!m.matchesEntry(L("notes.pdf"), false, 5000, 0));
+    // 只有筛选、没有关键词也是有效的查询
+    var k = (try Matcher.init(t.allocator, L("kind:folder"))).?;
+    defer k.deinit(t.allocator);
+    try t.expect(k.matchesName(L("src"), true) and !k.matchesName(L("a.txt"), false));
+    // 引号里的空格
+    var d = (try Matcher.initWith(t.allocator, L("datemodified:\"this week\""), .{})).?;
+    defer d.deinit(t.allocator);
+    try t.expect(d.filter.has_time and d.n == 0);
+    // 认不出的值按普通关键词
+    var u = (try Matcher.init(t.allocator, L("size:huge"))).?;
+    defer u.deinit(t.allocator);
+    try t.expect(!u.filter.active() and u.n == 1);
 }

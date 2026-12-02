@@ -654,3 +654,17 @@ pub const BITMAP = extern struct {
 pub extern "gdi32" fn GetObjectW(HGDIOBJ, i32, ?*anyopaque) callconv(.winapi) i32;
 pub extern "gdi32" fn GetDIBits(HDC, HBITMAP, u32, u32, ?*anyopaque, *BITMAPINFO, u32) callconv(.winapi) i32;
 pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+pub extern "kernel32" fn GetSystemTimeAsFileTime(*windows.FILETIME) callconv(.winapi) void;
+pub extern "kernel32" fn SystemTimeToFileTime(*const SYSTEMTIME, *windows.FILETIME) callconv(.winapi) BOOL;
+
+/// 现在（UTC 的 FILETIME 刻度）和本地时区偏移（本地 = UTC + 偏移），给搜索里的日期筛选用。
+pub fn searchClock() struct { now: i64, bias: i64 } {
+    var f: windows.FILETIME = undefined;
+    GetSystemTimeAsFileTime(&f);
+    const now: i64 = @bitCast(@as(u64, f.dwHighDateTime) << 32 | f.dwLowDateTime);
+    const st = fileTimeToLocal(now) orelse return .{ .now = now, .bias = 0 };
+    var lf: windows.FILETIME = undefined;
+    if (!SystemTimeToFileTime(&st, &lf).toBool()) return .{ .now = now, .bias = 0 };
+    const local: i64 = @bitCast(@as(u64, lf.dwHighDateTime) << 32 | lf.dwLowDateTime);
+    return .{ .now = now, .bias = local - now };
+}

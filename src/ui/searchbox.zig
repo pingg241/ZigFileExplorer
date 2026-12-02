@@ -208,7 +208,8 @@ fn start(self: *App) void {
         };
         break :blk self.gpa.realloc(buf, p.len) catch buf[0..p.len];
     };
-    const matcher = (core.search.Matcher.init(self.gpa, self.search.query.items) catch null) orelse {
+    const ck = win32.searchClock();
+    const matcher = (core.search.Matcher.initWith(self.gpa, self.search.query.items, .{ .now = ck.now, .bias = ck.bias }) catch null) orelse {
         self.gpa.free(root_nt);
         self.gpa.destroy(job);
         return fail(self);

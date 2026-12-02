@@ -191,7 +191,7 @@ pub const Index = struct {
         var i = start;
         while (i < end) : (i += 1) {
             if (lens[i] == 0) continue; // 墓碑
-            if (!m.matches(names[offs[i]..][0..lens[i]])) continue;
+            if (!m.matchesName(names[offs[i]..][0..lens[i]], ix.attrs.items[i] & 0x10 != 0)) continue;
             if (!ix.isUnder(i, under)) continue;
             try out.append(gpa, i);
             if (out.items.len >= limit) return;
