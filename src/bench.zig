@@ -429,10 +429,6 @@ fn win32Rec(pb: *PathBuf) !void {
     if (!win32.RemoveDirectoryW(pb.z()).toBool()) return error.RemoveDirFailed;
 }
 
-fn delSHFileOperationRecycle(gpa: std.mem.Allocator, path: [:0]const u16) !void {
-    return shDelete(gpa, path, shell.FOF_NO_UI | shell.FOF_ALLOWUNDO);
-}
-
 fn delSHFileOperation(gpa: std.mem.Allocator, path: [:0]const u16) !void {
     return shDelete(gpa, path, shell.FOF_NO_UI);
 }
@@ -483,8 +479,6 @@ fn benchDelete(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
         .{ .label = "FindFirstFileExW + DeleteFileW 递归", .f = delWin32 },
         .{ .label = "SHFileOperationW（永久删除，无界面）", .f = delSHFileOperation },
         .{ .label = "IFileOperation（永久删除，无界面）", .f = delIFileOperation(false) },
-        .{ .label = "IFileOperation 删到回收站（参考：语义不同）", .f = delIFileOperation(true) },
-        .{ .label = "SHFileOperationW 删到回收站（参考：语义不同）", .f = delSHFileOperationRecycle },
     };
     const rounds = 2;
 
@@ -522,7 +516,7 @@ fn benchDelete(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
         }
         try out.flush();
     }
-    try out.print("\n“相对 zfe” = 该做法耗时 ÷ zfe 并行耗时（大于 1 表示比 zfe 慢）。\n", .{});
+    try out.print("\n“相对 zfe” = 该做法耗时 ÷ zfe 并行耗时（大于 1 表示比 zfe 慢）。删到回收站的对比见第 13 节。\n", .{});
 }
 
 // ============================================================================ 3. 重命名
@@ -2260,6 +2254,30 @@ fn shellCreateZip(src_dir: [:0]const u16, zip_path: [:0]const u16) !void {
     try op.setOperationFlags(shell.FOF_NO_UI);
     try com.check(com.call(fn (*shell.IFileOperation, *anyopaque, *shell.IShellItem) callconv(.winapi) com.HRESULT, op, 17, .{ en.?, zi }));
     try op.performOperations();
+    if (op.anyOperationsAborted()) return error.Aborted;
+}
+
+/// zipfldr 的放置目标是在自己的后台线程里写 zip 的（PerformOperations 返回时 zip 可能还是空的）：
+/// 一边处理本线程的消息，一边等到 zip 里的文件条目数够了。返回是否等到。
+fn waitZipComplete(gpa: std.mem.Allocator, zip_path: [:0]const u16, want_files: u64, timeout_ms: u32) bool {
+    const t0 = qpc();
+    while (msSince(t0) < @as(f64, @floatFromInt(timeout_ms))) {
+        var msg: win32.MSG = undefined;
+        while (win32.PeekMessageW(&msg, null, 0, 0, 1).toBool()) { // PM_REMOVE
+            _ = win32.TranslateMessage(&msg);
+            _ = win32.DispatchMessageW(&msg);
+        }
+        if (ziparchive.Archive.open(gpa, zip_path)) |a| {
+            defer a.close();
+            var n: u64 = 0;
+            for (a.entries) |e| {
+                if (!e.dir) n += 1;
+            }
+            if (n >= want_files) return true;
+        } else |_| {}
+        win32.Sleep(50);
+    }
+    return false;
 }
 
 fn fileLen(path: [:0]const u16) u64 {
@@ -2399,6 +2417,7 @@ fn benchZipCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         zp.push(L("new-shell.zip"));
         const t0 = qpc();
         const ok = if (shellCreateZip(src.z(), zp.z())) true else |_| false;
+        const done = ok and waitZipComplete(gpa, zp.z(), files, 180_000);
         const ms = msSince(t0);
         var tc: TreeCount = .{};
         var xp: PathBuf = .{};
@@ -2410,7 +2429,7 @@ fn benchZipCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
             ziparchive.extract(gpa, a, &.{}, &.{}, xp.slice(), cpus, &xs) catch {};
             countTree(gpa, xp.slice(), &tc);
         } else |_| {}
-        try out.print("| Shell：空 zip + IFileOperation 复制进 zip 文件夹（“发送到 → 压缩文件夹”的做法） | {d:.0} ms{s} | {d:.1} MiB | {d} | {d} |\n", .{ ms, if (ok) "" else "（报错）", @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024), tc.files, tc.bytes });
+        try out.print("| Shell：空 zip + IFileOperation 复制进 zip 文件夹（“发送到 → 压缩文件夹”的做法；zipfldr 在后台线程写，计到 zip 写完） | {d:.0} ms{s} | {d:.1} MiB | {d} | {d} |\n", .{ ms, if (!ok) "（报错）" else if (!done) "（3 分钟内没写完）" else "", @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024), tc.files, tc.bytes });
     }
     // 资源管理器能不能打开我们的 zip：用 zipfldr 列根目录
     var ours: PathBuf = .{};

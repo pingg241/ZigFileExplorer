@@ -668,3 +668,5 @@ pub fn searchClock() struct { now: i64, bias: i64 } {
     const local: i64 = @bitCast(@as(u64, lf.dwHighDateTime) << 32 | lf.dwLowDateTime);
     return .{ .now = now, .bias = local - now };
 }
+pub extern "user32" fn GetMenuItemCount(HMENU) callconv(.winapi) i32;
+pub extern "user32" fn GetMenuItemID(HMENU, i32) callconv(.winapi) u32;

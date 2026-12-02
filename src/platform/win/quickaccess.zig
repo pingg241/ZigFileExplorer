@@ -13,12 +13,14 @@
 const std = @import("std");
 const com = @import("com.zig");
 const shell = @import("shell.zig");
+const win32 = @import("win32.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
 pub const folder = L("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}");
 
 const BHID_EnumItems = com.GUID.parse("{94f60519-2850-4924-aa5a-d15e84868039}");
+const BHID_SFUIObject = com.GUID.parse("{3981e225-f559-11d3-8e3a-00c04f6837d5}"); // shlguid.h
 const IID_IEnumShellItems = com.GUID.parse("{70629033-e363-4a28-a567-0db78006e6d7}");
 
 // shobjidl.h
@@ -34,6 +36,80 @@ pub const Item = struct { path: []u16, label: []u16 };
 /// 列出快速访问里的文件夹（按资源管理器里的顺序）。字符串分配在 `arena` 里。
 /// 调用线程要已经初始化过 COM。
 pub fn list(arena: std.mem.Allocator) ![]Item {
+    var out: std.ArrayList(Item) = .empty;
+    try walk(struct {
+        out: *std.ArrayList(Item),
+        arena: std.mem.Allocator,
+        fn each(c: @This(), it: *anyopaque, path: []u16) !void {
+            const label = displayName(c.arena, it, SIGDN_NORMALDISPLAY) orelse path;
+            try c.out.append(c.arena, .{ .path = path, .label = label });
+        }
+    }{ .out = &out, .arena = arena }, arena);
+    return out.items;
+}
+
+/// 从快速访问取消固定 `paths` 里的文件夹，返回取消了几个。
+/// “unpinfromhome”只挂在快速访问文件夹里那一项的右键菜单上（文件夹本身的菜单里没有，按名字调用会得到
+/// ERROR_NO_ASSOCIATION），所以先在快速访问里找到路径相同的项，再用那一项的菜单（BHID_SFUIObject → IContextMenu）。
+/// 这和 PowerShell 脚本里 `Namespace("shell:::{679f…}").Items() | … InvokeVerb("unpinfromhome")` 是同一个做法。
+pub fn unpin(gpa: std.mem.Allocator, hwnd: win32.HWND, paths: []const []const u16) !usize {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // 先收集要取消的项（边枚举边改列表不安全），再逐个调用
+    var hits: std.ArrayList(*anyopaque) = .empty;
+    defer for (hits.items) |it| com.release(it);
+    try walk(struct {
+        hits: *std.ArrayList(*anyopaque),
+        arena: std.mem.Allocator,
+        paths: []const []const u16,
+        fn each(c: @This(), it: *anyopaque, path: []u16) !void {
+            for (c.paths) |want| {
+                if (!eqlPath(path, want)) continue;
+                _ = com.addRef(it);
+                c.hits.append(c.arena, it) catch {
+                    com.release(it);
+                    return error.OutOfMemory;
+                };
+                return;
+            }
+        }
+    }{ .hits = &hits, .arena = arena, .paths = paths }, arena);
+    var n: usize = 0;
+    var last_err: ?anyerror = null;
+    for (hits.items) |it| {
+        var cm_raw: ?*anyopaque = null;
+        // IShellItem::BindToHandler（槽 3）
+        com.check(com.call(fn (*anyopaque, ?*anyopaque, *const com.GUID, *const com.GUID, *?*anyopaque) callconv(.winapi) com.HRESULT, it, 3, .{ null, &BHID_SFUIObject, &shell.IID_IContextMenu, &cm_raw })) catch |e| {
+            last_err = e;
+            continue;
+        };
+        const cm: *shell.IContextMenu = @ptrCast(cm_raw.?);
+        defer cm.release();
+        shell.invokeVerb(cm, hwnd, "unpinfromhome", 0) catch |e| {
+            last_err = e;
+            continue;
+        };
+        n += 1;
+    }
+    if (n == 0) return last_err orelse error.NotPinned;
+    return n;
+}
+
+fn eqlPath(a: []const u16, b: []const u16) bool {
+    const ta = std.mem.trimEnd(u16, a, &.{'\\'});
+    const tb = std.mem.trimEnd(u16, b, &.{'\\'});
+    if (ta.len != tb.len) return false;
+    for (ta, tb) |x, y| {
+        const lx = if (x >= 'A' and x <= 'Z') x + 32 else x;
+        const ly = if (y >= 'A' and y <= 'Z') y + 32 else y;
+        if (lx != ly) return false;
+    }
+    return true;
+}
+
+/// 枚举快速访问里的真实文件夹，对每一项调 `ctx.each(item, 文件系统路径)`。
+fn walk(ctx: anytype, arena: std.mem.Allocator) !void {
     const qa = try shell.IShellItem.fromPath(folder);
     defer qa.release();
     var en_raw: ?*anyopaque = null;
@@ -42,7 +118,6 @@ pub fn list(arena: std.mem.Allocator) ![]Item {
     const en = en_raw.?;
     defer com.release(en);
 
-    var out: std.ArrayList(Item) = .empty;
     while (true) {
         var it_raw: ?*anyopaque = null;
         var got: u32 = 0;
@@ -56,10 +131,8 @@ pub fn list(arena: std.mem.Allocator) ![]Item {
         _ = com.call(fn (*anyopaque, u32, *u32) callconv(.winapi) com.HRESULT, it, 6, .{ SFGAO_FOLDER | SFGAO_FILESYSTEM, &attrs });
         if (attrs & SFGAO_FOLDER == 0 or attrs & SFGAO_FILESYSTEM == 0) continue;
         const path = displayName(arena, it, SIGDN_FILESYSPATH) orelse continue;
-        const label = displayName(arena, it, SIGDN_NORMALDISPLAY) orelse path;
-        try out.append(arena, .{ .path = path, .label = label });
+        try ctx.each(it, path);
     }
-    return out.items;
 }
 
 fn displayName(arena: std.mem.Allocator, it: *anyopaque, sigdn: u32) ?[]u16 {

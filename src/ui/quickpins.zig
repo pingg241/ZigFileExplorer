@@ -60,6 +60,10 @@ pub fn onDone(self: *App, lp: win32.LPARAM) void {
 pub fn pin(self: *App, on: bool) void {
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var paths: std.ArrayList([]const u16) = .empty;
     const buf = self.gpa.create([core.path.max_len + 1]u16) catch return;
     defer self.gpa.destroy(buf);
     const attrs = self.list.items.items(.attrs);
@@ -68,6 +72,7 @@ pub fn pin(self: *App, on: bool) void {
         if (!attrs[idx].DIRECTORY) continue;
         const p = self.fullPathZ(buf, @intCast(idx)) orelse continue;
         set.add(self.gpa, p) catch return;
+        paths.append(arena, arena.dupe(u16, p) catch return) catch return;
     }
     if (set.pidls.items.len == 0) {
         const p = self.path.items;
@@ -75,11 +80,19 @@ pub fn pin(self: *App, on: bool) void {
         @memcpy(buf[0..p.len], p);
         buf[p.len] = 0;
         set.add(self.gpa, buf[0..p.len :0]) catch return;
+        paths.append(arena, p) catch return;
     }
     const what = if (on) "固定到快速访问" else "从快速访问取消固定";
-    const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed(what, e);
-    defer cm.release();
-    const r = if (on) shell.invokeVerb(cm, self.hwnd, "pintohome", 0) else shell.invokeVerb(cm, self.hwnd, "unpinfromhome", 0);
-    r catch |e| return self.shellFailed(what, e);
+    if (on) {
+        const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed(what, e);
+        defer cm.release();
+        shell.invokeVerb(cm, self.hwnd, "pintohome", 0) catch |e| return self.shellFailed(what, e);
+    } else {
+        // 取消固定要用快速访问里那一项自己的菜单
+        _ = quickaccess.unpin(self.gpa, self.hwnd, paths.items) catch |e| {
+            if (e == error.NotPinned) return self.setNotice("快速访问里没有这个文件夹", .{}, true);
+            return self.shellFailed(what, e);
+        };
+    }
     refresh(self, true);
 }

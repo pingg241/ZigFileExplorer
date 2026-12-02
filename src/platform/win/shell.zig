@@ -334,7 +334,28 @@ pub fn invokeVerb(cm: *IContextMenu, hwnd: HWND, comptime verb_name: [:0]const u
         .lpVerb = verb_name,
         .lpVerbW = std.unicode.utf8ToUtf16LeStringLiteral(verb_name),
     };
-    try cm.invoke(&info);
+    cm.invoke(&info) catch |e| {
+        // 有的处理程序（例如回收站条目的“还原”）不认按名字调用：在刚才查询出的菜单里找动词相同的那一项，
+        // 按命令号执行（Raymond Chen，“Invoking commands on items in the Recycle Bin”的做法）
+        const want = std.unicode.utf8ToUtf16LeStringLiteral(verb_name);
+        const n = win32.GetMenuItemCount(menu);
+        var i: i32 = 0;
+        while (i < n) : (i += 1) {
+            const id = win32.GetMenuItemID(menu, i);
+            if (id == 0xFFFFFFFF or id < 1 or id > 0x7FFF) continue; // 分隔线、子菜单
+            var vb: [64]u16 = undefined;
+            const v = cm.verb(id - 1, &vb) orelse continue;
+            if (!std.ascii.eqlIgnoreCase(std.mem.sliceAsBytes(v), std.mem.sliceAsBytes(want))) continue;
+            var by_id: CMINVOKECOMMANDINFOEX = .{
+                .fMask = CMIC_MASK_UNICODE | flags,
+                .hwnd = hwnd,
+                .lpVerb = @ptrFromInt(id - 1), // MAKEINTRESOURCEA(偏移)
+                .lpVerbW = @ptrFromInt(id - 1),
+            };
+            return cm.invoke(&by_id);
+        }
+        return e;
+    };
 }
 
 /// 按命令号执行（用户在弹出菜单里点了第 `id` 项，`first` 是 QueryContextMenu 时的起始号）。
