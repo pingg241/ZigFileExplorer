@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const win32 = @import("win32.zig");
+const com = @import("com.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -38,8 +39,47 @@ pub fn registeredCount() u32 {
     return subkeys;
 }
 
+/// Shell 的覆盖图标管理器（CFSIconOverlayManager，shlobj.h 的 IShellIconOverlayManager）。
+/// 槽位按 mingw-w64 的 shlobj.h：GetFileOverlayInfo 3、GetReservedOverlayInfo 4、RefreshOverlayImages 5、
+/// LoadNonloadedOverlayIdentifiers 6、OverlayIndexFromImageIndex 7。
+/// 处理程序是管理器第一次用的时候加载的；之后才登记的（或者当时没能创建的）要 LoadNonloadedOverlayIdentifiers
+/// 才会补上（https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shloadnonloadediconoverlayidentifiers）。
+pub const Manager = opaque {
+    const CLSID = com.GUID.parse("{63b51f81-c868-11d0-999c-00c04fd655e1}");
+    const IID = com.GUID.parse("{f10b5e34-dd3b-42a7-aa7d-2f4ec54bb09b}");
+    pub const SIOM_OVERLAYINDEX = 1;
+
+    /// 在当前（已初始化 COM 的）线程上创建，补加载还没加载的处理程序。用完 release。
+    pub fn create() ?*Manager {
+        var out: ?*anyopaque = null;
+        if (win32.CoCreateInstance(&CLSID, null, win32.CLSCTX_INPROC_SERVER, &IID, &out) < 0) return null;
+        const m: *Manager = @ptrCast(out orelse return null);
+        _ = com.call(fn (*Manager) callconv(.winapi) com.HRESULT, m, 6, .{});
+        return m;
+    }
+
+    pub fn release(m: *Manager) void {
+        com.release(m);
+    }
+
+    /// 覆盖序号（1…15），没有是 0。
+    pub fn overlayOf(m: *Manager, path: [*:0]const u16, attrs: u32) i32 {
+        var idx: i32 = 0;
+        const hr = com.call(fn (*Manager, [*:0]const u16, u32, *i32, u32) callconv(.winapi) com.HRESULT, m, 3, .{ path, attrs, &idx, SIOM_OVERLAYINDEX });
+        return if (hr == 0 and idx >= 1 and idx <= 15) idx else 0;
+    }
+};
+
 /// 这个文件 / 文件夹的覆盖序号（1…15），没有就是 0。会加载处理程序，只在后台线程调。
-pub fn indexOf(path: [*:0]const u16) i32 {
+/// 有管理器就问管理器（同步、直接给覆盖序号），没有就退回 SHGetFileInfo。
+pub fn indexOf(m: ?*Manager, path: [*:0]const u16) i32 {
+    const attrs = win32.GetFileAttributesW(path);
+    if (m) |mgr| if (attrs != 0xFFFF_FFFF) return mgr.overlayOf(path, attrs);
+    return viaFileInfo(path);
+}
+
+/// SHGetFileInfo 的做法：SHGFI_OVERLAYINDEX 必须和 SHGFI_ICON 一起用，覆盖序号在 iIcon 的高 8 位。
+pub fn viaFileInfo(path: [*:0]const u16) i32 {
     var info: win32.SHFILEINFOW = .{};
     const flags: u32 = win32.SHGFI_ICON | win32.SHGFI_SYSICONINDEX | win32.SHGFI_SMALLICON | SHGFI_OVERLAYINDEX;
     if (win32.SHGetFileInfoW(path, 0, &info, @sizeOf(win32.SHFILEINFOW), flags) == 0) return 0;

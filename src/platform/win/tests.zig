@@ -229,8 +229,16 @@ test "第三方覆盖图标：CI 登记的测试处理程序给名字带 zfe-ov 
         try t.expect(h != std.os.windows.INVALID_HANDLE_VALUE);
         std.os.windows.CloseHandle(h);
         defer _ = win32.DeleteFileW(path);
-        g.* = overlays.indexOf(path);
+        const mgr = overlays.Manager.create();
+        defer if (mgr) |m| m.release();
+        g.* = overlays.indexOf(mgr, path);
+        std.debug.print("覆盖序号（管理器 {s}）：{d}，SHGetFileInfo：{d}\n", .{ if (mgr != null) "有" else "没有", g.*, overlays.viaFileInfo(path) });
     }
+    // 诊断：测试处理程序本身能不能创建、有没有被载进来
+    var direct: ?*anyopaque = null;
+    const hr = win32.CoCreateInstance(&std.os.windows.GUID.parse("{3cc690ea-ed2a-4c8c-b03d-59cb69a89741}"), null, win32.CLSCTX_INPROC_SERVER, &std.os.windows.GUID.parse("{0c6c4200-c589-11d0-999a-00c04fd655e1}"), &direct);
+    std.debug.print("直接创建测试处理程序：hr = 0x{x}，DLL 已载入：{}\n", .{ @as(u32, @bitCast(hr)), win32.GetModuleHandleW(L("zfe-overlay-test.dll")) != null });
+    if (direct) |d| @import("com.zig").release(@as(*anyopaque, d));
     std.debug.print("覆盖序号：zfe-ov-probe.txt = {d}，plain.txt = {d}\n", .{ got[0], got[1] });
     try t.expect(got[0] >= 1 and got[0] <= 15);
     try t.expectEqual(@as(i32, 0), got[1]);

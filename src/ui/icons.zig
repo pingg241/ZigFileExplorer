@@ -492,11 +492,15 @@ pub const Worker = struct {
     thumb_seq: u32 = 0,
     /// 快捷方式箭头的覆盖序号（从 1 起；0 = 还没取，-1 = 取不到）
     link_overlay: i32 = 0,
+    /// 覆盖图标管理器（第一次问覆盖图时在本线程创建）
+    ov_mgr: ?*overlays.Manager = null,
+    ov_mgr_tried: bool = false,
 
     pub fn deinit(w: *Worker) void {
         w.dropDib();
         if (w.dc) |dc| _ = win32.DeleteDC(dc);
         if (w.list) |l| com.release(l);
+        if (w.ov_mgr) |m| m.release();
         w.have.deinit(w.gpa);
     }
 
@@ -624,7 +628,11 @@ pub const Worker = struct {
             w.have_gen = req.gen;
         }
         w.useSize(req.px);
-        const ov = overlays.indexOf(req.path.ptr);
+        if (w.ov_mgr == null and !w.ov_mgr_tried) {
+            w.ov_mgr_tried = true;
+            w.ov_mgr = overlays.Manager.create();
+        }
+        const ov = overlays.indexOf(w.ov_mgr, req.path.ptr);
         if (ov == 0 or ov == w.linkOverlay()) return res;
         const l = w.list orelse return res;
         const img = l.getOverlayImage(ov) orelse return res;
