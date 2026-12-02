@@ -1,5 +1,6 @@
 //! 左侧导航窗格，布局和 Windows 11 资源管理器一样：
 //!   桌面 / 下载 / 文档 / 图片 / 音乐 / 视频（已知文件夹，SHGetKnownFolderPath）
+//!   回收站
 //!   ──────
 //!   此电脑 → 各个驱动器 → 文件夹树（点箭头展开，展开时才扫描那一级）
 //!
@@ -14,6 +15,7 @@ const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const dirscan = @import("../platform/win/dirscan.zig");
 const App = @import("App.zig");
+const binview = @import("binview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const Allocator = std.mem.Allocator;
@@ -27,7 +29,7 @@ pub const default_w: f32 = 230;
 /// 拖动调整宽度的热区（右边缘两侧各几 DIP）
 pub const grip: f32 = 4;
 
-pub const Kind = enum { known, separator, computer, drive, folder };
+pub const Kind = enum { known, bin, separator, computer, drive, folder };
 
 pub const Node = struct {
     kind: Kind,
@@ -70,6 +72,8 @@ pub const Pane = struct {
             if (core.path.kind(p) == null) continue;
             try pane.add(gpa, pane.nodes.items.len, .known, 0, p, k.label);
         }
+        try pane.add(gpa, pane.nodes.items.len, .bin, 0, binview.path, L("回收站"));
+        pane.nodes.items[pane.nodes.items.len - 1].has_children = false;
         try pane.add(gpa, pane.nodes.items.len, .separator, 0, &.{}, &.{});
         try pane.add(gpa, pane.nodes.items.len, .computer, 0, &.{}, L("此电脑"));
         try pane.expand(gpa, pane.nodes.items.len - 1);
@@ -105,7 +109,7 @@ pub const Pane = struct {
     /// 展开第 i 个节点：列出它下面的子文件夹（“此电脑”列出驱动器），插在它后面。
     pub fn expand(pane: *Pane, gpa: Allocator, i: usize) !void {
         const node = pane.nodes.items[i];
-        if (node.expanded or node.kind == .separator) return;
+        if (node.expanded or node.kind == .separator or node.kind == .bin) return;
         const depth = node.depth + 1;
         var at = i + 1;
         if (node.kind == .computer) {
@@ -349,6 +353,7 @@ fn iconAsk(n: Node) @import("icons.zig").Ask {
     return switch (n.kind) {
         .drive => .{ .kind = .drive, .id = n.path[0..@min(2, n.path.len)] },
         .computer => .{ .kind = .shell, .id = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") },
+        .bin => .{ .kind = .shell, .id = L("::{645FF040-5081-101B-9F08-00AA002F954E}") },
         .known => blk: {
             const cut = std.mem.lastIndexOfScalar(u16, n.path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.path[0..cut], .id = n.path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };

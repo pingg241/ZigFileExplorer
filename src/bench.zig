@@ -27,6 +27,8 @@ const prevhost = @import("platform/win/prevhost.zig");
 const mft = @import("platform/win/mft.zig");
 const search = @import("platform/win/search.zig");
 const com = @import("platform/win/com.zig");
+const recycle_op = @import("platform/win/recycle.zig");
+const recyclebin = @import("platform/win/recyclebin.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -84,6 +86,7 @@ pub fn main(init: std.process.Init) !void {
     try benchPreview(gpa, base_z);
     try benchIndex(gpa, base_z);
     try benchPinyin(gpa);
+    try benchRecycleBin(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -1799,5 +1802,185 @@ fn benchPinyin(gpa: std.mem.Allocator) !void {
         }
     }
     try out.print("\n名字是随机汉字，所以拼音命中多是巧合；这里只看多花的时间。单线程。\n", .{});
+    try out.flush();
+}
+
+// ============================================================================ 13. 回收站
+
+const IID_IShellFolder2 = com.GUID.parse("{93f2f68c-1d1b-11d3-a30e-00c04f79abd1}");
+const SHELLDETAILS = extern struct { fmt: i32, cxChar: i32, str: shell.STRRET };
+
+/// 资源管理器打开回收站时的做法：Shell 命名空间枚举，每项取名字和“原位置”“删除日期”两列的文字。
+fn shellListBin() !usize {
+    var pidl: ?*shell.ITEMIDLIST = null;
+    try com.check(shell.SHParseDisplayName(L("::{645FF040-5081-101B-9F08-00AA002F954E}"), null, &pidl, 0, null));
+    defer win32.CoTaskMemFree(pidl);
+    var obj: ?*anyopaque = null;
+    try com.check(shell.SHBindToObject(null, pidl.?, null, &IID_IShellFolder2, &obj));
+    const sf: *shell.IShellFolder = @ptrCast(obj.?);
+    defer sf.release();
+    const en = sf.enumObjects(shell.SHCONTF_FOLDERS | shell.SHCONTF_NONFOLDERS | shell.SHCONTF_INCLUDEHIDDEN) catch return 0;
+    defer en.release();
+    var n: usize = 0;
+    var batch: [64]?*shell.ITEMIDLIST = undefined;
+    while (true) {
+        const got = en.next(&batch);
+        if (got == 0) break;
+        for (batch[0..got]) |item| {
+            const it = item.?;
+            defer win32.CoTaskMemFree(it);
+            var sr: shell.STRRET = undefined;
+            sf.getDisplayNameOf(it, shell.SHGDN_INFOLDER, &sr) catch continue;
+            var str: ?[*:0]u16 = null;
+            if (shell.StrRetToStrW(&sr, it, &str) >= 0) win32.CoTaskMemFree(str);
+            // IShellFolder2::GetDetailsOf（槽 18）：第 1 列原位置、第 2 列删除日期
+            for ([_]u32{ 1, 2 }) |col| {
+                var d: SHELLDETAILS = undefined;
+                if (com.call(fn (*shell.IShellFolder, *const shell.ITEMIDLIST, u32, *SHELLDETAILS) callconv(.winapi) com.HRESULT, sf, 18, .{ it, col, &d }) >= 0) {
+                    var s2: ?[*:0]u16 = null;
+                    if (shell.StrRetToStrW(&d.str, it, &s2) >= 0) win32.CoTaskMemFree(s2);
+                }
+            }
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn binIndexOf(original: []const u16, dir: []const u16) ?usize {
+    if (original.len <= dir.len + 1 or !std.ascii.eqlIgnoreCase(std.mem.sliceAsBytes(original[0..dir.len]), std.mem.sliceAsBytes(dir))) return null;
+    const name = original[dir.len + 1 ..]; // f123.txt
+    if (name.len < 6 or name[0] != 'f') return null;
+    var v: usize = 0;
+    for (name[1 .. name.len - 4]) |c| {
+        if (c < '0' or c > '9') return null;
+        v = v * 10 + (c - '0');
+    }
+    return v;
+}
+
+fn benchRecycleBin(gpa: std.mem.Allocator, base: [:0]const u16) !void {
+    try out.print("\n### 13. 回收站：读取列表、还原、永久删除\n\n", .{});
+    const n = 800;
+    var dir: PathBuf = .{};
+    _ = dir.set(base);
+    dir.push(L("bin"));
+    _ = win32.CreateDirectoryW(dir.z(), null);
+
+    // 造文件并删到回收站（这一步就是资源管理器按 Delete 的做法，记下用时作参考）
+    var paths: std.ArrayList([:0]const u16) = .empty;
+    defer {
+        for (paths.items) |p| gpa.free(p);
+        paths.deinit(gpa);
+    }
+    for (0..n) |i| {
+        var p: PathBuf = .{};
+        _ = p.set(dir.slice());
+        p.pushAscii("f{d}.txt", .{i});
+        const h = win32.CreateFileW(p.z(), win32.GENERIC_WRITE, 0, null, win32.CREATE_NEW, win32.FILE_ATTRIBUTE_NORMAL, null);
+        if (h == win32.INVALID_HANDLE_VALUE) continue;
+        var w: u32 = 0;
+        _ = win32.WriteFile(h, &file_payload, file_payload.len, &w, null);
+        windows.CloseHandle(h);
+        try paths.append(gpa, try gpa.dupeSentinel(u16, p.z(), 0));
+    }
+    const hwnd = win32.CreateWindowExW(0, L("STATIC"), L(""), 0, 0, 0, 10, 10, null, null, null, null) orelse return;
+    defer _ = win32.DestroyWindow(hwnd);
+    const t_rec = qpc();
+    const res = recycle_op.recycle(gpa, hwnd, paths.items, false) catch |e| {
+        try out.print("删到回收站失败：{t}\n", .{e});
+        return;
+    };
+    const rec_ms = msSince(t_rec);
+    defer recycle_op.freeEntries(gpa, res.entries);
+    try out.print("准备：{d} 个 1 KiB 文件用 IFileOperation 删到回收站（资源管理器按 Delete 的做法），用时 {d:.0} ms，拿到 {d} 个回收站条目。\n\n", .{ paths.items.len, rec_ms, res.entries.len });
+
+    // ---- 读取列表
+    try out.print("| 读取回收站列表（含原位置、删除日期） | 耗时 | 条目 |\n|---|---:|---:|\n", .{});
+    var ours_best: f64 = std.math.inf(f64);
+    var ours_n: usize = 0;
+    for (0..3) |_| {
+        var items: std.ArrayList(recyclebin.Item) = .empty;
+        const t0 = qpc();
+        recyclebin.list(gpa, &items) catch {};
+        ours_best = @min(ours_best, msSince(t0));
+        ours_n = items.items.len;
+        recyclebin.freeItems(gpa, &items);
+    }
+    try out.print("| **zfe：NtQueryDirectoryFile 列 $Recycle.Bin + 读 $I 文件** | {d:.1} ms | {d} |\n", .{ ours_best, ours_n });
+    var shell_best: f64 = std.math.inf(f64);
+    var shell_n: usize = 0;
+    for (0..3) |_| {
+        const t0 = qpc();
+        shell_n = shellListBin() catch 0;
+        shell_best = @min(shell_best, msSince(t0));
+    }
+    try out.print("| Shell：IShellFolder2 枚举回收站 + GetDetailsOf（资源管理器的做法） | {d:.1} ms | {d} |\n\n", .{ shell_best, shell_n });
+    try out.flush();
+
+    // ---- 还原和永久删除：每种做法各处理四分之一，按每项平均比较
+    var items: std.ArrayList(recyclebin.Item) = .empty;
+    defer recyclebin.freeItems(gpa, &items);
+    try recyclebin.list(gpa, &items);
+    const q = n / 4;
+    var ours_restore: std.ArrayList(recyclebin.Item) = .empty;
+    defer ours_restore.deinit(gpa);
+    var ours_destroy: std.ArrayList(recyclebin.Item) = .empty;
+    defer ours_destroy.deinit(gpa);
+    for (items.items) |it| {
+        const i = binIndexOf(it.original, dir.slice()) orelse continue;
+        if (i < q) try ours_restore.append(gpa, it) else if (i >= 2 * q and i < 3 * q) try ours_destroy.append(gpa, it);
+    }
+    var shell_restore: std.ArrayList(recycle_op.Entry) = .empty;
+    defer shell_restore.deinit(gpa);
+    var shell_destroy: std.ArrayList(recycle_op.Entry) = .empty;
+    defer shell_destroy.deinit(gpa);
+    for (res.entries) |e| {
+        const i = binIndexOf(e.original, dir.slice()) orelse continue;
+        if (i >= q and i < 2 * q) try shell_restore.append(gpa, e) else if (i >= 3 * q) try shell_destroy.append(gpa, e);
+    }
+
+    try out.print("| 操作 | 做法 | 项目数 | 耗时 | 每项 | 成功 |\n|---|---|---:|---:|---:|---:|\n", .{});
+    {
+        const t0 = qpc();
+        const r = recyclebin.restore(ours_restore.items);
+        const ms = msSince(t0);
+        try out.print("| 还原 | **zfe：$R 改名回原处 + 删 $I** | {d} | {d:.1} ms | {d:.3} ms | {d} |\n", .{ ours_restore.items.len, ms, ms / @as(f64, @floatFromInt(@max(1, ours_restore.items.len))), r.restored });
+    }
+    {
+        const t0 = qpc();
+        const ok = recycle_op.undeleteAll(hwnd, shell_restore.items);
+        const ms = msSince(t0);
+        try out.print("| 还原 | Shell：回收站条目的“还原”命令（undelete） | {d} | {d:.1} ms | {d:.3} ms | {d} |\n", .{ shell_restore.items.len, ms, ms / @as(f64, @floatFromInt(@max(1, shell_restore.items.len))), ok });
+    }
+    try out.flush();
+    {
+        var stats: fastdelete.Stats = .{};
+        const t0 = qpc();
+        recyclebin.destroy(gpa, ours_destroy.items, &stats) catch {};
+        const ms = msSince(t0);
+        try out.print("| 永久删除 | **zfe：fastdelete 删 $R 和 $I** | {d} | {d:.1} ms | {d:.3} ms | {d} |\n", .{ ours_destroy.items.len, ms, ms / @as(f64, @floatFromInt(@max(1, ours_destroy.items.len))), ours_destroy.items.len - @min(ours_destroy.items.len, stats.failed.load(.monotonic)) });
+    }
+    {
+        const t0 = qpc();
+        const ok = if (recycle_op.destroyAll(hwnd, shell_destroy.items)) shell_destroy.items.len else |_| 0;
+        const ms = msSince(t0);
+        try out.print("| 永久删除 | Shell：IFileOperation 删回收站条目 | {d} | {d:.1} ms | {d:.3} ms | {d} |\n", .{ shell_destroy.items.len, ms, ms / @as(f64, @floatFromInt(@max(1, shell_destroy.items.len))), ok });
+    }
+
+    // 检查：这批文件在回收站里应该一个都不剩，还原的应该都回到了原处
+    var after: std.ArrayList(recyclebin.Item) = .empty;
+    defer recyclebin.freeItems(gpa, &after);
+    recyclebin.list(gpa, &after) catch {};
+    var left: usize = 0;
+    for (after.items) |it| {
+        if (binIndexOf(it.original, dir.slice()) != null) left += 1;
+    }
+    var back: usize = 0;
+    for (paths.items) |p| {
+        if (win32.GetFileAttributesW(p) != win32.INVALID_FILE_ATTRIBUTES) back += 1;
+    }
+    try out.print("\n检查：回收站里还剩这批文件 {d} 个（应为 0），回到原处的 {d} 个（应为 {d}）。" ++
+        "Shell 的“还原”和“删除”每项都要走一遍右键菜单 / 文件操作引擎；zfe 直接做文件系统上同样的两步。\n", .{ left, back, ours_restore.items.len + shell_restore.items.len });
     try out.flush();
 }

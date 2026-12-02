@@ -58,7 +58,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、拖放、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、拖放、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -330,6 +330,49 @@ jobs:
           WaitFor { (Test-Path (Join-Path $dd.FullName 'a-box\z.txt')) -and -not (Test-Path (Join-Path $dd.FullName 'z.txt')) } '鼠标把 z.txt 拖进 a-box 文件夹（移动）'
           Start-Sleep -Milliseconds 500
           Snap "e2e-dropped"
+
+          # 回收站视图：删两个文件到回收站 → 地址栏输入 shell:RecycleBinFolder → 右键“还原”一个、Delete 永久删除另一个
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          $bd = New-Item -ItemType Directory -Force (Join-Path $root 'bin')
+          Set-Content -Path (Join-Path $bd.FullName 'zfebinprobe.txt') -Value 'restore me'
+          Set-Content -Path (Join-Path $bd.FullName 'zfebinkill.txt') -Value 'kill me'
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($bd.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 800
+          foreach ($n in 'zfebinprobe', 'zfebinkill') {
+            [System.Windows.Forms.SendKeys]::SendWait($n)
+            Start-Sleep -Milliseconds 300
+            [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+            Start-Sleep -Milliseconds 1500
+            if (Test-Path (Join-Path $bd.FullName "$n.txt")) { [System.Windows.Forms.SendKeys]::SendWait('y') }
+            WaitFor { -not (Test-Path (Join-Path $bd.FullName "$n.txt")) } "Delete 把 $n.txt 删到回收站"
+            Start-Sleep -Milliseconds 1200 # 让打字选择的计时过去
+          }
+          $rb = (New-Object -ComObject Shell.Application).NameSpace(10) # ssfBITBUCKET
+          function InBin([string]$name) { @($rb.Items() | Where-Object { $_.Name -eq $name -or $_.Name -eq [IO.Path]::GetFileNameWithoutExtension($name) }).Count }
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('shell:RecycleBinFolder{ENTER}')
+          Start-Sleep -Milliseconds 1200
+          Snap "e2e-recyclebin"
+          [System.Windows.Forms.SendKeys]::SendWait('zfebinp')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('+{F10}')
+          Start-Sleep -Milliseconds 600
+          Snap "e2e-recyclebin-menu"
+          [System.Windows.Forms.SendKeys]::SendWait('e')
+          WaitFor { Test-Path (Join-Path $bd.FullName 'zfebinprobe.txt') } '回收站视图：右键“还原”把 zfebinprobe.txt 放回原处'
+          Start-Sleep -Milliseconds 1200
+          [System.Windows.Forms.SendKeys]::SendWait('zfebink')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+          Start-Sleep -Milliseconds 800
+          Snap "e2e-recyclebin-confirm"
+          [System.Windows.Forms.SendKeys]::SendWait('y')
+          WaitFor { (InBin 'zfebinkill.txt') -eq 0 } '回收站视图：Delete 确认后 zfebinkill.txt 从回收站永久删除'
+          if (Test-Path (Join-Path $bd.FullName 'zfebinkill.txt')) { Snap "e2e-fail"; throw "zfebinkill.txt 不该回到原处" }
+          "✓ 回收站视图"
 
           # 双栏：Ctrl+\ 打开，Tab 切换当前栏；左栏 Ctrl+A Ctrl+C，切到右栏 Ctrl+V
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')

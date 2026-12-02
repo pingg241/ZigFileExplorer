@@ -35,6 +35,7 @@ const preview_mod = @import("preview.zig");
 const undo_mod = @import("undo.zig");
 const recycle = @import("../platform/win/recycle.zig");
 const dragdrop = @import("../platform/win/dragdrop.zig");
+const binview = @import("binview.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -228,6 +229,8 @@ mouse_x: f32 = -1,
 mouse_y: f32 = -1,
 mouse_in: bool = false,
 last_hit: Hit = .none,
+/// 拖动经过时要高亮的放置目标（OLE 拖动循环里收不到 WM_MOUSEMOVE，悬停效果靠它）
+drop_hit: Hit = .none,
 /// 鼠标在哪个按钮上按下（松开时还在同一个按钮上才算点击，和系统按钮一致）。
 pressed: ?Button = null,
 /// 拖动滚动条时，鼠标相对滑块顶部的偏移。
@@ -240,6 +243,8 @@ click_pending: ?u32 = null,
 dragging_out: bool = false,
 /// 窗口的放置目标（拖入）
 drop_target: ?*dragdrop.Target = null,
+/// 回收站视图里每个条目在回收站里的位置（下标同列表条目），见 binview.zig
+bin_items: binview.Items = .empty,
 
 typeahead: [64]u16 = undefined,
 typeahead_len: usize = 0,
@@ -321,7 +326,9 @@ var watch_tag_counter: usize = 0;
 
 const HistoryMode = enum { push, no_history, silent };
 
-pub fn navigate(self: *App, target: []const u16, mode: HistoryMode) !void {
+pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
+    // “shell:RecycleBinFolder” 等写法统一成回收站自己的路径
+    const target = if (binview.isBinPath(target_in)) binview.path else target_in;
     if (mode != .silent and !self.split.other_in) {
         searchbox.reset(self);
         self.endRename(false);
@@ -342,10 +349,11 @@ pub fn navigate(self: *App, target: []const u16, mode: HistoryMode) !void {
         addressbar.rebuild(self);
     }
 
-    if (target.len == 0) {
+    if (!binview.active(self)) binview.clear(self);
+    if (target.len == 0 or binview.active(self)) {
         self.loader.invalidate();
         self.stopWatcher();
-        try self.loadDrives();
+        if (target.len == 0) try self.loadDrives() else try binview.load(self);
         return;
     }
     if (mode != .silent) {
@@ -491,6 +499,8 @@ fn openSelected(self: *App) !void {
     const name = self.list.name(idx);
     const attrs = self.list.items.items(.attrs)[idx];
 
+    // 回收站：和资源管理器一样，打开 = 看属性（原位置、删除日期）
+    if (binview.active(self)) return self.invokeOnSelection("properties");
     var buf: [core.path.max_len + 1]u16 = undefined;
     if (self.path.items.len == 0) {
         // 驱动器视图：名字是 "C:"，进入 "C:\\"
@@ -513,6 +523,7 @@ fn openSelected(self: *App) !void {
 
 /// 中键点文件夹：在新标签页打开（资源管理器的行为）。文件不处理。
 fn openRowInNewTab(self: *App, row: u32) void {
+    if (binview.active(self)) return;
     const idx = self.rowIdx(row);
     if (!self.list.items.items(.attrs)[idx].DIRECTORY) return;
     const buf = self.gpa.alloc(u16, core.path.max_len) catch return;
@@ -572,7 +583,7 @@ fn onScanDone(self: *App, r: *loader_mod.Result) void {
     self.invalidate();
 }
 
-fn resetSelection(self: *App) !void {
+pub fn resetSelection(self: *App) !void {
     self.selected.resize(self.gpa, self.list.len(), false) catch |e| {
         self.selected.deinit(self.gpa);
         self.selected = .{};
@@ -593,7 +604,7 @@ fn findRow(self: *const App, want: []const u16) ?u32 {
 }
 
 /// 新列表到手后：恢复选中项 / 焦点 / 滚动位置，或者按“返回上一级时选中刚离开的文件夹”处理。
-fn applyAfterLoad(self: *App) void {
+pub fn applyAfterLoad(self: *App) void {
     defer {
         self.select_after_load.clearRetainingCapacity();
         const rename = self.rename_after_load and !self.split.other_in;
@@ -1108,7 +1119,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
                 self.focus = row;
                 self.click_pending = row;
             } else self.clickRow(row, ctrl, shift);
-            if (self.path.items.len > 0) {
+            if (self.path.items.len > 0 and !binview.active(self)) {
                 self.drag_arm = .{ .x = x, .y = y };
                 _ = win32.SetCapture(self.hwnd);
             }
@@ -1229,7 +1240,7 @@ fn stepScrollAnimation(self: *App) bool {
     return true;
 }
 
-fn qpc() i64 {
+pub fn qpc() i64 {
     var v: i64 = 0;
     _ = ntdll.RtlQueryPerformanceCounter(&v);
     return v;
@@ -1273,6 +1284,12 @@ pub fn setNotice(self: *App, comptime fmt: []const u8, args: anytype, is_error: 
 
 /// 第 `idx` 个条目的完整路径，以 0 结尾。驱动器视图里 "C:" → "C:\"。
 pub fn fullPathZ(self: *const App, buf: *[core.path.max_len + 1]u16, idx: u32) ?[:0]const u16 {
+    if (binview.active(self)) {
+        const r = binview.itemPath(self, idx) orelse return null;
+        @memcpy(buf[0..r.len], r);
+        buf[r.len] = 0;
+        return buf[0..r.len :0];
+    }
     const name = self.list.name(idx);
     if (self.path.items.len == 0) {
         buf[0] = name[0];
@@ -1311,8 +1328,10 @@ fn shellFailed(self: *App, what: []const u8, e: anyerror) void {
 }
 
 /// 对选中项执行一个 Shell 动词：copy / cut / delete（回收站，带系统确认框）/ properties。
-fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
+pub fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
     if (self.selected.count() == 0) return;
+    // 回收站里的条目是 $R… 文件：只给看属性，复制 / 剪切出去名字会是 $R…
+    if (binview.active(self) and !std.mem.eql(u8, verb, "properties")) return;
     // 驱动器视图里只允许“复制”和“属性”，不对整个盘执行删除 / 剪切
     if (self.path.items.len == 0 and !(std.mem.eql(u8, verb, "copy") or std.mem.eql(u8, verb, "properties"))) return;
     self.endRename(true);
@@ -1569,6 +1588,7 @@ fn shellPaste(self: *App) void {
 /// 弹出系统右键菜单。`on_selection` = 对选中项，否则是文件夹空白处的菜单。
 fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     self.endRename(true);
+    if (binview.active(self)) return binview.contextMenu(self, pt, on_selection);
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
     var buf: [core.path.max_len + 1]u16 = undefined;
@@ -1670,6 +1690,7 @@ const DeleteJob = struct {
 
 fn deletePermanently(self: *App) void {
     if (self.path.items.len == 0) return;
+    if (binview.active(self)) return binview.deleteSelection(self);
     const count = self.selected.count();
     if (count == 0) return;
     self.endRename(false);
@@ -1746,7 +1767,7 @@ fn onDeleteDone(self: *App, job: *DeleteJob) void {
 // ---- 新建文件夹（Ctrl+Shift+N）
 
 fn newFolder(self: *App) void {
-    if (self.path.items.len == 0) return;
+    if (self.path.items.len == 0 or binview.active(self)) return;
     self.endRename(true);
     var buf: [core.path.max_len + 1]u16 = undefined;
     var name_buf: [64]u16 = undefined;
@@ -1781,7 +1802,7 @@ fn newFolder(self: *App) void {
 // ---- 原地重命名（F2）
 
 fn beginRename(self: *App) void {
-    if (self.path.items.len == 0 or self.edit != null) return;
+    if (self.path.items.len == 0 or self.edit != null or binview.active(self)) return;
     const row = self.focus orelse return;
     const idx = self.rowIdx(row);
     const full = self.list.name(idx);
@@ -1961,13 +1982,13 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
     _ = win32.ScreenToClient(self.hwnd, &client);
     const hit = self.hitTest(self.toDip(client.x), self.toDip(client.y));
     var highlight: Hit = .none;
-    defer if (!std.meta.eql(highlight, self.last_hit)) {
-        self.last_hit = highlight;
+    defer if (!std.meta.eql(highlight, self.drop_hit)) {
+        self.drop_hit = highlight;
         self.invalidate();
     };
-    if (self.path.items.len == 0) return null;
     switch (hit) {
         .row => |row| {
+            if (binview.active(self)) return null;
             const idx = self.rowIdx(row);
             const is_dir = self.list.items.items(.attrs)[idx].DIRECTORY;
             if (is_dir and !(self.dragging_out and self.selected.isSet(idx))) {
@@ -1976,7 +1997,30 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
                 return p;
             }
         },
-        .list_blank => {},
+        .list_blank => if (self.path.items.len == 0 or binview.active(self)) return null,
+        // 导航窗格：放到文件夹 / 驱动器上，放到“回收站”上就是删除到回收站（交给回收站自己的放置目标）
+        .nav_row => |i| {
+            const n = self.nav.nodes.items[i];
+            const p: []const u16 = switch (n.kind) {
+                .known, .drive, .folder => n.path,
+                .bin => L("::{645FF040-5081-101B-9F08-00AA002F954E}"),
+                .separator, .computer => return null,
+            };
+            if (p.len >= buf.len) return null;
+            @memcpy(buf[0..p.len], p);
+            buf[p.len] = 0;
+            highlight = hit;
+            return buf[0..p.len :0];
+        },
+        // 标签页：放进那个标签页的文件夹
+        .tab => |i| {
+            const p = tabs_mod.pathOf(self, i);
+            if (p.len == 0 or p.len >= buf.len or binview.isBinPath(p)) return null;
+            @memcpy(buf[0..p.len], p);
+            buf[p.len] = 0;
+            highlight = hit;
+            return buf[0..p.len :0];
+        },
         else => return null,
     }
     // 放进当前文件夹：自己拖出来的又放回原处不算；搜索结果来自很多文件夹，空白处不接收
@@ -1989,7 +2033,7 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
 
 fn dropDone(ctx: *anyopaque, dropped: bool) void {
     const self: *App = @ptrCast(@alignCast(ctx));
-    self.last_hit = .none;
+    self.drop_hit = .none;
     self.invalidate();
     if (dropped and !self.search.active) self.reloadSilent();
 }
@@ -2108,6 +2152,7 @@ fn recordRename(self: *App, from_full: []const u16, to_full: []const u16) void {
 /// Delete：删到回收站（可以 Ctrl+Z 还原）。按用户在回收站属性里的设置决定要不要确认框。
 fn recycleSelection(self: *App) void {
     if (self.selected.count() == 0 or self.path.items.len == 0) return;
+    if (binview.active(self)) return binview.deleteSelection(self);
     self.endRename(true);
     var paths: std.ArrayList([:0]const u16) = .empty;
     defer {
@@ -2374,6 +2419,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.preview.deinit(self.gpa);
             if (self.drop_target) |t| t.unregister();
             self.drop_target = null;
+            binview.clear(self);
             self.undo.deinit(self.gpa);
             // 还在跑的复制 / 删除：线程发完成消息失败后自己释放
             self.copy_jobs.deinit(self.gpa);
@@ -2581,7 +2627,7 @@ fn paint(self: *App) void {
     const p: Painter = .{ .rt = rt, .brush = self.gfx.brush.? };
     const pal = self.pal;
     const animating = self.stepScrollAnimation();
-    const hit = self.currentHit();
+    const hit = if (self.drop_hit != .none) self.drop_hit else self.currentHit();
 
     preview_mod.sync(self);
     rt.beginDraw();
@@ -2672,7 +2718,7 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
     const lx = self.listLeft();
     const cols = [_]struct { c: Column, key: entries.SortKey, left: f32, right: f32, label: []const u16, right_align: bool }{
         .{ .c = .name, .key = .name, .left = lx + 4, .right = nr, .label = L("名称"), .right_align = false },
-        .{ .c = .modified, .key = .modified, .left = nr, .right = nr + col_date_w, .label = L("修改日期"), .right_align = false },
+        .{ .c = .modified, .key = .modified, .left = nr, .right = nr + col_date_w, .label = if (binview.active(self)) L("删除日期") else L("修改日期"), .right_align = false },
         .{ .c = .size, .key = .size, .left = nr + col_date_w, .right = cr, .label = L("大小"), .right_align = true },
     };
     for (cols, 0..) |col, i| {
@@ -2694,12 +2740,12 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         // 列分隔线：短竖线，不贯穿整个标题
         if (i > 0) p.vline(col.left - 0.5, top + 8, bottom - 8, pal.line);
     }
-    if (self.search.active) {
-        // 搜索结果多一列“所在文件夹”（和行里的分法一致）
+    if (self.search.active or binview.active(self)) {
+        // 搜索结果多一列“所在文件夹”，回收站多一列“原位置”（和行里的分法一致）
         const name_left = lx + pad + icon_slot;
         const split = name_left + (nr - name_left) * 0.55;
         p.vline(split - pad - 0.5, top + 8, bottom - 8, pal.line);
-        p.text(L("所在文件夹"), self.gfx.text, .{ .left = split, .top = top, .right = nr - pad, .bottom = bottom }, pal.text2);
+        p.text(if (self.search.active) L("所在文件夹") else L("原位置"), self.gfx.text, .{ .left = split, .top = top, .right = nr - pad, .bottom = bottom }, pal.text2);
     }
     p.hline(lx, self.paneRight(), bottom - 0.5, pal.line);
 }
@@ -2723,7 +2769,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         else switch (self.status) {
             .loading => L("正在读取…"),
             .failed => |e| errorText(e),
-            .ok => L("此文件夹为空"),
+            .ok => if (binview.active(self)) L("回收站是空的") else L("此文件夹为空"),
             .idle => null,
         };
         if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = pr, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
@@ -2792,8 +2838,8 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         // ---- 文字
         const text_color = if (a.HIDDEN) pal.text3 else pal.text;
         const name_left = lx + pad + icon_slot;
-        if (self.search.active) {
-            // 搜索结果：名称列再分成“名称 | 所在文件夹”
+        if (self.search.active or binview.active(self)) {
+            // 搜索结果 / 回收站：名称列再分成“名称 | 所在文件夹（原位置）”
             const split = name_left + (nr - name_left) * 0.55;
             p.text(name, self.gfx.text, .{ .left = name_left, .top = y, .right = split - 8, .bottom = y + row_h }, text_color);
             p.text(if (folder.len > 0) folder else L("."), self.gfx.text, .{ .left = split, .top = y, .right = nr - 8, .bottom = y + row_h }, pal.text2);

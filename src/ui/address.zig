@@ -13,6 +13,7 @@ const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const dirscan = @import("../platform/win/dirscan.zig");
 const App = @import("App.zig");
+const binview = @import("binview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const entries = core.entries;
@@ -40,6 +41,12 @@ pub fn rebuild(self: *App) void {
     const dw = self.gfx.dw;
     const f = self.gfx.address;
     self.crumbs.append(self.gpa, .{ .label_start = 0, .label_end = 0, .prefix_end = 0, .w = dw.measure(computer, f) }) catch return;
+    if (binview.active(self)) {
+        // 回收站：此电脑 › 回收站（点它就是回收站自己）
+        const n = self.path.items.len;
+        self.crumbs.append(self.gpa, .{ .label_start = 0, .label_end = @intCast(n), .prefix_end = @intCast(n), .w = dw.measure(self.path.items, f) }) catch return;
+        return;
+    }
     var it = core.path.crumbs(self.path.items);
     while (it.next()) |c| {
         self.crumbs.append(self.gpa, .{
@@ -328,6 +335,7 @@ pub fn commit(self: *App, raw: []u16) void {
     if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') s = s[1 .. s.len - 1];
     if (s.len == 0 or s.len > core.path.max_len) return;
     if (std.mem.eql(u16, s, computer)) return self.navigate(&.{}, .push) catch |e| self.report(e);
+    if (binview.isBinPath(s)) return self.navigate(binview.path, .push) catch |e| self.report(e);
 
     // 长路径最长 32767 个字符，几块缓冲区放在堆上，不占 UI 线程的栈
     const n_max = core.path.max_len + 1;

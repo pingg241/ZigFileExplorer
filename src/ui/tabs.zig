@@ -82,6 +82,10 @@ fn titleOf(path: []const u16) []const u16 {
     return last;
 }
 
+pub fn pathOf(self: *const App, i: usize) []const u16 {
+    return tabPath(self, i);
+}
+
 fn tabPath(self: *const App, i: usize) []const u16 {
     return if (i == self.tabs.active) self.path.items else self.tabs.items.items[i].path.items;
 }

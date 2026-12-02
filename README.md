@@ -36,6 +36,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   拖放（拖到别的程序或文件夹，从别处拖进来；放到文件夹行上就放进那个文件夹）、
   Shell 右键菜单、属性；目录变化自动刷新
 - **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级
+- **回收站**：导航栏或地址栏（`shell:RecycleBinFolder`）进入；自己读 `$Recycle.Bin`，显示原位置和删除日期，
+  还原、永久删除、清空回收站；把文件拖到导航栏的“回收站”上就是删除到回收站（基准第 13 节）
 - **双栏**：两栏各自独立、都实时刷新，在一栏复制、切到另一栏粘贴
 - **搜索**：当前文件夹里递归搜文件名，支持多个词、通配符、引号，以及**拼音和拼音首字母**（`wdwj`、`wodewenjian`、
   `wode文件` 都能找到“我的文件”，多音字每个读音都算）。以管理员运行时，本地 NTFS 卷在后台读 MFT 建整卷文件名索引，
@@ -63,6 +65,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 | 重命名 / 新建文件夹 | F2（选中多项时批量重命名成“名字 (1)”“名字 (2)”……）/ Ctrl+Shift+N |
 | 撤销 / 重做 | Ctrl+Z / Ctrl+Y：重命名、新建文件夹、移动、复制、删除到回收站（还原） |
 | 属性 | Alt+Enter |
+| 回收站 | 右键“还原”；Delete 永久删除；右键空白处“清空回收站” |
 | 地址栏 | Ctrl+L / Alt+D / F4 |
 | 搜索 | Ctrl+F / Ctrl+E / F3，Esc 退出搜索 |
 | 标签页 | Ctrl+T 新建，Ctrl+W 关闭，Ctrl+Tab 切换，中键在新标签页打开文件夹 |
@@ -87,10 +90,15 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
 src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文件核对过）
   dirscan.zig      NtOpenFile + NtQueryDirectoryFile
   mft.zig          读 MFT 建索引（FSCTL_ENUM_USN_DATA），跟着 USN 日志更新（FSCTL_READ_USN_JOURNAL）
+  recyclebin.zig   读 $Recycle.Bin 的 $I / $R，还原、永久删除
+  recycle.zig      删到回收站（IFileOperation + 进度回调，撤销时还原）
+  dragdrop.zig     拖出（SHDoDragDrop）和放置目标（转给目标文件夹的 Shell 放置目标）
   fastdelete.zig fastcopy.zig search.zig watcher.zig shell.zig prevhost.zig
   com.zig d2d.zig dwrite.zig win32.zig nt.zig
 src/ui/
   App.zig          窗口、输入、绘制
+  binview.zig      回收站视图
+  undo.zig         撤销 / 重做
   tabs.zig split.zig grid.zig preview.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig
 ```

@@ -1,0 +1,391 @@
+//! 回收站视图的数据：自己读各个盘的 `X:\$Recycle.Bin\<用户 SID>\`，不走 Shell 命名空间。
+//!
+//! 每个删除的项目在那里有一对文件（Vista 起的格式，后缀相同）：
+//!   * `$Rxxxxxx.ext`：项目本身（文件或整个文件夹，原样搬过来）；
+//!   * `$Ixxxxxx.ext`：记录原路径、大小、删除时间。布局（小端）：
+//!       0x00 u64 版本（1 = Vista～8.1，2 = Windows 10 起）
+//!       0x08 i64 原大小（字节；文件夹是整个文件夹的大小）
+//!       0x10 i64 删除时间（FILETIME）
+//!       v1：0x18 起 520 字节 UTF-16 原路径，不足补 0
+//!       v2：0x18 u32 原路径的字符数（含结尾 0），0x1C 起 UTF-16 原路径
+//!     参考 Autopsy ExtractRecycleBin.java（V1_FILE_NAME_OFFSET = 24、V2_FILE_NAME_OFFSET = 28、
+//!     长度 ×2 按 UTF-16 读）和 gamingwithevets 的 $I 文件说明。
+//!
+//! 比 Shell 快在哪（基准第 13 节对比 IShellFolder2 枚举回收站 + GetDetailsOf 取“原位置 / 删除日期”）：
+//!   目录用 NtQueryDirectoryFile 一次读一大块；`$I` 相对目录句柄打开、一次 ReadFile 读完；
+//!   项目多时多线程读。还原就是把 `$R` 改名回原路径、删掉 `$I`——和 Shell 的“还原”做的是同一件事。
+
+const std = @import("std");
+const windows = std.os.windows;
+const core = @import("core");
+const win32 = @import("win32.zig");
+const nt = @import("nt.zig");
+const dirscan = @import("dirscan.zig");
+const fastdelete = @import("fastdelete.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const Item = struct {
+    /// 原来的完整路径
+    original: []u16,
+    /// 回收站里的 `$R…`（完整 Win32 路径，以 0 结尾）
+    r_path: [:0]u16,
+    size: u64,
+    /// 删除时间（FILETIME 刻度）
+    deleted: i64,
+    attrs: windows.FILE.ATTRIBUTE,
+
+    /// `$R…` 所在的回收站文件夹（Win32 路径）
+    pub fn binDir(it: Item) []const u16 {
+        return it.r_path[0 .. std.mem.lastIndexOfScalar(u16, it.r_path, '\\') orelse 0];
+    }
+    /// `$R…` 的名字
+    pub fn rName(it: Item) []const u16 {
+        const s = std.mem.lastIndexOfScalar(u16, it.r_path, '\\') orelse return it.r_path;
+        return it.r_path[s + 1 ..];
+    }
+};
+
+/// 条目里的字符串由 `item_alloc` 分配（读 `$I` 的线程也要分配，必须线程安全）。
+pub const item_alloc = std.heap.smp_allocator;
+
+pub fn freeItem(it: Item) void {
+    item_alloc.free(it.original);
+    item_alloc.free(it.r_path);
+}
+
+pub fn freeItems(gpa: Allocator, items: *std.ArrayList(Item)) void {
+    for (items.items) |it| freeItem(it);
+    items.deinit(gpa);
+}
+
+// ---------------------------------------------------------------- 当前用户的 SID
+
+extern "advapi32" fn OpenProcessToken(windows.HANDLE, u32, *windows.HANDLE) callconv(.winapi) win32.BOOL;
+extern "advapi32" fn GetTokenInformation(windows.HANDLE, u32, ?*anyopaque, u32, *u32) callconv(.winapi) win32.BOOL;
+extern "advapi32" fn ConvertSidToStringSidW(*anyopaque, *?[*:0]u16) callconv(.winapi) win32.BOOL;
+extern "kernel32" fn LocalFree(?*anyopaque) callconv(.winapi) ?*anyopaque;
+const TOKEN_QUERY = 0x0008; // winnt.h
+const TokenUser = 1; // TOKEN_INFORMATION_CLASS
+
+/// "S-1-5-21-…"，写进 `buf`。
+pub fn userSid(buf: []u16) ?[]u16 {
+    var tok: windows.HANDLE = undefined;
+    if (!OpenProcessToken(win32.GetCurrentProcess(), TOKEN_QUERY, &tok).toBool()) return null;
+    defer windows.CloseHandle(tok);
+    // TOKEN_USER { SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; } } 后面跟着 SID 本身
+    var info: [256]u8 align(8) = undefined;
+    var len: u32 = 0;
+    if (!GetTokenInformation(tok, TokenUser, &info, info.len, &len).toBool()) return null;
+    const sid: *anyopaque = @as(*const *anyopaque, @ptrCast(&info)).*;
+    var str: ?[*:0]u16 = null;
+    if (!ConvertSidToStringSidW(sid, &str).toBool()) return null;
+    defer _ = LocalFree(str);
+    const s = std.mem.sliceTo(str.?, 0);
+    if (s.len > buf.len) return null;
+    @memcpy(buf[0..s.len], s);
+    return buf[0..s.len];
+}
+
+// ---------------------------------------------------------------- 读取
+
+/// 有回收站的盘：本地固定盘和可移动盘（U 盘也有自己的 $Recycle.Bin）。
+fn binDrives() u32 {
+    var mask = win32.GetLogicalDrives();
+    var out: u32 = 0;
+    var i: u5 = 0;
+    while (mask != 0) : ({
+        mask >>= 1;
+        i += 1;
+    }) {
+        if (mask & 1 == 0) continue;
+        const root = [4:0]u16{ 'A' + @as(u16, i), ':', '\\', 0 };
+        const t = win32.GetDriveTypeW(&root);
+        if (t == win32.DRIVE_FIXED or t == win32.DRIVE_REMOVABLE) out |= @as(u32, 1) << i;
+    }
+    return out;
+}
+
+const Pending = struct {
+    bin: []const u16, // Win32 路径 X:\$Recycle.Bin\SID（指向 bins 里的字符串）
+    dir: windows.HANDLE,
+    i_name: []u16,
+    r_name: []u16,
+    attrs: windows.FILE.ATTRIBUTE,
+    out: ?Item = null,
+};
+
+/// 读出所有盘上当前用户回收站里的项目，追加到 `out`。
+pub fn list(gpa: Allocator, out: *std.ArrayList(Item)) !void {
+    var sid_buf: [192]u16 = undefined;
+    const sid = userSid(&sid_buf) orelse return error.NoSid;
+
+    var bins: std.ArrayList([]u16) = .empty;
+    defer {
+        for (bins.items) |b| gpa.free(b);
+        bins.deinit(gpa);
+    }
+    var dirs: std.ArrayList(windows.HANDLE) = .empty;
+    defer {
+        for (dirs.items) |h| nt.close(h);
+        dirs.deinit(gpa);
+    }
+    var pending: std.ArrayList(Pending) = .empty;
+    defer {
+        for (pending.items) |p| {
+            gpa.free(p.i_name);
+            gpa.free(p.r_name);
+            if (p.out) |it| freeItem(it);
+        }
+        pending.deinit(gpa);
+    }
+
+    const raw = try gpa.alignedAlloc(u8, .@"8", dirscan.buffer_size);
+    defer gpa.free(raw);
+    const buf: *align(8) [dirscan.buffer_size]u8 = raw[0..dirscan.buffer_size];
+    const never: std.atomic.Value(u32) = .init(0);
+
+    const mask = binDrives();
+    var d: u5 = 0;
+    while (true) : (d += 1) {
+        if (mask & (@as(u32, 1) << d) != 0) {
+            try scanDrive(gpa, 'A' + @as(u16, d), sid, buf, &never, &bins, &dirs, &pending);
+        }
+        if (d == 25) break;
+    }
+
+    readAll(pending.items);
+    try out.ensureUnusedCapacity(gpa, pending.items.len);
+    for (pending.items) |*p| if (p.out) |it| {
+        out.appendAssumeCapacity(it);
+        p.out = null;
+    };
+}
+
+fn scanDrive(
+    gpa: Allocator,
+    letter: u16,
+    sid: []const u16,
+    buf: *align(8) [dirscan.buffer_size]u8,
+    never: *const std.atomic.Value(u32),
+    bins: *std.ArrayList([]u16),
+    dirs: *std.ArrayList(windows.HANDLE),
+    pending: *std.ArrayList(Pending),
+) !void {
+    const mid = std.unicode.utf8ToUtf16LeStringLiteral(":\\$Recycle.Bin\\");
+    const bin = try gpa.alloc(u16, 1 + mid.len + sid.len);
+    bin[0] = letter;
+    @memcpy(bin[1..][0..mid.len], mid);
+    @memcpy(bin[1 + mid.len ..], sid);
+    bins.append(gpa, bin) catch |e| {
+        gpa.free(bin);
+        return e;
+    };
+
+    var nt_buf: [600]u16 = undefined;
+    const nt_path = core.path.toNt(&nt_buf, bin) catch return;
+    const dir = switch (nt.open(null, nt_path, .{ .SPECIFIC = .{ .FILE_DIRECTORY = .{ .LIST = true, .TRAVERSE = true } } }, .OPEN, .{ .dir = true }, .{})) {
+        .ok => |h| h,
+        .err => return, // 这个盘还没有回收站文件夹（从没删过东西）
+    };
+    dirs.append(gpa, dir) catch |e| {
+        nt.close(dir);
+        return e;
+    };
+
+    var entries: core.entries.List = .{};
+    defer entries.deinit(gpa);
+    dirscan.scan(gpa, nt_path, &entries, buf, .{ .current = never, .mine = 0 }) catch return;
+
+    // 先把 $R 按后缀记下来（属性），再给每个 $I 配对
+    var r_attrs: std.StringHashMapUnmanaged(windows.FILE.ATTRIBUTE) = .empty;
+    defer r_attrs.deinit(gpa);
+    const attrs = entries.items.items(.attrs);
+    for (0..entries.len()) |i| {
+        const n = entries.name(@intCast(i));
+        if (n.len > 2 and n[0] == '$' and n[1] == 'R') try r_attrs.put(gpa, std.mem.sliceAsBytes(n[2..]), attrs[i]);
+    }
+    for (0..entries.len()) |i| {
+        const n = entries.name(@intCast(i));
+        if (n.len <= 2 or n[0] != '$' or n[1] != 'I') continue;
+        const a = r_attrs.get(std.mem.sliceAsBytes(n[2..])) orelse continue; // 没有对应的 $R：Shell 也不显示
+        const i_name = try gpa.dupe(u16, n);
+        errdefer gpa.free(i_name);
+        const r_name = try gpa.dupe(u16, n);
+        errdefer gpa.free(r_name);
+        r_name[1] = 'R';
+        try pending.append(gpa, .{ .bin = bin, .dir = dir, .i_name = i_name, .r_name = r_name, .attrs = a });
+    }
+}
+
+/// 多线程读 `$I`：少的时候在调用线程上读。
+fn readAll(items: []Pending) void {
+    const per_thread = 256;
+    const n_threads = @min(8, (items.len + per_thread - 1) / per_thread);
+    if (n_threads <= 1) return readRange(items);
+    var threads: [8]?std.Thread = @splat(null);
+    const chunk = (items.len + n_threads - 1) / n_threads;
+    for (1..n_threads) |t| {
+        const lo = @min(items.len, t * chunk);
+        const hi = @min(items.len, lo + chunk);
+        threads[t] = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, readRange, .{items[lo..hi]}) catch null;
+        if (threads[t] == null) readRange(items[lo..hi]);
+    }
+    readRange(items[0..@min(items.len, chunk)]);
+    for (threads) |t| if (t) |th| th.join();
+}
+
+fn readRange(items: []Pending) void {
+    // v2 的路径最长 32767 个字符
+    var data: [28 + 32768 * 2]u8 align(8) = undefined;
+    for (items) |*p| p.out = readOne(p, &data) catch null;
+}
+
+fn readOne(p: *Pending, data: []align(8) u8) !?Item {
+    const h = switch (nt.open(p.dir, p.i_name, .{ .GENERIC = .{ .READ = true } }, .OPEN, .{ .non_dir = true }, .{})) {
+        .ok => |h| h,
+        .err => return null,
+    };
+    defer nt.close(h);
+    var got: u32 = 0;
+    if (!win32.ReadFile(h, data.ptr, @intCast(data.len), &got, null).toBool()) return null;
+    const bytes = data[0..got];
+    if (bytes.len < 24) return null;
+    const version = std.mem.readInt(u64, bytes[0..8], .little);
+    const size = std.mem.readInt(u64, bytes[8..16], .little);
+    const deleted = std.mem.readInt(i64, bytes[16..24], .little);
+    var name: []align(1) const u16 = undefined;
+    if (version == 1) {
+        const raw = bytes[24..@min(bytes.len, 24 + 520)];
+        name = std.mem.bytesAsSlice(u16, raw[0 .. raw.len & ~@as(usize, 1)]);
+    } else {
+        if (bytes.len < 28) return null;
+        const chars = std.mem.readInt(u32, bytes[24..28], .little);
+        const end = @min(bytes.len, 28 + @as(usize, chars) * 2);
+        name = std.mem.bytesAsSlice(u16, bytes[28 .. 28 + ((end - 28) & ~@as(usize, 1))]);
+    }
+    // 截到第一个 0
+    var len: usize = 0;
+    while (len < name.len and name[len] != 0) len += 1;
+    if (len == 0) return null;
+
+    const original = try item_alloc.alloc(u16, len);
+    errdefer item_alloc.free(original);
+    for (original, name[0..len]) |*o, c| o.* = c;
+    const r_path = try item_alloc.allocSentinel(u16, p.bin.len + 1 + p.r_name.len, 0);
+    @memcpy(r_path[0..p.bin.len], p.bin);
+    r_path[p.bin.len] = '\\';
+    @memcpy(r_path[p.bin.len + 1 ..], p.r_name);
+    return .{ .original = original, .r_path = r_path, .size = size, .deleted = deleted, .attrs = p.attrs };
+}
+
+// ---------------------------------------------------------------- 还原 / 永久删除
+
+extern "shell32" fn SHChangeNotify(i32, u32, ?*const anyopaque, ?*const anyopaque) callconv(.winapi) void;
+// shlobj.h
+const SHCNE_CREATE = 0x00000002;
+const SHCNE_DELETE = 0x00000004;
+const SHCNE_MKDIR = 0x00000008;
+const SHCNE_RMDIR = 0x00000010;
+const SHCNF_PATHW = 0x0005;
+
+fn notify(event: i32, path: [*:0]const u16) void {
+    SHChangeNotify(event, SHCNF_PATHW, path, null);
+}
+
+/// `$R…` 对应的 `$I…`（同一个文件夹、同一个后缀）。
+fn infoPath(buf: []u16, r_path: []const u16) ?[:0]u16 {
+    if (r_path.len + 1 > buf.len) return null;
+    const s = std.mem.lastIndexOfScalar(u16, r_path, '\\') orelse return null;
+    @memcpy(buf[0..r_path.len], r_path);
+    buf[s + 2] = 'I';
+    buf[r_path.len] = 0;
+    return buf[0..r_path.len :0];
+}
+
+/// 一层层建好 `dir`（已存在的跳过）。
+fn ensureDir(dir: []const u16) void {
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    if (dir.len >= buf.len) return;
+    @memcpy(buf[0..dir.len], dir);
+    buf[dir.len] = 0;
+    if (win32.GetFileAttributesW(buf[0..dir.len :0]) != win32.INVALID_FILE_ATTRIBUTES) return;
+    if (core.path.parent(dir)) |up| ensureDir(up);
+    if (win32.CreateDirectoryW(buf[0..dir.len :0], null).toBool()) notify(SHCNE_MKDIR, buf[0..dir.len :0]);
+}
+
+pub const RestoreResult = struct { restored: usize = 0, conflicts: usize = 0, failed: usize = 0 };
+
+/// 把条目搬回原处（原文件夹没了就重建），删掉配对的 `$I`。原处已经有同名的东西就不动（计入 conflicts）。
+pub fn restore(items: []const Item) RestoreResult {
+    var r: RestoreResult = .{};
+    var obuf: [core.path.max_len + 1]u16 = undefined;
+    var ibuf: [core.path.max_len + 1]u16 = undefined;
+    for (items) |it| {
+        if (it.original.len >= obuf.len) {
+            r.failed += 1;
+            continue;
+        }
+        @memcpy(obuf[0..it.original.len], it.original);
+        obuf[it.original.len] = 0;
+        const orig = obuf[0..it.original.len :0];
+        if (win32.GetFileAttributesW(orig) != win32.INVALID_FILE_ATTRIBUTES) {
+            r.conflicts += 1;
+            continue;
+        }
+        if (core.path.parent(it.original)) |up| ensureDir(up);
+        // 同一个卷（每个盘有自己的回收站），只是改名，不复制
+        if (!win32.MoveFileExW(it.r_path, orig, 0).toBool()) {
+            r.failed += 1;
+            continue;
+        }
+        if (infoPath(&ibuf, it.r_path)) |ip| _ = win32.DeleteFileW(ip);
+        const dir = it.attrs.DIRECTORY;
+        notify(if (dir) SHCNE_RMDIR else SHCNE_DELETE, it.r_path);
+        notify(if (dir) SHCNE_MKDIR else SHCNE_CREATE, orig);
+        r.restored += 1;
+    }
+    return r;
+}
+
+/// 永久删除条目（`$R` 连同里面的一切，以及 `$I`）。按回收站文件夹分组，每组交给 fastdelete 并行删。
+pub fn destroy(gpa: Allocator, items: []const Item, stats: *fastdelete.Stats) !void {
+    var done = try std.DynamicBitSetUnmanaged.initEmpty(gpa, items.len);
+    defer done.deinit(gpa);
+    var names: std.ArrayList([]const u16) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    var nt_buf: [600]u16 = undefined;
+    for (items, 0..) |first, i| {
+        if (done.isSet(i)) continue;
+        const bin = first.binDir();
+        for (names.items) |n| gpa.free(n);
+        names.clearRetainingCapacity();
+        for (items[i..], i..) |it, j| {
+            if (done.isSet(j) or !std.mem.eql(u16, it.binDir(), bin)) continue;
+            done.set(j);
+            const r = try gpa.dupe(u16, it.rName());
+            names.append(gpa, r) catch |e| {
+                gpa.free(r);
+                return e;
+            };
+            const inf = try gpa.dupe(u16, it.rName());
+            inf[1] = 'I';
+            names.append(gpa, inf) catch |e| {
+                gpa.free(inf);
+                return e;
+            };
+        }
+        const container = core.path.toNt(&nt_buf, bin) catch continue;
+        fastdelete.deleteItems(gpa, container, names.items, .{}, stats) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.OpenContainerFailed => {
+                _ = stats.failed.fetchAdd(names.items.len / 2, .monotonic);
+                continue;
+            },
+        };
+    }
+    for (items) |it| notify(if (it.attrs.DIRECTORY) SHCNE_RMDIR else SHCNE_DELETE, it.r_path);
+}

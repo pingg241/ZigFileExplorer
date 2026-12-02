@@ -13,6 +13,7 @@ const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const search = @import("../platform/win/search.zig");
 const App = @import("App.zig");
+const binview = @import("binview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -95,7 +96,7 @@ pub fn hitTest(self: *const App, x: f32, y: f32) ?App.Hit {
 
 /// 进入搜索框输入（Ctrl+F / Ctrl+E / F3 / 点击）。
 pub fn beginEdit(self: *App) void {
-    if (self.path.items.len == 0) return self.setNotice("请先打开一个文件夹再搜索", .{}, false);
+    if (self.path.items.len == 0 or binview.active(self)) return self.setNotice("请先打开一个文件夹再搜索", .{}, false);
     if (self.edit) |e| {
         if (self.edit_kind == .search) {
             _ = win32.SetFocus(e);
