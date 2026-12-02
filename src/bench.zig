@@ -112,6 +112,7 @@ pub fn main(init: std.process.Init) !void {
     try benchShares(gpa);
     try benchTar(gpa, base_z);
     try benchSeven(gpa, base_z);
+    try benchXz(gpa);
 }
 
 fn windowsBuild() u32 {
@@ -3124,5 +3125,69 @@ fn benchSeven(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         try out.print("| 7-Zip 自己的 7z.exe x（默认多线程）{s} | {d:.0} ms | {d} | {d} |\n", .{ if (code != 0) "（报错）" else "", ms, counts[2].files, counts[2].bytes });
     }
     try out.print("\n检查：解出的文件数和字节数{s}。\n", .{if (counts[0].files == counts[2].files and counts[0].bytes == counts[2].bytes and counts[1].files == counts[0].files) "和 7-Zip 一致" else "和 7-Zip 不一致"});
+    try out.flush();
+}
+
+/// 第 22 节：解开 .tar.xz 的压缩层，自写 xz 解码（多块并行）对比 Zig 标准库 std.compress.xz。
+fn benchXz(gpa: std.mem.Allocator) !void {
+    try out.print("\n### 22. xz 解压：自写解码器 vs Zig 标准库\n\n", .{});
+    var envbuf: [1024]u16 = undefined;
+    const n = GetEnvironmentVariableW(L("ZFE_BENCH_TXZ"), &envbuf, envbuf.len);
+    if (n == 0 or n >= envbuf.len) {
+        try out.print("（跳过：没有设置 ZFE_BENCH_TXZ）\n", .{});
+        return;
+    }
+    envbuf[n] = 0;
+    const h = win32.CreateFileW(envbuf[0..n :0], win32.GENERIC_READ, 1, null, win32.OPEN_EXISTING, win32.FILE_FLAG_SEQUENTIAL_SCAN, null);
+    if (h == win32.INVALID_HANDLE_VALUE) return error.OpenFailed;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    {
+        defer _ = windows.CloseHandle(h);
+        var buf: [1 << 16]u8 = undefined;
+        while (true) {
+            var got: u32 = 0;
+            if (!win32.ReadFile(h, &buf, buf.len, &got, null).toBool()) return error.ReadFailed;
+            if (got == 0) break;
+            try bytes.appendSlice(gpa, buf[0..got]);
+        }
+    }
+    const cpus = @min(16, std.Thread.getCpuCount() catch 4);
+    const limit: usize = 4 << 30;
+    var want_len: usize = 0;
+    var want_hash: u64 = 0;
+    {
+        var in: std.Io.Reader = .fixed(bytes.items);
+        var d = try std.compress.xz.Decompress.init(&in, gpa, &.{});
+        defer d.deinit();
+        const ref = try d.reader.allocRemaining(gpa, .limited(limit));
+        defer gpa.free(ref);
+        want_len = ref.len;
+        want_hash = std.hash.Wyhash.hash(0, ref);
+    }
+    try out.print("压缩 {d} 字节，解开后 {d} 字节（7-Zip 多线程打包，xz 分成多个块）。\n\n| 解开整个 xz | 耗时 | 结果 |\n|---|---:|---|\n", .{ bytes.items.len, want_len });
+    const Variant = struct { name: []const u8, threads: usize };
+    const variants = [_]Variant{
+        .{ .name = "**zfe：自写 xz / LZMA2，块并行**", .threads = cpus },
+        .{ .name = "zfe：自写，单线程", .threads = 1 },
+        .{ .name = "Zig 标准库 std.compress.xz", .threads = 0 },
+    };
+    for (variants) |v| {
+        var best: f64 = std.math.inf(f64);
+        var same = true;
+        for (0..3) |_| {
+            const t0 = qpc();
+            const got = if (v.threads == 0) blk: {
+                var in: std.Io.Reader = .fixed(bytes.items);
+                var d = try std.compress.xz.Decompress.init(&in, gpa, &.{});
+                defer d.deinit();
+                break :blk try d.reader.allocRemaining(gpa, .limited(limit));
+            } else try core.xz.decompress(gpa, gpa, bytes.items, limit, v.threads);
+            best = @min(best, msSince(t0));
+            same = same and got.len == want_len and std.hash.Wyhash.hash(0, got) == want_hash;
+            gpa.free(got);
+        }
+        try out.print("| {s} | {d:.1} ms | {s} |\n", .{ v.name, best, if (same) "和标准库一致" else "**不一致**" });
+    }
     try out.flush();
 }

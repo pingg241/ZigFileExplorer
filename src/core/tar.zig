@@ -1,12 +1,14 @@
 //! tar 包（.tar，以及 gzip / xz / zstd 压缩的 .tar.gz、.tgz、.tar.xz、.txz、.tar.zst、.tzst）当文件夹用。
 //! Windows 11 的资源管理器也能打开这些（23H2 起，靠 libarchive）。
 //!
-//! 压缩的先用 Zig 标准库的解压器（std.compress.flate / xz / zstd）整个解到内存，之后和 .tar 一样：
+//! 压缩的先整个解到内存：xz 用自己的解码器（xz.zig，多块并行），它不认的过滤器再退回标准库；
+//! gzip / zstd 用 Zig 标准库（std.compress.flate / zstd）。之后和 .tar 一样：
 //! 条目头交给 std.tar.Iterator 解析（ustar、GNU 长名字、PAX 路径都认），记下每个文件的数据在解开后的
 //! 字节里的偏移，打开、解压都直接从那里切片，不用再走一遍流（所以解压文件也能多线程）。
 
 const std = @import("std");
 const zip = @import("zip.zig");
+const xz = @import("xz.zig");
 
 pub const Kind = enum { plain, gzip, xz, zstd };
 
@@ -23,7 +25,8 @@ pub fn detect(bytes: []const u8) ?Kind {
 pub const DecompressError = error{ OutOfMemory, TooBig, BadData };
 
 /// 解开整个压缩流（`limit` 字节封顶，超过返回 TooBig）。返回的内存用 `gpa` 释放。
-pub fn decompress(gpa: std.mem.Allocator, kind: Kind, bytes: []const u8, limit: usize) DecompressError![]u8 {
+/// `threads`：xz 多块（或 LZMA2 内有字典重置点）时最多用几个线程。
+pub fn decompress(gpa: std.mem.Allocator, kind: Kind, bytes: []const u8, limit: usize, threads: usize) DecompressError![]u8 {
     var in: std.Io.Reader = .fixed(bytes);
     return switch (kind) {
         .plain => unreachable,
@@ -34,6 +37,14 @@ pub fn decompress(gpa: std.mem.Allocator, kind: Kind, bytes: []const u8, limit: 
             break :blk readAll(gpa, &d.reader, limit);
         },
         .xz => blk: {
+            if (xz.decompress(gpa, gpa, bytes, limit, threads)) |out| {
+                break :blk out;
+            } else |e| switch (e) {
+                error.Unsupported => {},
+                error.OutOfMemory => return error.OutOfMemory,
+                error.TooBig => return error.TooBig,
+                error.BadData => return error.BadData,
+            }
             var d = std.compress.xz.Decompress.init(&in, gpa, &.{}) catch return error.BadData;
             defer d.deinit();
             break :blk readAll(gpa, &d.reader, limit);
@@ -175,9 +186,16 @@ test "gzip tar" {
     try c.finish();
     const gz = aw.written();
     try t.expectEqual(Kind.gzip, detect(gz).?);
-    const out = try decompress(gpa, .gzip, gz, 1 << 20);
+    const out = try decompress(gpa, .gzip, gz, 1 << 20, 1);
     defer gpa.free(out);
     try t.expectEqualSlices(u8, raw, out);
-    try t.expectError(error.TooBig, decompress(gpa, .gzip, gz, 100));
+    try t.expectError(error.TooBig, decompress(gpa, .gzip, gz, 100, 1));
     try t.expect(detect("not a tar") == null);
+}
+
+test "xz 走自己的解码器" {
+    const gpa = std.testing.allocator;
+    const out = try decompress(gpa, .xz, @embedFile("testdata/plain.xz"), 1 << 30, 4);
+    defer gpa.free(out);
+    try std.testing.expectEqualSlices(u8, @embedFile("testdata/lzma_plain.bin"), out);
 }

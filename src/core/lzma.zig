@@ -320,16 +320,106 @@ pub fn lzma2DictSize(prop: u8) Error!u32 {
 
 /// 7z 的 LZMA2（方法 21）和 xz 用的 LZMA2 流：解到 `out`，必须正好填满。
 pub fn decodeLzma2(gpa: std.mem.Allocator, dict_prop: u8, in: []const u8, out: []u8) Error!void {
+    return decodeLzma2Threads(gpa, dict_prop, in, out, 1);
+}
+
+/// 同上，最多用 `threads` 个线程。LZMA2 流里每个“重置字典”的块（控制字节 1 或 0xE0 以上）开始的一段
+/// 和前面完全无关（7-Zip 多线程压缩时每个线程的块就是这样开头的），所以先只扫一遍块头（跳过数据），
+/// 在这些地方切开，各段并行解到输出的不同位置。
+pub fn decodeLzma2Threads(gpa: std.mem.Allocator, dict_prop: u8, in: []const u8, out: []u8, threads: usize) Error!void {
+    const dict_size = try lzma2DictSize(dict_prop);
+    if (threads > 1) {
+        var segs: std.ArrayList(Segment) = .empty;
+        defer segs.deinit(gpa);
+        try scanSegments(gpa, in, out.len, &segs);
+        if (segs.items.len > 1) {
+            var ctx: ParCtx = .{ .gpa = gpa, .dict_size = dict_size, .in = in, .out = out, .segs = segs.items };
+            const n = @min(threads, segs.items.len, 64);
+            var pool: [64]std.Thread = undefined;
+            var spawned: usize = 0;
+            while (spawned + 1 < n) : (spawned += 1) {
+                pool[spawned] = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, ParCtx.worker, .{&ctx}) catch break;
+            }
+            ctx.worker();
+            for (pool[0..spawned]) |th| th.join();
+            if (ctx.failed.load(.monotonic)) return if (ctx.oom.load(.monotonic)) error.OutOfMemory else error.BadData;
+            return;
+        }
+    }
+    const used = try decodeChunks(gpa, dict_size, in, out, true);
+    _ = used;
+}
+
+const Segment = struct { in_off: usize, out_off: usize };
+
+/// 扫块头：记下每个重置字典的块的位置；最后补一个结尾（in.len、out_len）。
+fn scanSegments(gpa: std.mem.Allocator, in: []const u8, out_len: usize, segs: *std.ArrayList(Segment)) Error!void {
+    var i: usize = 0;
+    var pos: usize = 0;
+    while (true) {
+        if (i >= in.len) return error.BadData;
+        const c = in[i];
+        if (c == 0) break;
+        if (c == 1 or c >= 0xE0) try segs.append(gpa, .{ .in_off = i, .out_off = pos });
+        if (segs.items.len == 0) return error.BadData;
+        if (c < 0x80) {
+            if (c > 2 or in.len - i < 3) return error.BadData;
+            const n = @as(usize, std.mem.readInt(u16, in[i + 1 ..][0..2], .big)) + 1;
+            i += 3 + n;
+            pos += n;
+            continue;
+        }
+        if (in.len - i < 5) return error.BadData;
+        pos += ((@as(usize, c) & 0x1F) << 16) + std.mem.readInt(u16, in[i + 1 ..][0..2], .big) + 1;
+        i += 5 + @as(usize, std.mem.readInt(u16, in[i + 3 ..][0..2], .big)) + 1 + @intFromBool(c >= 0xC0);
+    }
+    if (pos != out_len or i > in.len) return error.BadData;
+    try segs.append(gpa, .{ .in_off = i, .out_off = pos });
+}
+
+const ParCtx = struct {
+    gpa: std.mem.Allocator,
+    dict_size: u32,
+    in: []const u8,
+    out: []u8,
+    /// 最后一个是结尾
+    segs: []const Segment,
+    next: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+    oom: std.atomic.Value(bool) = .init(false),
+
+    fn worker(c: *ParCtx) void {
+        while (!c.failed.load(.monotonic)) {
+            const k = c.next.fetchAdd(1, .monotonic);
+            if (k + 1 >= c.segs.len) return;
+            const a = c.segs[k];
+            const b = c.segs[k + 1];
+            const last = k + 2 == c.segs.len;
+            const in = if (last) c.in[a.in_off..] else c.in[a.in_off..b.in_off]; // 最后一段带上结尾的 0
+            _ = decodeChunks(c.gpa, c.dict_size, in, c.out[a.out_off..b.out_off], last) catch |e| {
+                if (e == error.OutOfMemory) c.oom.store(true, .monotonic);
+                c.failed.store(true, .monotonic);
+                return;
+            };
+        }
+    }
+};
+
+/// 逐块解。`last` 时必须以控制字节 0 结束；否则一直解到 `in` 用完（并行时的一段）。返回用掉的输入字节数。
+fn decodeChunks(gpa: std.mem.Allocator, dict_size: u32, in: []const u8, out: []u8, last: bool) Error!usize {
     var d: Decoder = .{};
     defer d.deinit(gpa);
-    d.dict_size = try lzma2DictSize(dict_prop);
+    d.dict_size = dict_size;
     var i: usize = 0;
     var pos: usize = 0;
     var dict_start: usize = 0;
     var need_dict_reset = true;
     var need_props = true;
     while (true) {
-        if (i >= in.len) return error.BadData;
+        if (i >= in.len) {
+            if (last) return error.BadData;
+            break;
+        }
         const c = in[i];
         i += 1;
         if (c == 0) break;
@@ -369,6 +459,7 @@ pub fn decodeLzma2(gpa: std.mem.Allocator, dict_prop: u8, in: []const u8, out: [
         i += packed_size;
     }
     if (pos != out.len) return error.BadData;
+    return i;
 }
 
 // ---------------------------------------------------------------- tests
@@ -401,6 +492,25 @@ test "lzma1 matches liblzma" {
     // .lzma 文件：5 字节属性 + 8 字节大小 + 数据
     const alone = @embedFile("testdata/lzma1.lzma");
     try decodeLzma(gpa, alone[0..5], alone[13..], out);
+    try t.expectEqualSlices(u8, want, out);
+}
+
+test "lzma2 parallel segments" {
+    const gpa = t.allocator;
+    const want = try expected(gpa);
+    defer gpa.free(want);
+    const out = try gpa.alloc(u8, want.len);
+    defer gpa.free(out);
+    // 4 段，各自重置字典（7-Zip 多线程压缩的样子）
+    try decodeLzma2Threads(gpa, 16, @embedFile("testdata/lzma2_mt.bin"), out, 4);
+    try t.expectEqualSlices(u8, want, out);
+    var segs: std.ArrayList(Segment) = .empty;
+    defer segs.deinit(gpa);
+    try scanSegments(gpa, @embedFile("testdata/lzma2_mt.bin"), want.len, &segs);
+    try t.expectEqual(@as(usize, 5), segs.items.len);
+    // 单线程也一样
+    @memset(out, 0);
+    try decodeLzma2Threads(gpa, 16, @embedFile("testdata/lzma2_mt.bin"), out, 1);
     try t.expectEqualSlices(u8, want, out);
 }
 

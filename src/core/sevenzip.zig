@@ -406,7 +406,7 @@ pub fn open(gpa: std.mem.Allocator, bytes: []const u8) Error!Db {
         const f = s.folders[0];
         if (f.unpackSize() > max_header) return error.TooBig;
         const out = try a.alloc(u8, @intCast(f.unpackSize()));
-        try unpackFolder(gpa, bytes, s.packs, f, out);
+        try unpackFolder(gpa, bytes, s.packs, f, out, 1);
         hdr = out;
         r = .{ .d = hdr };
         t = try r.byte();
@@ -532,16 +532,17 @@ pub fn open(gpa: std.mem.Allocator, bytes: []const u8) Error!Db {
 }
 
 /// 把文件夹 `f` 整个解到 `out`（长度必须是 f.unpackSize()），校验文件夹的 CRC（有的话）。
-pub fn unpackFolder(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pack, f: Folder, out: []u8) Error!void {
+/// LZMA2 流里有多段各自重置字典的（7-Zip 多线程压缩的），用最多 `threads` 个线程并行解。
+pub fn unpackFolder(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pack, f: Folder, out: []u8, threads: usize) Error!void {
     if (out.len != f.unpackSize()) return error.BadArchive;
-    try decodeCoder(gpa, bytes, packs, f, f.main, out);
+    try decodeCoder(gpa, bytes, packs, f, f.main, out, threads);
     if (f.crc) |c| {
         if (std.hash.Crc32.hash(out) != c) return error.BadArchive;
     }
 }
 
 /// 编码器 `ci` 的输入流对应的数据：要么是另一个编码器的输出（递归解出来，放在临时内存），要么是打包流。
-fn decodeCoder(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pack, f: Folder, ci: u32, out: []u8) Error!void {
+fn decodeCoder(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pack, f: Folder, ci: u32, out: []u8, threads: usize) Error!void {
     const c = f.coders[ci];
     if (c.num_in != 1) return error.Unsupported; // BCJ2 之类多输入的
     var in_index: u32 = 0;
@@ -554,7 +555,7 @@ fn decodeCoder(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pack, f
         const size = f.unpack_sizes[b[1]];
         if (size > std.math.maxInt(usize)) return error.TooBig;
         temp = try std.heap.page_allocator.alloc(u8, @intCast(size));
-        try decodeCoder(gpa, bytes, packs, f, b[1], temp.?);
+        try decodeCoder(gpa, bytes, packs, f, b[1], temp.?, threads);
         input = temp.?;
         break;
     } else {
@@ -572,7 +573,7 @@ fn decodeCoder(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pack, f
         },
         method.lzma2 => {
             if (c.props.len < 1) return error.BadArchive;
-            lzma.decodeLzma2(gpa, c.props[0], input, out) catch |e| return mapLzma(e);
+            lzma.decodeLzma2Threads(gpa, c.props[0], input, out, threads) catch |e| return mapLzma(e);
         },
         method.lzma1 => lzma.decodeLzma(gpa, c.props, input, out) catch |e| return mapLzma(e),
         method.deflate => {
@@ -705,7 +706,7 @@ test "7z archive" {
             const fo = db.folders[f.folder.?];
             const out = try gpa.alloc(u8, @intCast(fo.unpackSize()));
             defer gpa.free(out);
-            try unpackFolder(gpa, bytes, db.packs, fo, out);
+            try unpackFolder(gpa, bytes, db.packs, fo, out, 2);
             try testing.expectEqualStrings("hello", out[@intCast(f.off)..][0..5]);
             try testing.expectEqual(std.hash.Crc32.hash("hello"), f.crc.?);
             found += 1;
@@ -716,7 +717,7 @@ test "7z archive" {
             const fo = db.folders[f.folder.?];
             const out = try gpa.alloc(u8, @intCast(fo.unpackSize()));
             defer gpa.free(out);
-            try unpackFolder(gpa, bytes, db.packs, fo, out);
+            try unpackFolder(gpa, bytes, db.packs, fo, out, 2);
             try testing.expectEqualSlices(u8, @embedFile("testdata/lzma_plain.bin"), out[@intCast(f.off)..][0..@intCast(f.size)]);
             found += 1;
         } else if (std.mem.eql(u8, name, "\u{6587}\u{4ef6}.txt")) {

@@ -130,7 +130,7 @@ pub const Archive = struct {
         } else {
             const kind = core.tar.detect(mapped) orelse return error.NotArchive;
             if (kind != .plain) {
-                unpacked = core.tar.decompress(std.heap.page_allocator, kind, mapped, max_unpacked) catch |e| return switch (e) {
+                unpacked = core.tar.decompress(std.heap.page_allocator, kind, mapped, max_unpacked, std.Thread.getCpuCount() catch 1) catch |e| return switch (e) {
                     error.OutOfMemory => error.OutOfMemory,
                     error.TooBig => error.ArchiveTooBig,
                     error.BadData => error.BadArchive,
@@ -359,7 +359,7 @@ fn extractSeven(gpa: Allocator, a: *const Archive, files: []usize, strip: []cons
             }
             end += 1;
         }
-        var dctx: DecodeCtx = .{ .gpa = gpa, .a = a, .folders = batch.items, .bufs = bufs };
+        var dctx: DecodeCtx = .{ .gpa = gpa, .a = a, .folders = batch.items, .bufs = bufs, .threads_each = @max(1, threads / batch.items.len) };
         runPool(threads, batch.items.len, DecodeCtx.worker, &dctx);
         defer for (batch.items) |f| if (bufs[f]) |b| {
             std.heap.page_allocator.free(b);
@@ -377,6 +377,8 @@ const DecodeCtx = struct {
     a: *const Archive,
     folders: []const u32,
     bufs: []?[]u8,
+    /// 每个文件夹内部再用几个线程（LZMA2 分段并行）
+    threads_each: usize,
     next: std.atomic.Value(usize) = .init(0),
     /// 第一个错误（@intFromError，0 = 没有）
     err: std.atomic.Value(@Int(.unsigned, @bitSizeOf(anyerror))) = .init(0),
@@ -389,7 +391,7 @@ const DecodeCtx = struct {
             const fi = c.folders[k];
             const f = db.folders[fi];
             const buf = std.heap.page_allocator.alloc(u8, @intCast(f.unpackSize())) catch |e| return c.fail(e);
-            core.sevenzip.unpackFolder(c.gpa, c.a.mapped, db.packs, f, buf) catch |e| {
+            core.sevenzip.unpackFolder(c.gpa, c.a.mapped, db.packs, f, buf, c.threads_each) catch |e| {
                 std.heap.page_allocator.free(buf);
                 return c.fail(switch (e) {
                     error.Unsupported => error.UnsupportedArchive,

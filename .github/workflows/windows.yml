@@ -60,6 +60,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "7z.exe 打包失败" }
           "ZFE_BENCH_7Z=$sz" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "7z：$((Get-Item $sz).Length) 字节"
+          # 基准第 22 节：同一批文件先打成 tar，再用 7-Zip 多线程压成 xz（多个块）
+          $tar = Join-Path $env:RUNNER_TEMP 'zfe-bench.tar'
+          $txz = "$tar.xz"
+          & "$env:SystemRoot\System32\tar.exe" -cf $tar -C $src . 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe 打包失败" }
+          & "C:\Program Files\7-Zip\7z.exe" a -bso0 -bsp0 -txz -mmt=4 $txz $tar
+          if ($LASTEXITCODE -ne 0) { throw "7z.exe 压 xz 失败" }
+          "ZFE_BENCH_TXZ=$txz" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "tar.xz：$((Get-Item $txz).Length) 字节"
           # 基准第 19 节：建一个普通共享，和 Shell 比的是同一批共享
           New-SmbShare -Name zfebench -Path $src -ReadAccess Everyone | Out-Null
 
