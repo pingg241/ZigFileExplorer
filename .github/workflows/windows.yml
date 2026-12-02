@@ -1005,17 +1005,19 @@ jobs:
 
             # 主文件夹的“收藏”（Windows 11 文件右键“添加到收藏夹”，动词 pintohomefile）：
             # 收藏一个文件，F5 刷新主文件夹，在“收藏”那组选中它按 Delete，应该只从收藏夹中删除（文件还在）。
-            # 是不是收藏看文件自己的右键菜单里是“添加到收藏夹”还是“从收藏夹中删除”。
+            # 是不是收藏看快速访问命名空间里有没有它、且 System.Home.IsPinned 为真（同一个文件作为“最近使用”
+            # 也会在那儿，IsPinned 为假）；文件自己的右键菜单收藏以后还是“添加到收藏夹”，靠不住（上次 CI 的诊断）。
             $favFile = Join-Path $root 'fav-probe.txt'
             Set-Content -Path $favFile -Value 'fav'
             function FavVerbs { (@($qaShell.Namespace($root).ParseName('fav-probe.txt').Verbs()) | ForEach-Object { $_.Name }) -join ' | ' }
+            function FavPinned { @($qaShell.Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | Where-Object { -not $_.IsFolder -and ($_.Path -ieq $favFile -or $_.Path -ieq (Get-Item $favFile).FullName) -and $_.ExtendedProperty('System.Home.IsPinned') -eq $true }).Count }
             $qaShell.Namespace($root).ParseName('fav-probe.txt').InvokeVerb('pintohomefile')
-            for ($i = 0; $i -lt 20; $i++) { if ((FavVerbs) -like '*Remove from*Favorites*') { break }; Start-Sleep -Milliseconds 250 }
+            for ($i = 0; $i -lt 20; $i++) { if ((FavPinned) -gt 0) { break }; Start-Sleep -Milliseconds 250 }
             "诊断：收藏后 fav-probe.txt 的动词：" + (FavVerbs)
             foreach ($it in @($qaShell.Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items())) {
               if (-not $it.IsFolder -and $it.Name -like 'fav-probe*') { "诊断：快速访问里：Path=$($it.Path) Home.IsPinned=$($it.ExtendedProperty('System.Home.IsPinned'))" }
             }
-            if ((FavVerbs) -like '*Remove from*Favorites*') {
+            if ((FavPinned) -gt 0) {
               Start-Sleep -Milliseconds 2500
               [System.Windows.Forms.SendKeys]::SendWait('{F5}')
               Start-Sleep -Milliseconds 2500
@@ -1023,7 +1025,7 @@ jobs:
               Snap "e2e-home-favorites"
               [System.Windows.Forms.SendKeys]::SendWait('{DELETE}')
               $gone = $false
-              for ($i = 0; $i -lt 20; $i++) { if ((FavVerbs) -notlike '*Remove from*Favorites*') { $gone = $true; break }; Start-Sleep -Milliseconds 250 }
+              for ($i = 0; $i -lt 20; $i++) { if ((FavPinned) -eq 0) { $gone = $true; break }; Start-Sleep -Milliseconds 250 }
               if (-not $gone) { Snap "e2e-fail"; throw "主文件夹「收藏」里按 Delete 没有从收藏夹中删除（可能没认出它是收藏）" }
               if (-not (Test-Path $favFile)) { throw "主文件夹「收藏」里按 Delete 把文件本身删了" }
               "✓ 主文件夹：收藏的文件列在「收藏」组，Delete 只从收藏夹中删除"
@@ -1726,7 +1728,10 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait('y')
           WaitFor { -not (Test-Path (Join-Path $libDir 'renamed.txt')) } '库里 Shift+Delete 永久删除'
           if (-not (Test-Path (Join-Path $libDir 'inlib.txt'))) { Snap "e2e-fail"; throw "库里永久删除时连别的文件也删了" }
-          # “库”这一层：命令面板“新建库”，起名 zfe-made；Shell 自己也要认得它；再改名、删到回收站
+          # “库”这一层：命令面板“新建库”，起名 zfe-made；Shell 自己也要认得它；再改名、删到回收站。
+          # 永久删除的确认框关掉以后前台窗口不一定回到 zfe（上次 CI 按键没进 zfe），先把它叫到前台
+          [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+          Start-Sleep -Milliseconds 300
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
           Start-Sleep -Milliseconds 500
           [System.Windows.Forms.SendKeys]::SendWait('new library')
@@ -1735,6 +1740,9 @@ jobs:
           Start-Sleep -Milliseconds 1500
           [System.Windows.Forms.SendKeys]::SendWait('zfe-made{ENTER}')
           $madeLib = Join-Path $libsDir 'zfe-made.library-ms'
+          Start-Sleep -Milliseconds 800
+          $p.Refresh()
+          "诊断：新建库以后窗口标题「$($p.MainWindowTitle)」，库文件夹里：" + ((Get-ChildItem $libsDir -Filter '*.library-ms' | ForEach-Object { $_.Name }) -join ' | ')
           WaitFor { Test-Path $madeLib } '命令面板新建库并改名为 zfe-made'
           Snap "e2e-library-new"
           $shellLibs = @((New-Object -ComObject Shell.Application).Namespace('shell:Libraries').Items() | ForEach-Object { $_.Name })
