@@ -222,14 +222,20 @@ jobs:
           if (Test-Path bench.md) { $files += 'bench.md' }
           Compress-Archive -Path $files -DestinationPath $zip -Force
           $run = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # 先用 git 把标签推上去，再对这个已有的标签建 Release。直接让 Release 按提交号建标签时，如果那个提交
+          # 没有分支或标签指着（跑的时候分支又推了新提交）且改过工作流文件，GITHUB_TOKEN 会被拒（403）：
+          # https://github.blog/changelog/2023-11-02-github-actions-enforcing-workflow-scope-when-creating-a-release
+          git tag $tag '${{ github.sha }}'
+          git push origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw "推送标签 $tag 失败" }
           if ($env:JOB_STATUS -eq 'success') {
             $title = "zfe $tag（$short，测试全部通过）"
             $notes = "提交 ${{ github.sha }} 的 ReleaseFast 构建，单元测试、基准和端到端测试全部通过。`n`nCI 运行：$run"
-            gh release create $tag $zip --target '${{ github.sha }}' --title $title --notes $notes
+            gh release create $tag $zip --verify-tag --title $title --notes $notes
           } else {
             $title = "zfe $tag（$short，测试未全部通过）"
             $notes = "提交 ${{ github.sha }} 的 ReleaseFast 构建。这次 CI 有测试没过，所以标成预发布，失败的是哪一项见 CI 运行的日志。`n`nCI 运行：$run"
-            gh release create $tag $zip --target '${{ github.sha }}' --title $title --notes $notes --prerelease
+            gh release create $tag $zip --verify-tag --title $title --notes $notes --prerelease
           }
           if ($LASTEXITCODE -ne 0) { throw "发布到 GitHub Releases 失败" }
           "已发布 $tag"

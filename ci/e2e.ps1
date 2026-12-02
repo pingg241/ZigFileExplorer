@@ -1827,8 +1827,9 @@ try {
 # 从资源管理器那边读回来（LaunchTo 注册表值、Shell.Application.GetSetting），最后改回去
 [System.Windows.Forms.SendKeys]::SendWait('^l')
 Start-Sleep -Milliseconds 300
-[System.Windows.Forms.SendKeys]::SendWait("$root{ENTER}")
-Start-Sleep -Milliseconds 1000
+# SendKeys 里 ~ 是回车：短路径（RUNNER~1）要转义，不然根本跳不过去（上次 CI 停在“网络”，标题切换前后都一样）
+[System.Windows.Forms.SendKeys]::SendWait(($root -replace '~', '{~}') + '{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*zfe-e2e*' } '文件夹选项之前先回到 zfe-e2e 文件夹'
 $advKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
 $shellOpt = New-Object -ComObject Shell.Application
 $p.Refresh(); $titleBefore = $p.MainWindowTitle
