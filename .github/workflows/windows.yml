@@ -803,6 +803,64 @@ jobs:
           if ((Compare-Object $sel $want) -ne $null) { Snap "e2e-fail"; throw "框选结果不对" }
           if (-not $p.HasExited) { "✓ 鼠标框选（从空白处拖出矩形选中碰到的行）" } else { throw "zfe 退出了" }
 
+          # 标签页拆出 / 并入：Ctrl+T 开第二个标签页进 tear-me，把它拖出标签栏松开 → 新窗口打开 tear-me，
+          # 原窗口回到 band；再把新窗口唯一的标签页拖到原窗口上松开 → 原窗口多一个 tear-me 标签页，新窗口关掉
+          $tearDir = New-Item -ItemType Directory -Force (Join-Path $root 'tear-me')
+          [System.Windows.Forms.SendKeys]::SendWait('^t')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($tearDir.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 800
+          Add-Type -Namespace Zfe -Name Win -MemberDefinition @'
+          public struct R { public int Left; public int Top; public int Right; public int Bottom; }
+          [DllImport("user32.dll")] public static extern bool GetClientRect(System.IntPtr hwnd, out R rc);
+          '@
+          $rc = New-Object Zfe.Win+R
+          [Zfe.Win]::GetClientRect($hwnd, [ref]$rc) | Out-Null
+          # 标签宽（DIP）= clamp((客户区宽 - 6 - 36 - 140) / 2, 72, 240)，第 2 个标签从 6 + 宽 开始
+          $tabW = [Math]::Max(72, [Math]::Min(240, (($rc.Right / $scale) - 182) / 2))
+          $xTab = [int]($origin.X + (6 + $tabW + 40) * $scale)
+          $yTab = [int]($origin.Y + 22 * $scale)
+          $others = @(Get-Process zfe -ErrorAction SilentlyContinue | ForEach-Object Id)
+          MoveTo $xTab $yTab
+          [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+          Start-Sleep -Milliseconds 100
+          for ($i = 1; $i -le 10; $i++) { MoveTo $xTab ([int]($yTab + 360 * $scale * $i / 10)) }
+          Start-Sleep -Milliseconds 300
+          Snap "e2e-tab-tear"
+          [Zfe.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+          $q = $null
+          for ($i = 0; $i -lt 40 -and -not $q; $i++) {
+            Start-Sleep -Milliseconds 250
+            $q = Get-Process zfe -ErrorAction SilentlyContinue | Where-Object { $others -notcontains $_.Id -and $_.MainWindowTitle -like '*tear-me' } | Select-Object -First 1
+          }
+          if (-not $q) { Snap "e2e-fail"; throw "把标签页拖出标签栏后没有出现打开 tear-me 的新窗口" }
+          $p.Refresh()
+          if ($p.MainWindowTitle -like '*tear-me') { Snap "e2e-fail"; throw "拆出后原窗口还停在 tear-me 标签页（$($p.MainWindowTitle)）" }
+          Start-Sleep -Milliseconds 800
+          Snap "e2e-tab-torn"
+          "✓ 标签页拖出标签栏 → 新窗口（$($q.MainWindowTitle)）"
+          $qo = New-Object Zfe.Mouse+P
+          [Zfe.Mouse]::ClientToScreen($q.MainWindowHandle, [ref]$qo) | Out-Null
+          $xQ = [int]($qo.X + (6 + 60) * $scale)
+          $yQ = [int]($qo.Y + 22 * $scale)
+          # 放在原窗口导航窗格上（新窗口在松开的位置偏右下，挡不到这里）
+          $xA = [int]($origin.X + 100 * $scale)
+          $yA = [int]($origin.Y + 200 * $scale)
+          MoveTo $xQ $yQ
+          [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+          Start-Sleep -Milliseconds 100
+          for ($i = 1; $i -le 10; $i++) { MoveTo ([int]($xQ + ($xA - $xQ) * $i / 10)) ([int]($yQ + ($yA - $yQ) * $i / 10)) }
+          Start-Sleep -Milliseconds 300
+          [Zfe.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+          if (-not $q.WaitForExit(5000)) { Snap "e2e-fail"; throw "把新窗口唯一的标签页拖进原窗口后，新窗口没关" }
+          WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*tear-me' } '标签页拖进另一个窗口（并入成新标签页，原窗口只剩它时关窗口）'
+          Snap "e2e-tab-merged"
+          [System.Windows.Forms.SendKeys]::SendWait('^w')
+          Start-Sleep -Milliseconds 500
+          if (-not $p.HasExited) { "✓ 标签页拆出 / 并入窗口" } else { throw "zfe 退出了" }
+
           # 快速访问：进一个空文件夹，命令面板“固定到快速访问”（拼音首字母 gddksfw），用 Shell 的快速访问文件夹核对；
           # 再“从快速访问取消固定”（cksfwqxgd）。服务器版 Windows 上快速访问可能不可用，这时只记警告。
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')

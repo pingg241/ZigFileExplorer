@@ -713,3 +713,14 @@ pub extern "user32" fn GetMenuStringW(HMENU, u32, [*]u16, i32, u32) callconv(.wi
 pub const MF_POPUP = 0x0010;
 pub const MF_BYPOSITION = 0x0400;
 pub const MFT_RADIOCHECK = 0x0200;
+
+// 拖标签页到另一个窗口（winuser.h）
+pub const WM_COPYDATA = 0x004A;
+pub const SMTO_ABORTIFHUNG = 0x0002;
+pub const GA_ROOT = 2;
+pub const COPYDATASTRUCT = extern struct { dwData: usize, cbData: u32, lpData: ?*const anyopaque };
+pub extern "user32" fn WindowFromPoint(POINT) callconv(.winapi) ?HWND;
+pub extern "user32" fn GetAncestor(HWND, u32) callconv(.winapi) ?HWND;
+pub extern "user32" fn GetClassNameW(HWND, [*]u16, i32) callconv(.winapi) i32;
+pub extern "user32" fn SendMessageTimeoutW(HWND, u32, WPARAM, LPARAM, u32, u32, ?*usize) callconv(.winapi) LRESULT;
+pub extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) BOOL;

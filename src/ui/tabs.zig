@@ -334,17 +334,63 @@ pub fn tearing(self: *const App, y: f32) bool {
     return y > height + tear_dist or y < -tear_dist;
 }
 
-/// 松开鼠标时：拖出来了就在新窗口里打开这个标签页的文件夹，再关掉它。返回 true 表示拆了。
+/// 松开鼠标时：松在另一个 zfe 窗口上就把这个标签页交给那个窗口（它在新标签页里打开），
+/// 否则拖出了标签栏就在新窗口里打开；两种情况都关掉原来的标签页（只剩一个标签页时就关窗口）。
+/// 返回 true 表示拆了。
 pub fn dropOut(self: *App, y: f32) bool {
     const i = self.tabs.drag orelse return false;
-    if (!tearing(self, y)) return false;
     const p = self.gpa.dupe(u16, tabPath(self, i)) catch return false;
     defer self.gpa.free(p);
+    if (otherWindowAtCursor(self)) |w| if (handOver(w, p)) {
+        close(self, i);
+        return true;
+    };
+    if (!tearing(self, y)) return false;
     // 新窗口的标题栏放在松开的地方（左上角往左上挪一点，鼠标大致落在标签栏上）
     var pt: win32.POINT = .{ .x = @intFromFloat((self.mouse_x - 60) * self.dpi / 96), .y = @intFromFloat((y - 16) * self.dpi / 96) };
     _ = win32.ClientToScreen(self.hwnd, &pt);
     self.newWindowPos(p, pt);
     close(self, i);
+    return true;
+}
+
+/// WM_COPYDATA 的 dwData：“把这个文件夹开成标签页”（"zfet"）
+pub const copydata_tab: usize = 0x7A666574;
+
+/// 鼠标下面是不是另一个 zfe 窗口（按窗口类名认）。
+fn otherWindowAtCursor(self: *const App) ?win32.HWND {
+    var pt: win32.POINT = undefined;
+    if (!win32.GetCursorPos(&pt).toBool()) return null;
+    const under = win32.WindowFromPoint(pt) orelse return null;
+    const top = win32.GetAncestor(under, win32.GA_ROOT) orelse return null;
+    if (top == self.hwnd) return null;
+    var cls: [32]u16 = undefined;
+    const n = win32.GetClassNameW(top, &cls, cls.len);
+    if (n <= 0 or !std.mem.eql(u16, cls[0..@intCast(n)], App.class_name)) return null;
+    return top;
+}
+
+/// 用 WM_COPYDATA 把路径交给窗口 `w`；对方收下了返回 true。
+fn handOver(w: win32.HWND, path: []const u16) bool {
+    const cd: win32.COPYDATASTRUCT = .{ .dwData = copydata_tab, .cbData = @intCast(path.len * 2), .lpData = path.ptr };
+    var result: usize = 0;
+    if (win32.SendMessageTimeoutW(w, win32.WM_COPYDATA, 0, @bitCast(@intFromPtr(&cd)), win32.SMTO_ABORTIFHUNG, 3000, &result) == 0) return false;
+    if (result != 1) return false;
+    _ = win32.SetForegroundWindow(w);
+    return true;
+}
+
+/// 收到别的 zfe 窗口交过来的标签页（WM_COPYDATA）：在新标签页里打开。认得返回 true。
+pub fn onCopyData(self: *App, cd: *const win32.COPYDATASTRUCT) bool {
+    if (cd.dwData != copydata_tab) return false;
+    if (cd.cbData == 0 or cd.cbData % 2 != 0 or cd.cbData > 32767 * 2) return false;
+    const src = cd.lpData orelse return false;
+    const bytes: [*]const u8 = @ptrCast(src);
+    const path = self.gpa.alloc(u16, cd.cbData / 2) catch return false;
+    defer self.gpa.free(path);
+    @memcpy(std.mem.sliceAsBytes(path), bytes[0..cd.cbData]);
+    if (std.mem.indexOfScalar(u16, path, 0) != null) return false;
+    open(self, path);
     return true;
 }
 

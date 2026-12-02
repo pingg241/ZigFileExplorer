@@ -92,6 +92,8 @@ pub const btn_size: f32 = 32;
 const btn_gap: f32 = 4;
 const btn_x0: f32 = 8;
 const btn_y: f32 = tabs_h + (toolbar_h - btn_size) / 2;
+/// 窗口类名（别的 zfe 窗口按它认出来，拖标签页过去时用）
+pub const class_name = L("ZigFileExplorer");
 pub const corner: f32 = 4;
 /// 平滑滚动的时间常数（秒）：大约 3 倍时间常数后到位。
 const scroll_tau: f32 = 0.06;
@@ -351,7 +353,6 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     try self.tabs.init(gpa);
 
     const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null) orelse return error.NoModule);
-    const class_name = L("ZigFileExplorer");
     const wc: win32.WNDCLASSEXW = .{
         .style = win32.CS_HREDRAW | win32.CS_VREDRAW | win32.CS_DBLCLKS,
         .lpfnWndProc = wndProc,
@@ -3575,6 +3576,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             infotip.hide(self);
             self.onRightDown(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
             return 0;
+        },
+        win32.WM_COPYDATA => {
+            const cd: *const win32.COPYDATASTRUCT = @ptrFromInt(@as(usize, @bitCast(lp)));
+            return @intFromBool(tabs_mod.onCopyData(self, cd));
         },
         win32.WM_RBUTTONUP => {
             // 右键按下时为了拖动抓了鼠标；没拖起来就松开了，放掉鼠标，交给 DefWindowProc 发 WM_CONTEXTMENU
