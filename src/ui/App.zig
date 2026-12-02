@@ -56,6 +56,7 @@ const columns_mod = @import("columns.zig");
 const cloudview = @import("cloudview.zig");
 const recentview = @import("recentview.zig");
 const libview = @import("libview.zig");
+const searchsuggest = @import("searchsuggest.zig");
 const networkview = @import("networkview.zig");
 const history = @import("history.zig");
 const libraries = @import("../platform/win/libraries.zig");
@@ -236,6 +237,8 @@ edit_kind: EditKind = .rename,
 prop_editing: ?detailspane.Editing = null,
 dp_hits: detailspane.Hits = .{},
 palette: palette_mod.State = .{},
+/// 搜索框下面的历史 / 建议
+suggest: searchsuggest.State = .{},
 /// 地址栏面包屑（见 address.zig），换目录时重建
 crumbs: std.ArrayList(addressbar.Crumb) = .empty,
 /// 正在显示子文件夹菜单的那一段（菜单弹出期间保持高亮）
@@ -1538,6 +1541,7 @@ pub fn toDip(self: *const App, px: anytype) f32 {
 }
 
 fn onMouseMove(self: *App, x: f32, y: f32) void {
+    searchsuggest.onMouseMove(self, x, y);
     if (!self.mouse_in) {
         // 要收到 WM_MOUSELEAVE 必须每次进入时重新登记
         var tme: win32.TRACKMOUSEEVENT = .{ .dwFlags = win32.TME_LEAVE, .hwndTrack = self.hwnd };
@@ -1623,6 +1627,7 @@ fn dragThumbTo(self: *App, thumb_top: f32) void {
 
 fn onMouseDown(self: *App, x: f32, y: f32) void {
     if (palette_mod.onMouseDown(self, x, y)) return;
+    if (searchsuggest.onMouseDown(self, x, y)) return;
     if (transfer.onMouseDown(self, x, y)) return;
     self.endRename(true); // 点到编辑框外面 = 提交（资源管理器的行为）
     self.mouse_x = x;
@@ -2850,6 +2855,7 @@ fn editProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) call
         win32.WM_GETDLGCODE => return win32.DLGC_WANTALLKEYS,
         win32.WM_KEYDOWN => switch (wp) {
             win32.VK_RETURN => {
+                if (self.edit_kind == .search) searchsuggest.pickSelected(self);
                 _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.enter), 0);
                 return 0;
             },
@@ -2857,7 +2863,14 @@ fn editProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) call
                 _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.cancel), 0);
                 return 0;
             },
-            win32.VK_UP, win32.VK_DOWN, win32.VK_PRIOR, win32.VK_NEXT => if (self.edit_kind == .palette) {
+            win32.VK_UP, win32.VK_DOWN => if (self.edit_kind == .search) {
+                if (searchsuggest.move(self, if (wp == win32.VK_UP) -1 else 1)) return 0;
+            } else if (self.edit_kind == .palette) {
+                palette_mod.move(self, if (wp == win32.VK_UP) -1 else 1);
+                return 0;
+            },
+            win32.VK_DELETE => if (self.edit_kind == .search and searchsuggest.deleteSelected(self)) return 0,
+            win32.VK_PRIOR, win32.VK_NEXT => if (self.edit_kind == .palette) {
                 palette_mod.move(self, switch (wp) {
                     win32.VK_UP => -1,
                     win32.VK_DOWN => 1,
@@ -3303,6 +3316,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .compress_tar => zipview.compressSelection(self, .tar),
         .compress_tar_gz => zipview.compressSelection(self, .tar_gz),
         .compress_7z => zipview.compressSelection(self, .sevenz),
+        .clear_search_history => searchsuggest.clearAll(self),
         .new_library => {
             if (!libview.active(self) or libview.inLibrary(self)) try self.navigate(libview.root, .push);
             libview.newLibrary(self);
@@ -3891,6 +3905,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             // 还在跑的复制 / 删除：线程发完成消息失败后自己释放
             transfer.deinit(self);
             self.props.deinit(self.gpa);
+            self.suggest.deinit(self.gpa);
             self.col_filter.deinit(self.gpa);
             if (self.xfer.job) |j| j.destroy(); // 冲突对话框还开着：没开始，直接释放
             self.xfer.job = null;
@@ -4119,6 +4134,7 @@ fn paint(self: *App) void {
     preview_mod.paint(self, p);
     self.paintStatus(p);
     palette_mod.paint(self, p);
+    searchsuggest.paint(self, p);
     transfer.paint(self, p);
     infotip.paint(self, p);
     tabs_mod.paintTear(self, p);

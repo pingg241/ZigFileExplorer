@@ -36,7 +36,7 @@
 | 后退 / 前进按钮的历史下拉列表 | ✅ | 按钮上点右键，和资源管理器一样一步跳到列表里的任一位置 |
 | 压缩包当文件夹浏览（zip / 7z / tar / tar.gz / tar.xz / tar.zst） | ✅ | 比资源管理器多 7z 的 BCJ2、ARM64 等；gzip / deflate、xz、LZMA 是自写解码器，zstd 用标准库 |
 | 搜索框（当前文件夹递归、属性筛选、内容搜索） | ✅ | 另有拼音搜索、整卷 MFT 索引 |
-| 搜索历史、搜索建议 | ⬜ | |
+| 搜索历史、搜索建议 | ✅ | 点进搜索框就列出最近搜过的（zfe 自己的历史存在 HKCU\Software\zfe，资源管理器的 WordWheelQuery 只读合并进来），边打字边筛；打到一半的筛选关键词给补全（`si` → `size:`、`kind:p` → `kind:picture`）；↑↓ 回车或点一下就搜，Delete 删一条；命令面板“清除搜索历史”连资源管理器的一起清（core/searchhist.zig、ui/searchsuggest.zig） |
 
 ## 标签页与窗口
 

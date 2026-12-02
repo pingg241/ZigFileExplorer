@@ -14,6 +14,7 @@ const d2d = @import("../platform/win/d2d.zig");
 const search = @import("../platform/win/search.zig");
 const App = @import("App.zig");
 const binview = @import("binview.zig");
+const searchsuggest = @import("searchsuggest.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -108,12 +109,18 @@ pub fn beginEdit(self: *App) void {
     const edit = self.createEdit(self.search.query.items, editRect(rect(self)), 1024, false) orelse return;
     self.edit_kind = .search;
     _ = win32.SendMessageW(edit, win32.EM_SETSEL, 0, -1);
+    searchsuggest.refresh(self, self.search.query.items);
     self.invalidate();
 }
 
 /// 编辑框内容变了（EN_CHANGE）：稍等一下再搜，连续输入时不会每个字都启动一次。
 pub fn onChange(self: *App) void {
     _ = win32.SetTimer(self.hwnd, timer_debounce, debounce_ms, null);
+    if (self.edit) |e| {
+        var buf: [1025]u16 = undefined;
+        const n: usize = @intCast(@max(0, win32.GetWindowTextW(e, &buf, buf.len)));
+        searchsuggest.refresh(self, buf[0..n]);
+    }
 }
 
 /// 防抖定时器到点：用编辑框里现在的文字搜索。
@@ -129,7 +136,9 @@ pub fn onDebounce(self: *App) void {
 /// 编辑框结束（回车 / Esc / 点到别处）。
 pub fn onEditEnd(self: *App, text: []const u16, cancel: bool) void {
     _ = win32.KillTimer(self.hwnd, timer_debounce);
+    searchsuggest.close(self);
     if (cancel) return clear(self);
+    if (trimmed(text).len > 0) searchsuggest.record(self, trimmed(text));
     apply(self, text);
 }
 

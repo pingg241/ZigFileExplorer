@@ -8,6 +8,7 @@ pub const format = @import("format.zig");
 pub const filetype = @import("filetype.zig");
 pub const search = @import("search.zig");
 pub const searchfilter = @import("searchfilter.zig");
+pub const searchhist = @import("searchhist.zig");
 pub const contentmatch = @import("contentmatch.zig");
 pub const groups = @import("groups.zig");
 pub const textsniff = @import("textsniff.zig");
@@ -39,6 +40,7 @@ test {
     _ = filetype;
     _ = search;
     _ = searchfilter;
+    _ = searchhist;
     _ = contentmatch;
     _ = groups;
     _ = textsniff;
