@@ -97,6 +97,7 @@ pub const Cmd = enum {
     compress_zip,
     compress_tar,
     compress_tar_gz,
+    compress_7z,
     pin_quick,
     unpin_quick,
 };
@@ -190,6 +191,7 @@ pub fn info(c: Cmd) Info {
         .compress_zip => .{ .label = L("压缩为 ZIP 文件"), .keys = L(""), .alias = L("compress zip archive send to compressed folder") },
         .compress_tar => .{ .label = L("压缩为 TAR 文件"), .keys = L(""), .alias = L("compress tar archive") },
         .compress_tar_gz => .{ .label = L("压缩为 TAR.GZ 文件"), .keys = L(""), .alias = L("compress tar gz tgz gzip archive") },
+        .compress_7z => .{ .label = L("压缩为 7z 文件"), .keys = L(""), .alias = L("compress 7z 7zip lzma archive") },
         .pin_quick => .{ .label = L("固定到快速访问"), .keys = L(""), .alias = L("pin to quick access home favorite bookmark") },
         .unpin_quick => .{ .label = L("从快速访问取消固定"), .keys = L(""), .alias = L("unpin from quick access home favorite bookmark") },
         .compare_panes => .{ .label = L("比较两栏"), .keys = L(""), .alias = L("compare folders diff sync") },

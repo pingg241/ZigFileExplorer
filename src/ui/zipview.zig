@@ -12,6 +12,7 @@ const win32 = @import("../platform/win/win32.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 const zipcreate = @import("../platform/win/zipcreate.zig");
 const tarcreate = @import("../platform/win/tarcreate.zig");
+const sevenzipcreate = @import("../platform/win/sevenzipcreate.zig");
 const App = @import("App.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -139,18 +140,20 @@ pub fn extractHere(self: *App, selection_only: bool) void {
     }
 }
 
-// ---- 压缩为 ZIP / TAR / TAR.GZ 文件
+// ---- 压缩为 ZIP / TAR / TAR.GZ / 7z 文件
 
 pub const NewKind = enum {
     zip,
     tar,
     tar_gz,
+    sevenz,
 
     fn ext(k: NewKind) []const u16 {
         return switch (k) {
             .zip => L(".zip"),
             .tar => L(".tar"),
             .tar_gz => L(".tar.gz"),
+            .sevenz => L(".7z"),
         };
     }
 };
@@ -178,6 +181,7 @@ const Job = struct {
             .zip => zipcreate.create(j.gpa, j.srcs, j.dest, .{ .threads = threads }, &j.stats),
             .tar => tarcreate.create(j.gpa, j.srcs, j.dest, .{ .format = .tar, .threads = threads }, &j.stats),
             .tar_gz => tarcreate.create(j.gpa, j.srcs, j.dest, .{ .format = .tar_gz, .threads = threads }, &j.stats),
+            .sevenz => sevenzipcreate.create(j.gpa, j.srcs, j.dest, .{ .threads = threads }, &j.stats),
         };
         r catch |e| {
             j.err = e;

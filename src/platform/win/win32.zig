@@ -276,6 +276,9 @@ pub const DWMWA_SYSTEMBACKDROP_TYPE = 38; // 22621+
 pub const DWMWCP_ROUND = 2;
 pub const DWMSBT_MAINWINDOW = 2; // Mica
 pub extern "dwmapi" fn DwmSetWindowAttribute(HWND, u32, *const anyopaque, u32) callconv(.winapi) HRESULT;
+pub extern "dwmapi" fn DwmGetWindowAttribute(HWND, u32, *anyopaque, u32) callconv(.winapi) HRESULT;
+/// dwmapi.h DWMWINDOWATTRIBUTE（从 1 数起第 14 个）：被隐藏（“cloaked”，比如后台的 UWP 窗口）时非 0
+pub const DWMWA_CLOAKED: u32 = 14;
 
 /// COLORREF 是 0x00BBGGRR。
 pub fn colorref(comptime rgb: u24) u32 {
@@ -721,6 +724,12 @@ pub const GA_ROOT = 2;
 pub const COPYDATASTRUCT = extern struct { dwData: usize, cbData: u32, lpData: ?*const anyopaque };
 pub extern "user32" fn WindowFromPoint(POINT) callconv(.winapi) ?HWND;
 pub extern "user32" fn GetAncestor(HWND, u32) callconv(.winapi) ?HWND;
+pub extern "user32" fn GetTopWindow(?HWND) callconv(.winapi) ?HWND;
+pub extern "user32" fn GetWindow(HWND, u32) callconv(.winapi) ?HWND;
+pub const GW_HWNDNEXT: u32 = 2; // winuser.h
+pub extern "user32" fn IsWindowVisible(HWND) callconv(.winapi) BOOL;
+pub extern "user32" fn IsIconic(HWND) callconv(.winapi) BOOL;
+pub extern "user32" fn GetWindowRect(HWND, *RECT) callconv(.winapi) BOOL;
 pub extern "user32" fn GetClassNameW(HWND, [*]u16, i32) callconv(.winapi) i32;
 pub extern "user32" fn SendMessageTimeoutW(HWND, u32, WPARAM, LPARAM, u32, u32, ?*usize) callconv(.winapi) LRESULT;
 pub extern "user32" fn SetForegroundWindow(HWND) callconv(.winapi) BOOL;

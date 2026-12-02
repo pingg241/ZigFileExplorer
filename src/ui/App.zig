@@ -3246,6 +3246,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .compress_zip => zipview.compressSelection(self, .zip),
         .compress_tar => zipview.compressSelection(self, .tar),
         .compress_tar_gz => zipview.compressSelection(self, .tar_gz),
+        .compress_7z => zipview.compressSelection(self, .sevenz),
         .pin_quick => quickpins.pin(self, true),
         .unpin_quick => quickpins.pin(self, false),
     }

@@ -32,6 +32,7 @@ const recyclebin = @import("platform/win/recyclebin.zig");
 const ziparchive = @import("platform/win/ziparchive.zig");
 const zipcreate = @import("platform/win/zipcreate.zig");
 const tarcreate = @import("platform/win/tarcreate.zig");
+const sevenzipcreate = @import("platform/win/sevenzipcreate.zig");
 const mediaprops = @import("platform/win/mediaprops.zig");
 const propgroups = @import("platform/win/propgroups.zig");
 const typename = @import("ui/typename.zig");
@@ -130,6 +131,7 @@ pub fn main(init: std.process.Init) !void {
     try benchNetwork();
     try benchTarCreate(gpa, base_z);
     try benchMediaProps(gpa, base_z);
+    try benchSevenCreate(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -4113,5 +4115,99 @@ fn benchMediaProps(gpa: std.mem.Allocator, base: [:0]const u16) !void {
             try out.print("。\n", .{});
         } else try out.print("\n系统没给时长定义分组档位：按时长分组时每个不同的时长一组。\n", .{});
     }
+    try out.flush();
+}
+
+// ============================================================================ 31. 新建 7z
+
+fn benchSevenCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
+    try out.print("\n### 31. 新建 7z（“压缩为 7z 文件”）\n\n", .{});
+    var src: PathBuf = .{};
+    _ = src.set(base);
+    src.push(L("zipsrc"));
+    if (win32.GetFileAttributesW(src.z()) == win32.INVALID_FILE_ATTRIBUTES) {
+        try out.print("（跳过：第 15 节的源文件夹不在了）\n", .{});
+        return;
+    }
+    const seven = L("C:\\Program Files\\7-Zip\\7z.exe");
+    const have7z = win32.GetFileAttributesW(seven) != win32.INVALID_FILE_ATTRIBUTES;
+    var src_count: TreeCount = .{};
+    countTree(gpa, src.slice(), &src_count);
+    const tops = [_][]const u16{src.slice()};
+    try out.print("源文件夹（和第 29 节同一个）：{d} 个文件，共 {d:.1} MiB。zfe 压的包用 7-Zip（7z.exe t 校验每个文件的 CRC，再 7z.exe x 解开数文件和字节）核对。\n\n", .{ src_count.files, @as(f64, @floatFromInt(src_count.bytes)) / (1024 * 1024) });
+    try out.print("| 做法 | 耗时 | 大小 | 7z t | 解开后文件 | 解开后字节 |\n|---|---:|---:|---|---:|---:|\n", .{});
+    try out.flush();
+
+    const cpus = @min(16, std.Thread.getCpuCount() catch 4);
+    const Variant = struct { name: []const u8, threads: usize, file: []const u16, check: []const u16 };
+    const variants = [_]Variant{
+        .{ .name = "**zfe 7z：分块并行 LZMA2（每 8 MiB 一块）**", .threads = cpus, .file = L("new-ours.7z"), .check = L("new-7z-x") },
+        .{ .name = "zfe 7z：单线程", .threads = 1, .file = L("new-ours1.7z"), .check = L("new-7z1-x") },
+    };
+    var ok_all = true;
+    for (variants) |v| {
+        var zp: PathBuf = .{};
+        _ = zp.set(base);
+        zp.push(v.file);
+        var st: sevenzipcreate.Stats = .{};
+        const t0 = qpc();
+        const res = sevenzipcreate.create(gpa, &tops, zp.z(), .{ .threads = v.threads }, &st);
+        const ms = msSince(t0);
+        var tc: TreeCount = .{};
+        var test_code: u32 = 999;
+        if (res) |_| {
+            if (have7z) {
+                var cmd: std.ArrayList(u16) = .empty;
+                defer cmd.deinit(gpa);
+                try cmd.appendSlice(gpa, L("\"C:\\Program Files\\7-Zip\\7z.exe\" t -bso0 -bsp0 \""));
+                try cmd.appendSlice(gpa, zp.slice());
+                try cmd.appendSlice(gpa, L("\""));
+                test_code = runCmd(cmd.items) catch 999;
+                var xp: PathBuf = .{};
+                _ = xp.set(base);
+                xp.push(v.check);
+                cmd.clearRetainingCapacity();
+                try cmd.appendSlice(gpa, L("\"C:\\Program Files\\7-Zip\\7z.exe\" x -bso0 -bsp0 -y \"-o"));
+                try cmd.appendSlice(gpa, xp.slice());
+                try cmd.appendSlice(gpa, L("\" \""));
+                try cmd.appendSlice(gpa, zp.slice());
+                try cmd.appendSlice(gpa, L("\""));
+                const code = runCmd(cmd.items) catch 999;
+                if (code != 0) try out.print("（7z.exe 解开 {s} 的退出码 {d}）\n", .{ v.name, code });
+                countTree(gpa, xp.slice(), &tc);
+            }
+        } else |e| try out.print("（{s} 失败：{t}）\n", .{ v.name, e });
+        if (test_code != 0 or tc.files != src_count.files or tc.bytes != src_count.bytes) ok_all = false;
+        try out.print("| {s}（{d} 线程） | {d:.0} ms | {d:.1} MiB | {s} | {d} | {d} |\n", .{ v.name, v.threads, ms, @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024), if (test_code == 0) "通过" else "**失败**", tc.files, tc.bytes });
+        try out.flush();
+    }
+    if (have7z) {
+        // 7-Zip 自己压同一个文件夹：最快（-mx1）和默认（-mx5），都是 LZMA2、多线程
+        const Sys = struct { name: []const u8, flags: []const u16, file: []const u16 };
+        const sys = [_]Sys{
+            .{ .name = "7-Zip 7z.exe a -mx1（最快）", .flags = L(" -mx1"), .file = L("new-7zip1.7z") },
+            .{ .name = "7-Zip 7z.exe a（默认 -mx5）", .flags = L(""), .file = L("new-7zip5.7z") },
+        };
+        for (sys) |v| {
+            var zp: PathBuf = .{};
+            _ = zp.set(base);
+            zp.push(v.file);
+            var cmd: std.ArrayList(u16) = .empty;
+            defer cmd.deinit(gpa);
+            try cmd.appendSlice(gpa, L("\"C:\\Program Files\\7-Zip\\7z.exe\" a -bso0 -bsp0"));
+            try cmd.appendSlice(gpa, v.flags);
+            try cmd.appendSlice(gpa, L(" \""));
+            try cmd.appendSlice(gpa, zp.slice());
+            try cmd.appendSlice(gpa, L("\" \""));
+            try cmd.appendSlice(gpa, src.slice());
+            try cmd.appendSlice(gpa, L("\""));
+            const t0 = qpc();
+            const code = runCmd(cmd.items) catch 999;
+            const ms = msSince(t0);
+            try out.print("| {s}{s} | {d:.0} ms | {d:.1} MiB | | | |\n", .{ v.name, if (code != 0) "（报错）" else "", ms, @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024) });
+            try out.flush();
+        }
+    } else try out.print("（这台机器上没有 7-Zip，没法核对和对比）\n", .{});
+    try out.print("\n检查：源 {d} 个文件 {d} 字节；zfe 压的 7z 用 7-Zip 校验、解开后{s}。\n", .{ src_count.files, src_count.bytes, if (ok_all) "文件数、字节数都一致" else "**不一致**" });
     try out.flush();
 }

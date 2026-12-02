@@ -127,7 +127,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库、详细信息窗格、网络
+      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库、详细信息窗格、网络
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -642,6 +642,31 @@ jobs:
           "TarReader 读到：$($names -join ', ')"
           if ($txt -ne 'hello zip') { Snap "e2e-fail"; throw "TarReader 在 pack.tar.gz 里没读到 pack/内层/说明.txt 或内容不对（$txt）" }
           if (-not $p.HasExited) { "✓ 压缩为 TAR.GZ 文件（tar.exe 能解开，.NET TarReader 读到的中文名和内容一致）" } else { throw "zfe 退出了" }
+
+          # 压缩为 7z 文件（命令面板 compress 7z）：自己写的 LZMA2 编码器，分块并行；用 7-Zip 校验（7z t）并解开核对中文名和内容
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 1200
+          SelectByName 'pack'
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('compress 7z')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          $new7z = Join-Path $root 'pack.7z'
+          WaitFor { (Test-Path $new7z) -and ((Get-Item $new7z).Length -gt 32) } '命令面板「压缩为 7z 文件」把 pack 文件夹压成 pack.7z'
+          Start-Sleep -Milliseconds 800
+          $o7 = & "C:\Program Files\7-Zip\7z.exe" t $new7z 2>&1
+          $c7 = $LASTEXITCODE
+          ($o7 | Select-Object -Last 6) -join ' / '
+          if ($c7 -ne 0) { Snap "e2e-fail"; throw "7z.exe t 校验 pack.7z 失败（退出码 $c7）" }
+          $schk = Join-Path $root '7zcheck'
+          & "C:\Program Files\7-Zip\7z.exe" x -bso0 -bsp0 -y "-o$schk" $new7z
+          if ($LASTEXITCODE -ne 0) { Snap "e2e-fail"; throw "7z.exe 解开 pack.7z 失败" }
+          if ((Get-Content (Join-Path $schk 'pack\内层\说明.txt')) -ne 'hello zip') { Snap "e2e-fail"; throw "7z.exe 从 pack.7z 解出的 pack\内层\说明.txt 不对" }
+          $a1 = @(Get-ChildItem -Recurse -File (Join-Path $root 'pack')).Count
+          $a2 = @(Get-ChildItem -Recurse -File (Join-Path $schk 'pack')).Count
+          if ($a1 -ne $a2) { Snap "e2e-fail"; throw "pack.7z 解开后文件数 $a2，原来 $a1" }
+          if (-not $p.HasExited) { "✓ 压缩为 7z 文件（7-Zip 校验通过，解开后中文名、内容、文件数一致）" } else { throw "zfe 退出了" }
 
           # 隐藏的项目：Ctrl+H 切换（和资源管理器共用设置）。用 Ctrl+A + Ctrl+Shift+C 复制路径看“选得到”哪些项：
           # 隐藏项不显示时也不能被全选到（否则会被一起删掉）

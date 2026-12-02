@@ -57,7 +57,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   几个单元并行解，支持 LZMA、LZMA2、Deflate、BCJ、BCJ2（-mx9 压 exe 时用的 4 流过滤器）、ARM64、Delta，校验每个文件的 CRC，基准第 21 节和 7-Zip 的 7z.exe 对比），
   双击文件解压到临时文件夹打开，右键“解压到…”/“全部解压”多线程解压到旁边的同名文件夹（基准第 14 节和系统的 zip 文件夹对比）；
   命令面板“压缩为 ZIP 文件”把选中项多线程 deflate 成一个 zip（UTF-8 文件名、保留修改时间，超过 4 GiB 自动用 ZIP64，基准第 15 节）；
-  “压缩为 TAR / TAR.GZ 文件”分段并行打包（tar.gz 每 1 MiB 一个 gzip 成员，中文名写进 PAX，系统的 tar.exe 能解开，基准第 29 节）
+  “压缩为 TAR / TAR.GZ 文件”分段并行打包（tar.gz 每 1 MiB 一个 gzip 成员，中文名写进 PAX，系统的 tar.exe 能解开，基准第 29 节）；
+  “压缩为 7z 文件”用自写的 LZMA2 编码器，每 8 MiB 一块各自重置字典、多线程并行压（7-Zip 能校验能解开，基准第 31 节和 7z.exe 对比）
 - **命令面板**（Ctrl+Shift+P）：所有命令都能搜，拼音首字母也行（`xjwjj` → 新建文件夹）；复制路径、在终端中打开
 - **删到回收站**：本地 NTFS 盘上自己写 `$I` 记录、把文件改名成 `$R`（和 Shell 在磁盘上做的完全一样，Shell 的回收站视图照常显示、能还原），
   比走 IFileOperation 快（基准第 13 节）；回收站设置成“直接删除”、超过容量、组策略、文件被占用等情况都交回 Shell 按它的规则处理
@@ -129,6 +130,8 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   xz.zig           xz：从尾部倒着读流和索引，块并行解（LZMA2 + BCJ / ARM64 / Delta），CRC64 用 slicing-by-8
   lzma.zig         LZMA / LZMA2 解码，整块解到一块内存（输出就是字典，匹配直接 memcpy），按字典重置点分段并行
   sevenzip.zig     7z：读头（含压缩的头）、子流和 CRC 对应、编码器链（BCJ、BCJ2、ARM64、Delta 过滤器）
+  lzmaenc.zig      LZMA2 编码：区间编码器、哈希链找匹配、xz 快速模式的选择规则，按块重置字典（能并行压也能并行解）
+  sevenzipwrite.zig 写 7z 的头和签名头
   pinyin.zig       拼音匹配；pinyin.bin 由 tools/gen_pinyin.py 从 pypinyin 的数据生成（MIT，见 THIRD_PARTY.md）
   textsniff.zig    文本编码判断（预览窗格）
   compare.zig      比较两个文件夹（双栏“比较两栏”）
@@ -146,6 +149,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
   ziparchive.zig   把 zip / tar 映射进内存当文件夹列、多线程解压
   zipcreate.zig    新建 zip：多个线程各自压缩，按预留的偏移直接写进同一个文件
   tarcreate.zig    新建 tar / tar.gz：按段并行拼出 tar 流，tar.gz 每段一个 gzip 成员按顺序写
+  sevenzipcreate.zig 新建 7z：文件内容接成一条流按块并行压 LZMA2，按顺序写、顺手算 CRC，最后写头
   foldersize.zig   文件夹大小：所有子文件夹的目录放进同一个任务栈多线程枚举，每个子文件夹算完就通知界面
   propgroups.zig   读系统属性 System.Size、System.Media.Duration 的分组档位（PSGetPropertyDescription）
   mediaprops.zig   属性列取值：尺寸、时长先自己读，其余走属性系统（IPropertyStore，基准第 30 节）

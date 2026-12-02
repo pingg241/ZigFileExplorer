@@ -368,13 +368,26 @@ pub const copydata_tab: usize = 0x7A666574;
 fn otherWindowAtCursor(self: *const App) ?win32.HWND {
     var pt: win32.POINT = undefined;
     if (!win32.GetCursorPos(&pt).toBool()) return null;
-    const under = win32.WindowFromPoint(pt) orelse return null;
-    const top = win32.GetAncestor(under, win32.GA_ROOT) orelse return null;
-    if (top == self.hwnd) return null;
-    var cls: [32]u16 = undefined;
-    const n = win32.GetClassNameW(top, &cls, cls.len);
-    if (n <= 0 or !std.mem.eql(u16, cls[0..@intCast(n)], App.class_name)) return null;
-    return top;
+    // 拖的时候自己的窗口可能正好盖在目标上面（新拆出来的窗口常常叠在原窗口上），WindowFromPoint 只会给自己；
+    // 所以按 Z 顺序从上往下找第一个包含光标的可见顶层窗口，跳过自己。它是别的程序的窗口就不算。
+    var w = win32.GetTopWindow(null);
+    var guard: usize = 0;
+    while (w) |h| : (w = win32.GetWindow(h, win32.GW_HWNDNEXT)) {
+        guard += 1;
+        if (guard > 4096) return null;
+        if (h == self.hwnd) continue;
+        if (!win32.IsWindowVisible(h).toBool() or win32.IsIconic(h).toBool()) continue;
+        var cloaked: u32 = 0;
+        if (win32.DwmGetWindowAttribute(h, win32.DWMWA_CLOAKED, &cloaked, 4) >= 0 and cloaked != 0) continue;
+        var r: win32.RECT = undefined;
+        if (!win32.GetWindowRect(h, &r).toBool()) continue;
+        if (pt.x < r.left or pt.x >= r.right or pt.y < r.top or pt.y >= r.bottom) continue;
+        var cls: [32]u16 = undefined;
+        const n = win32.GetClassNameW(h, &cls, cls.len);
+        if (n <= 0 or !std.mem.eql(u16, cls[0..@intCast(n)], App.class_name)) return null;
+        return h;
+    }
+    return null;
 }
 
 /// 用 WM_COPYDATA 把路径交给窗口 `w`；对方收下了返回 true。
