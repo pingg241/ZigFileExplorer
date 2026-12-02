@@ -22,42 +22,82 @@ pub const drop_w: f32 = 22;
 const glyph_chevron_down: u16 = 0xE70D;
 const glyph_filter: u16 = 0xE71C; // Segoe Fluent Icons / MDL2 的 Filter
 
-pub const State = struct {
-    key: Key = .none,
-    /// 勾上的组名（自己的内存）
+/// 按一列筛：这一列勾上的组名（自己的内存）。
+pub const Filter = struct {
+    key: Key,
     labels: std.ArrayList([]u16) = .empty,
 
+    fn deinit(f: *Filter, gpa: std.mem.Allocator) void {
+        for (f.labels.items) |l| gpa.free(l);
+        f.labels.deinit(gpa);
+    }
+
+    fn find(f: *const Filter, label: []const u16) ?usize {
+        for (f.labels.items, 0..) |l, i| if (std.mem.eql(u16, l, label)) return i;
+        return null;
+    }
+};
+
+/// 各列的筛选，按加上的先后排；几列同时筛时一项要每列都过才显示（和资源管理器一样叠加）。
+pub const State = struct {
+    filters: std.ArrayList(Filter) = .empty,
+
     pub fn active(s: *const State) bool {
-        return s.key != .none and s.labels.items.len > 0;
+        return s.filters.items.len > 0;
     }
 
     pub fn clear(s: *State, gpa: std.mem.Allocator) void {
-        for (s.labels.items) |l| gpa.free(l);
-        s.labels.clearRetainingCapacity();
-        s.key = .none;
+        for (s.filters.items) |*f| f.deinit(gpa);
+        s.filters.clearRetainingCapacity();
     }
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
         s.clear(gpa);
-        s.labels.deinit(gpa);
+        s.filters.deinit(gpa);
     }
 
-    fn find(s: *const State, label: []const u16) ?usize {
-        for (s.labels.items, 0..) |l, i| if (std.mem.eql(u16, l, label)) return i;
+    fn get(s: *const State, key: Key) ?*Filter {
+        for (s.filters.items) |*f| if (f.key == key) return f;
         return null;
     }
 
-    /// 勾上 / 取消一组；换了列就先清掉原来的。
+    /// 这一列筛着没有。
+    pub fn on(s: *const State, key: Key) bool {
+        return s.get(key) != null;
+    }
+
+    /// 勾上 / 取消一组；这一列没有勾上的了就不再按它筛。
     fn toggle(s: *State, gpa: std.mem.Allocator, key: Key, label: []const u16) void {
-        if (s.key != key) s.clear(gpa);
-        s.key = key;
-        if (s.find(label)) |i| {
-            gpa.free(s.labels.orderedRemove(i));
+        const f = s.get(key) orelse blk: {
+            s.filters.append(gpa, .{ .key = key }) catch return;
+            break :blk &s.filters.items[s.filters.items.len - 1];
+        };
+        if (f.find(label)) |i| {
+            gpa.free(f.labels.orderedRemove(i));
         } else {
             const d = gpa.dupe(u16, label) catch return;
-            s.labels.append(gpa, d) catch gpa.free(d);
+            f.labels.append(gpa, d) catch gpa.free(d);
         }
-        if (s.labels.items.len == 0) s.key = .none;
+        if (f.labels.items.len == 0) s.remove(gpa, key);
+    }
+
+    /// 不再按这一列筛。
+    fn remove(s: *State, gpa: std.mem.Allocator, key: Key) void {
+        for (s.filters.items, 0..) |*f, i| if (f.key == key) {
+            f.deinit(gpa);
+            _ = s.filters.orderedRemove(i);
+            return;
+        };
+    }
+
+    /// 状态栏用：筛着的列名，用“、”隔开（UTF-8）。
+    pub fn names(s: *const State, buf: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        for (s.filters.items, 0..) |f, i| {
+            if (i > 0) w.writeAll("、") catch break;
+            w.writeAll(f.key.label()) catch break;
+        }
+        return w.buffered();
     }
 };
 
@@ -95,7 +135,7 @@ pub fn dropHit(self: *const App, col: u8, x: f32, right: f32) bool {
 pub fn paintDrop(self: *App, p: App.Painter, col: u8, cell: d2d.RectF, hot_header: bool, hot_drop: bool) void {
     if (!allowed(self)) return;
     const key = keyOf(self, col) orelse return;
-    const on = self.col_filter.active() and self.col_filter.key == key;
+    const on = self.col_filter.on(key);
     if (!on and !hot_header and !hot_drop) return;
     const r: d2d.RectF = .{ .left = cell.right - drop_w, .top = cell.top, .right = cell.right, .bottom = cell.bottom };
     if (hot_drop) p.fillRound(r, App.corner, self.pal.hover);
@@ -119,41 +159,48 @@ fn allRows(self: *App) ?[]u32 {
     };
 }
 
-/// 排序之后、分组之前调：去掉没勾上的组里的项。
-pub fn apply(self: *App) void {
-    const s = &self.col_filter;
-    if (!s.active() or !allowed(self)) return;
-    const order = &self.list.order;
-    if (order.items.len == 0) return;
+/// 从 `rows` 里去掉没过筛选 `f` 的项；`unselect` 为 true 时被去掉的项同时取消选中。
+fn applyOne(self: *App, rows: *std.ArrayList(u32), f: *const Filter, unselect: bool) void {
+    if (rows.items.len == 0) return;
     const gpa = self.gpa;
-    const ranks = gpa.alloc(u16, order.items.len) catch return;
+    const ranks = gpa.alloc(u16, rows.items.len) catch return;
     defer gpa.free(ranks);
-    const n = groupview.rankItems(self, s.key, order.items, ranks) orelse return;
+    const n = groupview.rankItems(self, f.key, rows.items, ranks) orelse return;
     // 每个组号要不要：拿这一组里第一项取组名
     const keep = gpa.alloc(enum(u8) { unknown, yes, no }, n) catch return;
     defer gpa.free(keep);
     @memset(keep, .unknown);
     var buf: [40]u16 = undefined;
-    for (order.items, ranks) |idx, r| {
+    for (rows.items, ranks) |idx, r| {
         if (keep[r] != .unknown) continue;
-        keep[r] = if (s.find(groupview.rankLabel(self, s.key, r, idx, &buf)) != null) .yes else .no;
+        keep[r] = if (f.find(groupview.rankLabel(self, f.key, r, idx, &buf)) != null) .yes else .no;
     }
     var w: usize = 0;
-    for (order.items, ranks) |idx, r| {
+    for (rows.items, ranks) |idx, r| {
         if (keep[r] == .yes) {
-            order.items[w] = idx;
+            rows.items[w] = idx;
             w += 1;
-        } else if (idx < self.selected.bit_length) self.selected.unset(idx);
+        } else if (unselect and idx < self.selected.bit_length) self.selected.unset(idx);
     }
-    order.shrinkRetainingCapacity(w);
+    rows.shrinkRetainingCapacity(w);
+}
+
+/// 排序之后、分组之前调：去掉没过筛选的项（每一列都要过）。
+pub fn apply(self: *App) void {
+    const s = &self.col_filter;
+    if (!s.active() or !allowed(self)) return;
+    for (s.filters.items) |*f| applyOne(self, &self.list.order, f, true);
 }
 
 /// 点了列标题 `col` 的下拉箭头：弹出这一列的各组，勾选 / 取消一组。`pt` 是屏幕坐标。
 pub fn showMenu(self: *App, col: u8, pt: win32.POINT) void {
     const key = keyOf(self, col) orelse return;
     const gpa = self.gpa;
-    const rows = allRows(self) orelse return;
-    defer gpa.free(rows);
+    // 个数按别的列的筛选算（这一列自己的不算，不然没勾的组就是 0 个）
+    var all: std.ArrayList(u32) = .fromOwnedSlice(allRows(self) orelse return);
+    defer all.deinit(gpa);
+    for (self.col_filter.filters.items) |*f| if (f.key != key) applyOne(self, &all, f, false);
+    const rows = all.items;
     const ranks = gpa.alloc(u16, rows.len) catch return;
     defer gpa.free(ranks);
     const n = if (rows.len == 0) 0 else groupview.rankItems(self, key, rows, ranks) orelse return;
@@ -169,7 +216,7 @@ pub fn showMenu(self: *App, col: u8, pt: win32.POINT) void {
     }
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
-    const filtering_this = self.col_filter.active() and self.col_filter.key == key;
+    const mine = self.col_filter.get(key);
     var buf: [40]u16 = undefined;
     var items: usize = 0;
     for (0..n) |r| {
@@ -177,19 +224,25 @@ pub fn showMenu(self: *App, col: u8, pt: win32.POINT) void {
         const label = groupview.rankLabel(self, key, @intCast(r), first[r], &buf);
         var z: [64:0]u16 = @splat(0);
         const t = menuText(&z, label, count[r]);
-        const on = filtering_this and self.col_filter.find(label) != null;
+        const on = if (mine) |f| f.find(label) != null else false;
         _ = win32.AppendMenuW(menu, win32.MF_STRING | @as(u32, if (on) win32.MF_CHECKED else 0), 1 + r, t);
         items += 1;
     }
-    if (self.col_filter.active()) {
+    if (mine != null or self.col_filter.filters.items.len > 1) {
         if (items > 0) _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, 0xFFFF, L("清除筛选"));
+        if (mine != null) _ = win32.AppendMenuW(menu, win32.MF_STRING, 0xFFFE, L("清除这一列的筛选"));
+        if (self.col_filter.filters.items.len > 1 or mine == null) _ = win32.AppendMenuW(menu, win32.MF_STRING, 0xFFFF, L("清除全部筛选"));
+    } else if (self.col_filter.active()) {
+        if (items > 0) _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, 0xFFFF, L("清除全部筛选"));
     }
     if (items == 0 and !self.col_filter.active()) return;
     const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
     if (cmd == 0) return;
     if (cmd == 0xFFFF) {
         self.col_filter.clear(gpa);
+    } else if (cmd == 0xFFFE) {
+        self.col_filter.remove(gpa, key);
     } else {
         const r: usize = @intCast(cmd - 1);
         if (r >= n or count[r] == 0) return;
@@ -217,19 +270,22 @@ test "菜单项文字" {
     try std.testing.expectEqualSlices(u16, L("今天 (12)"), std.mem.sliceTo(t, 0));
 }
 
-test "勾选和换列" {
+test "勾选和几列叠加" {
     const gpa = std.testing.allocator;
     var s: State = .{};
     defer s.deinit(gpa);
     s.toggle(gpa, .type, L("文本文档"));
     s.toggle(gpa, .type, L("PNG 文件"));
     try std.testing.expect(s.active());
-    try std.testing.expectEqual(@as(usize, 2), s.labels.items.len);
+    try std.testing.expectEqual(@as(usize, 2), s.get(.type).?.labels.items.len);
     s.toggle(gpa, .type, L("文本文档"));
-    try std.testing.expectEqual(@as(usize, 1), s.labels.items.len);
+    try std.testing.expectEqual(@as(usize, 1), s.get(.type).?.labels.items.len);
     s.toggle(gpa, .size, L("小"));
-    try std.testing.expectEqual(Key.size, s.key);
-    try std.testing.expectEqual(@as(usize, 1), s.labels.items.len);
-    s.toggle(gpa, .size, L("小"));
+    try std.testing.expect(s.on(.type) and s.on(.size));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("类型、大小", s.names(&buf));
+    s.toggle(gpa, .type, L("PNG 文件"));
+    try std.testing.expect(!s.on(.type) and s.on(.size));
+    s.remove(gpa, .size);
     try std.testing.expect(!s.active());
 }

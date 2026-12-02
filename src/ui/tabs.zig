@@ -48,8 +48,11 @@ pub const State = struct {
     /// 分组依据和分好的组（groupview.zig）
     group_by: core.groups.Key = .none,
     groups: std.ArrayList(core.groups.Group) = .empty,
+    /// 列标题的筛选（colfilter.zig）
+    col_filter: @import("colfilter.zig").State = .{},
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
+        s.col_filter.deinit(gpa);
         s.groups.deinit(gpa);
         s.dir_known.deinit(gpa);
         @import("../platform/win/recyclebin.zig").freeItems(gpa, &s.bin_items);

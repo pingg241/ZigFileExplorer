@@ -4522,7 +4522,8 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
         .idle => w.print("{d} 个项目", .{self.list.rows()}) catch {},
         .loading => w.writeAll("正在读取…") catch {},
         .ok => |ok| if (self.col_filter.active()) {
-            w.print("显示 {d} / {d} 个项目（按“{s}”筛选，点列标题右边的箭头更改）", .{ self.list.rows(), self.list.shown_dirs + self.list.shown_files, self.col_filter.key.label() }) catch {};
+            var nb: [128]u8 = undefined;
+            w.print("显示 {d} / {d} 个项目（按“{s}”筛选，点列标题右边的箭头更改）", .{ self.list.rows(), self.list.shown_dirs + self.list.shown_files, self.col_filter.names(&nb) }) catch {};
             w.print("   读取用时 {d:.2} ms", .{@as(f64, @floatFromInt(ok.elapsed_ns)) / std.time.ns_per_ms}) catch {};
         } else {
             w.print("{d} 个项目（{d} 个文件夹，{d} 个文件，共 ", .{ self.list.rows(), self.list.shown_dirs, self.list.shown_files }) catch {};
