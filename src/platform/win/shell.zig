@@ -219,6 +219,10 @@ pub const IContextMenu = opaque {
     pub fn queryContextMenu(self: *IContextMenu, menu: win32.HMENU, first: u32, last: u32, flags: u32) com.Error!void {
         try com.check(com.call(fn (*IContextMenu, win32.HMENU, u32, u32, u32, u32) callconv(.winapi) HRESULT, self, 3, .{ menu, 0, first, last, flags }));
     }
+    /// 同上，但菜单项插在第 `index` 项的位置。
+    pub fn queryContextMenuAt(self: *IContextMenu, menu: win32.HMENU, index: u32, first: u32, last: u32, flags: u32) com.Error!void {
+        try com.check(com.call(fn (*IContextMenu, win32.HMENU, u32, u32, u32, u32) callconv(.winapi) HRESULT, self, 3, .{ menu, index, first, last, flags }));
+    }
     pub fn invoke(self: *IContextMenu, info: *CMINVOKECOMMANDINFOEX) com.Error!void {
         try com.check(com.call(fn (*IContextMenu, *CMINVOKECOMMANDINFOEX) callconv(.winapi) HRESULT, self, 4, .{info}));
     }
@@ -318,6 +322,28 @@ pub fn backgroundMenu(path: [*:0]const u16, hwnd: HWND) !*IContextMenu {
     var out: ?*anyopaque = null;
     try com.check(com.call(fn (*IShellFolder, ?HWND, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT, folder, 8, .{ hwnd, &IID_IContextMenu, &out }));
     return @ptrCast(out.?);
+}
+
+/// shlguid.h：CLSID_NewMenu，资源管理器空白处“新建”子菜单的实现（读注册表里各类型的 ShellNew，
+/// 包括“快捷方式”向导、库等由各自处理程序实现的项）。shobjidl.h：IShellExtInit。
+pub const CLSID_NewMenu = guid("d969a300-e7ff-11d0-a93b-00a0c90f2719");
+pub const IID_IShellExtInit = guid("000214e8-0000-0000-c000-000000000046");
+
+/// “新建”菜单对象：用文件夹的 PIDL 初始化（IShellExtInit::Initialize，槽位 3）。
+/// 子菜单的内容在 WM_INITMENUPOPUP 时才填，要把菜单消息转给它（IContextMenu.Handler）。
+pub fn newMenu(path: [*:0]const u16) !*IContextMenu {
+    var out: ?*anyopaque = null;
+    try com.check(win32.CoCreateInstance(&CLSID_NewMenu, null, win32.CLSCTX_INPROC_SERVER, &IID_IContextMenu, &out));
+    const cm: *IContextMenu = @ptrCast(out.?);
+    errdefer cm.release();
+    var init: ?*anyopaque = null;
+    if (!com.queryInterface(cm, &IID_IShellExtInit, &init)) return error.ComCallFailed;
+    defer com.release(init.?);
+    var pidl: ?*ITEMIDLIST = null;
+    try com.check(SHParseDisplayName(path, null, &pidl, 0, null));
+    defer win32.CoTaskMemFree(pidl);
+    try com.check(com.call(fn (*anyopaque, *const ITEMIDLIST, ?*anyopaque, ?*anyopaque) callconv(.winapi) HRESULT, init.?, 3, .{ pidl.?, null, null }));
+    return cm;
 }
 
 pub extern "shell32" fn ILFindLastID(*const ITEMIDLIST) callconv(.winapi) *const ITEMIDLIST;

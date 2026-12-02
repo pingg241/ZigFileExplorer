@@ -1,0 +1,241 @@
+//! 文件夹空白处的右键菜单：上面是资源管理器那几项（查看、排序方式、分组依据、刷新），
+//! 中间是 Shell 给的文件夹背景菜单（粘贴、撤销、第三方扩展……），“属性”前面是“新建”子菜单。
+//!
+//! “新建”直接用系统的 CLSID_NewMenu：里面的项来自注册表里各类型的 ShellNew，还有“快捷方式”向导、
+//! 库这类由各自处理程序实现的项，自己读注册表做不全。子菜单在弹出时才填（转发 WM_INITMENUPOPUP）。
+//! “新建 → 文件夹”自己做（能撤销）；新建出来的文件进入重命名，和资源管理器一样。
+//! 文件夹背景菜单里如果已经带了“新建”，就不再加。
+
+const std = @import("std");
+const core = @import("core");
+const win32 = @import("../platform/win/win32.zig");
+const shell = @import("../platform/win/shell.zig");
+const App = @import("App.zig");
+const grid = @import("grid.zig");
+const columns_mod = @import("columns.zig");
+
+const L = std.unicode.utf8ToUtf16LeStringLiteral;
+
+const shell_first: u32 = 1;
+const shell_last: u32 = 0x6FFF;
+const new_first: u32 = 0x7000;
+const new_last: u32 = 0x7FFF;
+// 自己的命令
+const id_view: u32 = 0x8000; // + View
+const id_sort: u32 = 0x8100; // + 0 名称，+ 1 + i 第 i 列
+const id_asc: u32 = 0x8180;
+const id_desc: u32 = 0x8181;
+const id_group: u32 = 0x8200; // + groups.Key
+const id_refresh: u32 = 0x8300;
+
+fn append(menu: win32.HMENU, flags: u32, id: usize, text: []const u16) void {
+    var z: [64:0]u16 = @splat(0);
+    const n = @min(text.len, z.len);
+    @memcpy(z[0..n], text[0..n]);
+    _ = win32.AppendMenuW(menu, flags, id, &z);
+}
+
+fn append8(menu: win32.HMENU, flags: u32, id: usize, text: []const u8) void {
+    var w: [64]u16 = undefined;
+    const n = std.unicode.utf8ToUtf16Le(&w, text) catch return;
+    append(menu, flags, id, w[0..n]);
+}
+
+fn check(on: bool) u32 {
+    return if (on) win32.MF_CHECKED | win32.MFT_RADIOCHECK else 0;
+}
+
+fn viewMenus(self: *App, menu: win32.HMENU) void {
+    const view = win32.CreatePopupMenu() orelse return;
+    for (std.enums.values(grid.View)) |v| append8(view, check(self.view == v), id_view + @as(u32, @backingInt(v)), v.label());
+    append(menu, win32.MF_POPUP, @intFromPtr(view), L("查看"));
+
+    const sort = win32.CreatePopupMenu() orelse return;
+    append(sort, check(self.sort_key == .name), id_sort, L("名称"));
+    for (self.columns.slice(), 0..) |c, i| {
+        append(sort, check(self.sort_key == columns_mod.sortKey(c.kind)), id_sort + 1 + @as(u32, @intCast(i)), columns_mod.label(c.kind, false));
+    }
+    _ = win32.AppendMenuW(sort, win32.MF_SEPARATOR, 0, null);
+    append(sort, check(self.sort_dir == .asc), id_asc, L("递增"));
+    append(sort, check(self.sort_dir == .desc), id_desc, L("递减"));
+    append(menu, win32.MF_POPUP, @intFromPtr(sort), L("排序方式"));
+
+    const group = win32.CreatePopupMenu() orelse return;
+    for (std.enums.values(core.groups.Key)) |k| {
+        if (k == .none) continue;
+        append8(group, check(self.group_by == k), id_group + @as(u32, @backingInt(k)), k.label());
+    }
+    _ = win32.AppendMenuW(group, win32.MF_SEPARATOR, 0, null);
+    append(group, check(self.group_by == .none), id_group, L("（无）"));
+    append(menu, win32.MF_POPUP, @intFromPtr(group), L("分组依据"));
+
+    append(menu, 0, id_refresh, L("刷新"));
+    _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+}
+
+/// 菜单里有没有叫“新建”（New）的子菜单（文件夹背景菜单自己带的情况）。
+fn hasNewSubmenu(menu: win32.HMENU) bool {
+    const n = win32.GetMenuItemCount(menu);
+    var i: i32 = 0;
+    while (i < n) : (i += 1) {
+        if (win32.GetSubMenu(menu, i) == null) continue;
+        var buf: [64]u16 = undefined;
+        const len = win32.GetMenuStringW(menu, @intCast(i), &buf, buf.len, win32.MF_BYPOSITION);
+        if (len <= 0) continue;
+        // 去掉 “&” 和 “(&W)” 这类快捷键标记
+        var clean: [64]u16 = undefined;
+        var k: usize = 0;
+        for (buf[0..@intCast(len)]) |c| {
+            if (c == '&') continue;
+            clean[k] = c;
+            k += 1;
+        }
+        const t = clean[0..k];
+        if (std.mem.startsWith(u16, t, L("新建")) or std.mem.eql(u16, t, L("New"))) return true;
+    }
+    return false;
+}
+
+/// 背景菜单最后一项是“属性”时返回它的位置（“新建”插在它前面，隔一条分隔线），否则插在最后。
+fn newIndex(cm: *shell.IContextMenu, menu: win32.HMENU) u32 {
+    const n = win32.GetMenuItemCount(menu);
+    if (n <= 0) return 0;
+    const id = win32.GetMenuItemID(menu, n - 1);
+    if (id >= shell_first and id <= shell_last) {
+        var vb: [32]u16 = undefined;
+        if (cm.verb(id - shell_first, &vb)) |v| {
+            if (std.ascii.eqlIgnoreCase(std.mem.sliceAsBytes(v), std.mem.sliceAsBytes(L("properties")))) return @intCast(n - 1);
+        }
+    }
+    return @intCast(n);
+}
+
+pub fn show(self: *App, pt: win32.POINT, path: [*:0]const u16) void {
+    const cm = shell.backgroundMenu(path, self.hwnd) catch |e| return self.shellFailed("右键菜单", e);
+    defer cm.release();
+    const menu = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(menu);
+    var flags: u32 = shell.CMF_NORMAL | shell.CMF_EXPLORE;
+    if (App.keyDown(win32.VK_SHIFT)) flags |= shell.CMF_EXTENDEDVERBS;
+    viewMenus(self, menu);
+    cm.queryContextMenuAt(menu, @intCast(@max(0, win32.GetMenuItemCount(menu))), shell_first, shell_last, flags) catch |e| return self.shellFailed("右键菜单", e);
+
+    var newcm: ?*shell.IContextMenu = null;
+    defer if (newcm) |n| n.release();
+    if (!hasNewSubmenu(menu)) {
+        if (shell.newMenu(path)) |n| {
+            const at = newIndex(cm, menu);
+            if (n.queryContextMenuAt(menu, at, new_first, new_last, shell.CMF_NORMAL)) {
+                newcm = n;
+                _ = win32.InsertMenuW(menu, at + 1, win32.MF_BYPOSITION | win32.MF_SEPARATOR, 0, null);
+            } else |_| n.release();
+        } else |_| {}
+    }
+
+    self.menu_handler = .init(cm);
+    defer self.menu_handler.deinit();
+    if (newcm) |n| self.menu_handler_new = .init(n);
+    defer self.menu_handler_new.deinit();
+    const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
+    if (cmd <= 0) return;
+    const id: u32 = @intCast(cmd);
+    if (id >= id_view) return own(self, id);
+    if (id >= new_first) {
+        const n = newcm orelse return;
+        var vb: [32]u16 = undefined;
+        if (n.verb(id - new_first, &vb)) |v| {
+            // “新建 → 文件夹”自己做：能 Ctrl+Z 撤销
+            if (std.ascii.eqlIgnoreCase(std.mem.sliceAsBytes(v), std.mem.sliceAsBytes(L("NewFolder")))) return self.newFolder();
+        }
+        shell.invokeId(n, self.hwnd, id, new_first, pt, 0) catch |e| return self.shellFailed("新建", e);
+        // 新建出来的那一项：选中并进入重命名
+        var nb: [260]u16 = undefined;
+        if (newItem(self, path, &nb)) |name| self.keepOnly(name, true);
+        self.reloadSilent();
+        return;
+    }
+    self.runBackgroundCommand(cm, id, shell_first, pt);
+}
+
+fn own(self: *App, id: u32) void {
+    switch (id) {
+        id_refresh => self.refresh() catch |e| self.report(e),
+        id_asc, id_desc => {
+            const want: core.entries.Direction = if (id == id_asc) .asc else .desc;
+            if (self.sort_dir != want) {
+                self.sort_dir = want;
+                self.rememberView();
+                self.resort();
+            }
+        },
+        else => if (id >= id_group) {
+            const k = std.enums.fromInt(core.groups.Key, id - id_group) orelse return;
+            self.setGroup(k);
+        } else if (id >= id_sort) {
+            const i = id - id_sort;
+            const key: core.entries.SortKey = if (i == 0) .name else if (i - 1 < self.columns.n) columns_mod.sortKey(self.columns.cols[i - 1].kind) else return;
+            if (self.sort_key != key) self.setSort(key);
+        } else {
+            const v = std.enums.fromInt(grid.View, id - id_view) orelse return;
+            grid.setView(self, v);
+        },
+    }
+}
+
+/// 当前列表里没有、磁盘上新出现的那一项（新建之后找它；有几个就取创建时间最新的）。
+fn newItem(self: *App, path: [*:0]const u16, buf: *[260]u16) ?[]const u16 {
+    var known: std.HashMapUnmanaged([]const u16, void, NameCtx, 80) = .empty;
+    defer known.deinit(self.gpa);
+    for (0..self.list.len()) |i| known.put(self.gpa, self.list.name(@intCast(i)), {}) catch return null;
+    var pat: [core.path.max_len + 3]u16 = undefined;
+    const p = std.mem.span(path);
+    if (p.len + 2 >= pat.len) return null;
+    @memcpy(pat[0..p.len], p);
+    var n = p.len;
+    if (n > 0 and pat[n - 1] != '\\') {
+        pat[n] = '\\';
+        n += 1;
+    }
+    pat[n] = '*';
+    pat[n + 1] = 0;
+    var fd: win32.WIN32_FIND_DATAW = undefined;
+    const h = win32.FindFirstFileExW(pat[0 .. n + 1 :0], win32.FindExInfoBasic, &fd, win32.FindExSearchNameMatch, null, win32.FIND_FIRST_EX_LARGE_FETCH);
+    if (h == std.os.windows.INVALID_HANDLE_VALUE) return null;
+    defer _ = win32.FindClose(h);
+    var best: ?[]const u16 = null;
+    var best_t: u64 = 0;
+    while (true) {
+        const name = std.mem.sliceTo(&fd.cFileName, 0);
+        const dot = std.mem.eql(u16, name, L(".")) or std.mem.eql(u16, name, L(".."));
+        if (!dot and !known.contains(name)) {
+            const t = @as(u64, fd.ftCreationTime.dwHighDateTime) << 32 | fd.ftCreationTime.dwLowDateTime;
+            if (best == null or t > best_t) {
+                @memcpy(buf[0..name.len], name);
+                best = buf[0..name.len];
+                best_t = t;
+            }
+        }
+        if (!win32.FindNextFileW(h, &fd).toBool()) break;
+    }
+    return best;
+}
+
+const NameCtx = struct {
+    pub fn hash(_: NameCtx, k: []const u16) u64 {
+        var h = std.hash.Wyhash.init(0);
+        for (k) |c| {
+            const l: u16 = if (c >= 'A' and c <= 'Z') c + 32 else c;
+            h.update(std.mem.asBytes(&l));
+        }
+        return h.final();
+    }
+    pub fn eql(_: NameCtx, a: []const u16, b: []const u16) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            const lx: u16 = if (x >= 'A' and x <= 'Z') x + 32 else x;
+            const ly: u16 = if (y >= 'A' and y <= 'Z') y + 32 else y;
+            if (lx != ly) return false;
+        }
+        return true;
+    }
+};

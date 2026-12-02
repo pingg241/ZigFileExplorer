@@ -48,6 +48,8 @@ const settings_mod = @import("settings.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 const columns_mod = @import("columns.zig");
 const drivesview = @import("drivesview.zig");
+const bgmenu = @import("bgmenu.zig");
+const fullscreen = @import("fullscreen.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -196,6 +198,8 @@ watch_tag: usize = 0,
 refresh_pending: bool = false,
 /// 右键菜单弹出期间，把子菜单绘制消息转给 Shell 扩展。
 menu_handler: shell.IContextMenu.Handler = .{},
+/// 空白处菜单里“新建”子菜单的消息转发（bgmenu.zig）
+menu_handler_new: shell.IContextMenu.Handler = .{},
 /// 原地重命名用的原生编辑框（输入法、剪贴板、撤销都由系统提供）。
 edit: ?win32.HWND = null,
 edit_old_proc: isize = 0,
@@ -786,7 +790,7 @@ const NameCtx = struct {
     }
 };
 
-fn setSort(self: *App, key: entries.SortKey) void {
+pub fn setSort(self: *App, key: entries.SortKey) void {
     if (self.sort_key == key) {
         self.sort_dir = if (self.sort_dir == .asc) .desc else .asc;
     } else {
@@ -798,7 +802,7 @@ fn setSort(self: *App, key: entries.SortKey) void {
 }
 
 /// 分组依据（资源管理器右键“分组依据”）。
-fn setGroup(self: *App, k: core.groups.Key) void {
+pub fn setGroup(self: *App, k: core.groups.Key) void {
     self.group_by = k;
     self.rememberView();
     self.resort();
@@ -1054,7 +1058,7 @@ fn rowIdx(self: *const App, row: u32) u32 {
     return self.list.order.items[row];
 }
 
-fn keyDown(vk: i32) bool {
+pub fn keyDown(vk: i32) bool {
     return win32.GetKeyState(vk) < 0;
 }
 
@@ -1228,6 +1232,7 @@ fn onKey(self: *App, vk: usize) !void {
     switch (vk) {
         win32.VK_DELETE => if (shift) self.deletePermanently() else self.recycleSelection(),
         win32.VK_F2 => self.beginRename(),
+        fullscreen.VK_F11 => fullscreen.toggle(self),
         win32.VK_F4 => addressbar.beginEdit(self),
         win32.VK_F3 => searchbox.beginEdit(self),
         win32.VK_ESCAPE => {
@@ -1968,24 +1973,22 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     self.endRename(true);
     if (binview.active(self)) return binview.contextMenu(self, pt, on_selection);
     if (zipview.active(self)) return zipview.contextMenu(self, pt, on_selection);
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    if (!on_selection) {
+        const p = self.currentPathZ(&buf) orelse return;
+        return bgmenu.show(self, pt, p);
+    }
+    if (self.selected.count() == 0) return;
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
-    var buf: [core.path.max_len + 1]u16 = undefined;
-    const cm = if (on_selection) blk: {
-        if (self.selected.count() == 0) return;
-        self.collectSelection(&set) catch |e| return self.shellFailed("右键菜单", e);
-        break :blk set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed("右键菜单", e);
-    } else blk: {
-        const p = self.currentPathZ(&buf) orelse return;
-        break :blk shell.backgroundMenu(p, self.hwnd) catch |e| return self.shellFailed("右键菜单", e);
-    };
+    self.collectSelection(&set) catch |e| return self.shellFailed("右键菜单", e);
+    const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed("右键菜单", e);
     defer cm.release();
 
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
     const first: u32 = 1;
-    var flags: u32 = shell.CMF_NORMAL | shell.CMF_EXPLORE;
-    if (on_selection) flags |= shell.CMF_CANRENAME;
+    var flags: u32 = shell.CMF_NORMAL | shell.CMF_EXPLORE | shell.CMF_CANRENAME;
     if (keyDown(win32.VK_SHIFT)) flags |= shell.CMF_EXTENDEDVERBS;
     cm.queryContextMenu(menu, first, 0x7FFF, flags) catch |e| return self.shellFailed("右键菜单", e);
 
@@ -1999,10 +2002,22 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
         // “重命名”自己做（原地编辑框），Shell 的重命名需要它自己的视图窗口
         if (std.mem.eql(u16, v, L("rename"))) return self.beginRename();
         // “删除”走和 Delete 键一样的路径，才能 Ctrl+Z 还原（按住 Shift 点的是永久删除，交给 Shell）
-        if (on_selection and std.mem.eql(u16, v, L("delete")) and !keyDown(win32.VK_SHIFT)) return self.recycleSelection();
-        // 空白处菜单的“粘贴”走和 Ctrl+V 一样的路径（能自己并行复制时就不交给 Shell）
-        if (!on_selection and std.mem.eql(u16, v, L("paste"))) return self.pasteHere();
+        if (std.mem.eql(u16, v, L("delete")) and !keyDown(win32.VK_SHIFT)) return self.recycleSelection();
     }
+    self.invokeMenuId(cm, id, first, pt);
+}
+
+/// 空白处菜单里 Shell 给的那部分命令（bgmenu.zig 弹出菜单后调）。
+pub fn runBackgroundCommand(self: *App, cm: *shell.IContextMenu, id: u32, first: u32, pt: win32.POINT) void {
+    var vb: [64]u16 = undefined;
+    if (cm.verb(id - first, &vb)) |v| {
+        // “粘贴”走和 Ctrl+V 一样的路径（能自己并行复制时就不交给 Shell）
+        if (std.mem.eql(u16, v, L("paste"))) return self.pasteHere();
+    }
+    self.invokeMenuId(cm, id, first, pt);
+}
+
+fn invokeMenuId(self: *App, cm: *shell.IContextMenu, id: u32, first: u32, pt: win32.POINT) void {
     var mods: u32 = 0;
     if (keyDown(win32.VK_SHIFT)) mods |= shell.CMIC_MASK_SHIFT_DOWN;
     if (keyDown(win32.VK_CONTROL)) mods |= shell.CMIC_MASK_CONTROL_DOWN;
@@ -2149,7 +2164,7 @@ fn onDeleteDone(self: *App, job: *DeleteJob) void {
 
 // ---- 新建文件夹（Ctrl+Shift+N）
 
-fn newFolder(self: *App) void {
+pub fn newFolder(self: *App) void {
     if (self.path.items.len == 0 or binview.active(self) or netview.active(self)) return;
     if (zipview.active(self)) return zipview.readOnly(self);
     self.endRename(true);
@@ -2589,6 +2604,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
             self.invalidate();
         },
         .invert_selection => self.invertSelection(),
+        .fullscreen => fullscreen.toggle(self),
         .copy => self.invokeOnSelection("copy"),
         .cut => self.invokeOnSelection("cut"),
         .paste => self.pasteHere(),
@@ -2965,7 +2981,10 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_INITMENUPOPUP, win32.WM_DRAWITEM, win32.WM_MEASUREITEM, win32.WM_MENUCHAR => {
-            if (self.menu_handler.handle(msg, wp, lp)) |r| return r;
+            // “新建”子菜单和其余菜单分属两个对象，两边都转（各自只认自己的子菜单）
+            const a = self.menu_handler_new.handle(msg, wp, lp);
+            const b = self.menu_handler.handle(msg, wp, lp);
+            if (a orelse b) |r| return r;
         },
         win32.WM_TIMER => {
             if (wp == timer_refresh) {

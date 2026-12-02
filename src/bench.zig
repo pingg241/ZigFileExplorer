@@ -116,6 +116,7 @@ pub fn main(init: std.process.Init) !void {
     try benchSeven(gpa, base_z);
     try benchXz(gpa);
     try benchVolumes();
+    try benchNewMenu(base_z);
 }
 
 fn windowsBuild() u32 {
@@ -3264,4 +3265,77 @@ fn benchVolumes() !void {
     }
     try out.print("\n每次的平均耗时（{d} 次一轮，5 轮取最快）。界面用的是 zfe 的做法（`platform/win/volinfo.zig`），在后台线程里取。\n", .{rounds});
     try out.flush();
+}
+
+// ---------------------------------------------------------------- 24. 空白处右键“新建”子菜单
+
+/// 资源管理器的“新建”子菜单（CLSID_NewMenu）：建对象、QueryContextMenu、弹出时填子菜单（WM_INITMENUPOPUP）
+/// 各要多久，子菜单里有哪些项。界面直接用它（里面有“快捷方式”向导等处理程序，自己读注册表做不全），
+/// 这一节只是量一下它会不会拖慢右键菜单，顺便在 CI 里确认子菜单真的填出来了。
+fn benchNewMenu(base: [:0]const u16) !void {
+    try out.print("\n### 24. 空白处右键菜单的“新建”子菜单（CLSID_NewMenu）\n\n", .{});
+    try out.flush();
+    var items: usize = 0;
+    var names: [24][64]u8 = undefined;
+    var name_lens: [24]usize = @splat(0);
+    var best_create: f64 = std.math.inf(f64);
+    var best_query: f64 = std.math.inf(f64);
+    var best_fill: f64 = std.math.inf(f64);
+    var first_total: f64 = 0;
+    for (0..6) |round| {
+        const t0 = qpc();
+        const cm = shell.newMenu(base.ptr) catch |e| {
+            try out.print("建不出来：{t}（HRESULT 0x{x}）\n", .{ e, @as(u32, @bitCast(com.last_hr)) });
+            try out.flush();
+            return;
+        };
+        defer cm.release();
+        const t1 = qpc();
+        const menu = win32.CreatePopupMenu() orelse return;
+        defer _ = win32.DestroyMenu(menu);
+        cm.queryContextMenu(menu, 1, 0x7FFF, shell.CMF_NORMAL) catch |e| {
+            try out.print("QueryContextMenu 失败：{t}\n", .{e});
+            try out.flush();
+            return;
+        };
+        const t2 = qpc();
+        var h: shell.IContextMenu.Handler = .init(cm);
+        defer h.deinit();
+        const sub = win32.GetSubMenu(menu, 0) orelse {
+            try out.print("QueryContextMenu 之后没有子菜单（顶层 {d} 项）\n", .{win32.GetMenuItemCount(menu)});
+            try out.flush();
+            return;
+        };
+        _ = h.handle(win32.WM_INITMENUPOPUP, @intFromPtr(sub), 0);
+        const t3 = qpc();
+        if (round == 0) {
+            first_total = msSince(t0);
+            items = @intCast(@max(0, win32.GetMenuItemCount(sub)));
+            for (0..@min(items, names.len)) |i| {
+                var w: [64]u16 = undefined;
+                const n = win32.GetMenuStringW(sub, @intCast(i), &w, w.len, win32.MF_BYPOSITION);
+                if (n <= 0) continue;
+                name_lens[i] = std.unicode.utf16LeToUtf8(&names[i], w[0..@intCast(n)]) catch 0;
+            }
+        } else {
+            best_create = @min(best_create, msBetween(t0, t1));
+            best_query = @min(best_query, msBetween(t1, t2));
+            best_fill = @min(best_fill, msBetween(t2, t3));
+        }
+    }
+    try out.print("| 步骤 | 耗时（5 轮取最快） |\n|---|---:|\n", .{});
+    try out.print("| CoCreateInstance + IShellExtInit::Initialize | {d:.2} ms |\n| QueryContextMenu | {d:.2} ms |\n| 弹出时填子菜单 | {d:.2} ms |\n", .{ best_create, best_query, best_fill });
+    try out.print("\n第一次（冷）一共 {d:.1} ms。子菜单 {d} 项：", .{ first_total, items });
+    for (0..@min(items, names.len)) |i| {
+        if (name_lens[i] == 0) continue;
+        try out.print("{s}「{s}」", .{ if (i == 0) "" else "、", names[i][0..name_lens[i]] });
+    }
+    try out.print("\n", .{});
+    try out.flush();
+}
+
+fn msBetween(a: i64, b: i64) f64 {
+    var freq: i64 = 1;
+    _ = ntdll.RtlQueryPerformanceFrequency(&freq);
+    return @as(f64, @floatFromInt(b - a)) * 1000.0 / @as(f64, @floatFromInt(freq));
 }

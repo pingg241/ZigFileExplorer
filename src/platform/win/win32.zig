@@ -678,3 +678,10 @@ pub fn searchClock() struct { now: i64, bias: i64 } {
 }
 pub extern "user32" fn GetMenuItemCount(HMENU) callconv(.winapi) i32;
 pub extern "user32" fn GetMenuItemID(HMENU, i32) callconv(.winapi) u32;
+pub extern "user32" fn InsertMenuW(HMENU, u32, usize, usize, ?[*:0]const u16) callconv(.winapi) BOOL;
+pub extern "user32" fn GetSubMenu(HMENU, i32) callconv(.winapi) ?HMENU;
+pub extern "user32" fn GetMenuStringW(HMENU, u32, [*]u16, i32, u32) callconv(.winapi) i32;
+// winuser.h
+pub const MF_POPUP = 0x0010;
+pub const MF_BYPOSITION = 0x0400;
+pub const MFT_RADIOCHECK = 0x0200;
