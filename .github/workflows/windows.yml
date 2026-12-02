@@ -697,6 +697,15 @@ jobs:
           Snap "e2e-grid"
           if ($p.HasExited) { throw "zfe.exe 切到图标视图后退出，代码 $($p.ExitCode)" }
           "✓ 图标视图"
+          # 平铺（Ctrl+Shift+7：图标在左，名称 / 类型 / 大小在右）和小图标（Ctrl+Shift+4）
+          [System.Windows.Forms.SendKeys]::SendWait('^+7')
+          Start-Sleep -Milliseconds 2000
+          Snap "e2e-tiles"
+          [System.Windows.Forms.SendKeys]::SendWait('^+4')
+          Start-Sleep -Milliseconds 1500
+          Snap "e2e-small-icons"
+          if ($p.HasExited) { throw "zfe.exe 切到平铺 / 小图标后退出，代码 $($p.ExitCode)" }
+          "✓ 平铺、小图标"
 
           # 预览窗格：Alt+P 打开，输入文件名开头选中文本文件、再选中图片
           Set-Content -Path (Join-Path $pics 'notes.txt') -Value ("预览窗格测试`r`n第二行：中文和 English 混排`r`n" + ("0123456789 " * 40)) -Encoding UTF8

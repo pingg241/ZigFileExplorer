@@ -1,6 +1,7 @@
-//! 图标视图（中等 / 大 / 超大图标），和资源管理器的 Ctrl+Shift+3 / 2 / 1 对应。
+//! 图标视图（超大 / 大 / 中等 / 小图标、平铺），和资源管理器的 Ctrl+Shift+1 / 2 / 3 / 4 / 7 对应。
 //!
-//! 同一份条目列表，只是排成网格：每格一个图标或缩略图，下面最多两行文件名。
+//! 同一份条目列表，只是排成网格：中等以上每格一个图标或缩略图，下面最多两行文件名；
+//! 小图标和平铺是“横排”的格子：图标在左，文字在右（平铺再多两行：类型、大小）。
 //! 图标和缩略图来自第二个 icons.Cache（像素尺寸跟着视图走）：
 //!   * 有缩略图处理程序的类型（图片、视频、PDF……）用 IShellItemImageFactory 只取缩略图；
 //!     同一扩展名接连几个都取不到（比如 .txt）就不再为它取，直接画图标；
@@ -12,33 +13,46 @@ const core = @import("core");
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
 const theme = @import("theme.zig");
+const typename = @import("typename.zig");
 
 pub const View = enum(u8) {
     details,
+    small,
     medium,
     large,
     xlarge,
+    tiles,
 
     pub fn label(v: View) []const u8 {
         return switch (v) {
             .details => "详细信息",
+            .small => "小图标",
             .medium => "中等图标",
             .large => "大图标",
             .xlarge => "超大图标",
+            .tiles => "平铺",
         };
     }
 };
 
-pub const Cell = struct { w: f32, h: f32, icon: f32 };
+pub const Cell = struct { w: f32, h: f32, icon: f32, horiz: bool = false };
 
 const top_pad: f32 = 6;
 const text_gap: f32 = 4;
 const text_h: f32 = 34;
 const side: f32 = 12;
 
+const small_text_x: f32 = 6 + 16 + 6;
+const tile_line: f32 = 18;
+
 pub fn cell(v: View) Cell {
+    switch (v) {
+        .small => return .{ .w = 240, .h = 26, .icon = 16, .horiz = true },
+        .tiles => return .{ .w = 300, .h = 68, .icon = 48, .horiz = true },
+        else => {},
+    }
     const icon: f32, const w: f32 = switch (v) {
-        .details, .medium => .{ 48, 100 },
+        .details, .medium, .small, .tiles => .{ 48, 100 },
         .large => .{ 96, 136 },
         .xlarge => .{ 256, 284 },
     };
@@ -47,6 +61,10 @@ pub fn cell(v: View) Cell {
 
 pub fn isGrid(self: *const App) bool {
     return self.view != .details;
+}
+
+fn textX(c: Cell) f32 {
+    return if (c.icon <= 16) small_text_x else 8 + c.icon + 10;
 }
 
 fn left(self: *const App) f32 {
@@ -72,6 +90,11 @@ pub fn cellRect(self: *const App, row: u32) d2d.RectF {
 pub fn nameRect(self: *const App, row: u32) d2d.RectF {
     const r = cellRect(self, row);
     const c = cell(self.view);
+    if (c.horiz) {
+        const tx = r.left + textX(c);
+        const t = if (self.view == .tiles) r.top + (c.h - 3 * tile_line) / 2 - 2 else r.top + (c.h - 22) / 2;
+        return .{ .left = tx - 4, .top = t, .right = r.right - 4, .bottom = t + 22 };
+    }
     const t = r.top + top_pad + c.icon + text_gap;
     return .{ .left = r.left + 4, .top = t, .right = r.right - 4, .bottom = t + 22 };
 }
@@ -124,6 +147,11 @@ pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
         }
         if (is_focus and !selected and self.focused) p.strokeRound(App.insetRect(bg, 0.5), App.corner, pal.text3, 1);
 
+        if (c.horiz) {
+            paintHoriz(self, p, c, r, idx, name, a, drives_view, &ebuf, scale);
+            continue;
+        }
+
         // ---- 缩略图 / 图标
         const ix = r.left + (c.w - c.icon) / 2;
         const iy = r.top + top_pad;
@@ -150,6 +178,54 @@ pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
     }
 }
 
+/// 小图标 / 平铺：图标在左，文字在右。
+fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16, scale: f32) void {
+    const pal = self.pal;
+    const opacity: f32 = if (a.HIDDEN) 0.5 else 1;
+    const ix = r.left + 8;
+    const cy = r.top + c.h / 2;
+    var drawn = false;
+    if (c.icon <= 16) {
+        // 小图标和详细信息视图共用 16 DIP 的系统小图标缓存
+        drawn = self.drawSystemIcon(p, self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf), ix - 2, cy, opacity);
+    } else {
+        const iy = cy - c.icon / 2;
+        if (!drives_view and !a.DIRECTORY and self.icons_big.thumbWorth(name)) {
+            var dir_buf: [core.path.max_len]u16 = undefined;
+            if (dirOf(&dir_buf, self.path.items, self.list.folder(idx))) |dir| {
+                drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, .{ .kind = .thumb, .id = name, .dir = dir }, ix, iy, opacity);
+            }
+        }
+        if (!drawn) drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf), ix, iy, opacity);
+    }
+    if (!drawn) {
+        const px = if (c.icon <= 16) ix - 2 else ix + c.icon / 2 - 8;
+        if (drives_view) App.drawDriveIcon(p, pal, px, cy) else if (a.DIRECTORY) App.drawFolderIcon(p, pal, px, cy) else App.drawFileIcon(p, pal, px, cy, theme.kindColor(core.filetype.classify(name)));
+    }
+
+    const tx = r.left + textX(c);
+    const color = if (a.HIDDEN) pal.text3 else pal.text;
+    if (self.view != .tiles) {
+        p.text(self.displayName(name, a), self.gfx.text, .{ .left = tx, .top = r.top, .right = r.right - 6, .bottom = r.bottom }, color);
+        return;
+    }
+    // 平铺：名称 / 类型 / 大小（文件夹和驱动器没有大小这一行）
+    var t = r.top + (c.h - 3 * tile_line) / 2;
+    p.text(self.displayName(name, a), self.gfx.text, .{ .left = tx, .top = t, .right = r.right - 6, .bottom = t + tile_line }, color);
+    t += tile_line;
+    const type_text = if (drives_view) blk: {
+        const nm = self.list.name(idx);
+        const root: [4:0]u16 = .{ nm[0], ':', '\\', 0 };
+        break :blk typename.driveType(&root);
+    } else self.type_names.get(name, a.DIRECTORY);
+    p.text(type_text, self.gfx.text, .{ .left = tx, .top = t, .right = r.right - 6, .bottom = t + tile_line }, pal.text2);
+    t += tile_line;
+    if (!a.DIRECTORY and !drives_view) {
+        var buf: [40]u16 = undefined;
+        p.text(core.format.sizeColumn(&buf, self.list.items.items(.size)[idx]), self.gfx.text, .{ .left = tx, .top = t, .right = r.right - 6, .bottom = t + tile_line }, pal.text2);
+    }
+}
+
 /// 条目所在的文件夹：当前文件夹，搜索结果再加上相对路径里的文件夹部分。
 fn dirOf(buf: []u16, base: []const u16, sub: []const u16) ?[]const u16 {
     if (sub.len == 0) return base;
@@ -164,7 +240,7 @@ fn dirOf(buf: []u16, base: []const u16, sub: []const u16) ?[]const u16 {
 
 /// 视图切换后：图标缓存换尺寸。
 pub fn onViewChanged(self: *App) void {
-    if (isGrid(self)) self.icons_big.setSize(cell(self.view).icon, self.dpi / 96.0);
+    if (isGrid(self) and self.view != .small) self.icons_big.setSize(cell(self.view).icon, self.dpi / 96.0);
     self.ensureVisible();
     self.invalidate();
 }
@@ -177,9 +253,12 @@ pub fn setView(self: *App, v: View) void {
     onViewChanged(self);
 }
 
-/// Ctrl+滚轮：详细信息 ↔ 中 ↔ 大 ↔ 超大。
+/// Ctrl+滚轮：详细信息 ↔ 小 ↔ 中 ↔ 大 ↔ 超大（平铺从详细信息那一档开始）。
 pub fn zoom(self: *App, bigger: bool) void {
-    const i: i32 = @backingInt(self.view);
-    const next = std.math.clamp(i + @as(i32, if (bigger) 1 else -1), 0, @backingInt(View.xlarge));
-    setView(self, std.enums.fromInt(View, next).?);
+    const order = [_]View{ .details, .small, .medium, .large, .xlarge };
+    const cur: i32 = for (order, 0..) |v, i| {
+        if (v == self.view) break @intCast(i);
+    } else 0;
+    const next = std.math.clamp(cur + @as(i32, if (bigger) 1 else -1), 0, order.len - 1);
+    setView(self, order[@intCast(next)]);
 }
