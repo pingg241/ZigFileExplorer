@@ -37,6 +37,8 @@ const palette_mod = @import("palette.zig");
 const recycle = @import("../platform/win/recycle.zig");
 const dragdrop = @import("../platform/win/dragdrop.zig");
 const binview = @import("binview.zig");
+const zipview = @import("zipview.zig");
+const ziparchive = @import("../platform/win/ziparchive.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -247,6 +249,9 @@ dragging_out: bool = false,
 drop_target: ?*dragdrop.Target = null,
 /// 回收站视图里每个条目在回收站里的位置（下标同列表条目），见 binview.zig
 bin_items: binview.Items = .empty,
+/// 当前打开的压缩包（zipview.zig）
+zip: ?*ziparchive.Archive = null,
+zip_open_ns: u64 = 0,
 
 typeahead: [64]u16 = undefined,
 typeahead_len: usize = 0,
@@ -355,9 +360,18 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
     if (target.len == 0 or binview.active(self)) {
         self.loader.invalidate();
         self.stopWatcher();
+        zipview.close(self);
         if (target.len == 0) try self.loadDrives() else try binview.load(self);
         return;
     }
+    // 压缩包里面（`…\a.zip\…`）：自己读，不扫目录、不监视
+    if (ziparchive.splitPath(self.path.items)) |zlen| {
+        self.loader.invalidate();
+        self.stopWatcher();
+        try zipview.load(self, zlen);
+        return;
+    }
+    zipview.close(self);
     if (mode != .silent) {
         self.status = .loading;
         self.restartWatcher();
@@ -512,8 +526,10 @@ fn openSelected(self: *App) !void {
         try self.navigate(buf[0..3], .push);
         return;
     }
+    if (zipview.active(self) and !attrs.DIRECTORY) return zipview.openEntry(self, idx);
     const full = try core.path.join(buf[0..core.path.max_len], self.path.items, name);
-    if (attrs.DIRECTORY) {
+    // 文件夹，以及 .zip（和资源管理器一样当文件夹打开）
+    if (attrs.DIRECTORY or (core.filetype.isZip(name) and !self.search.active)) {
         try self.navigate(full, .push);
     } else {
         buf[full.len] = 0;
@@ -521,6 +537,16 @@ fn openSelected(self: *App) !void {
         // 返回值 > 32 表示成功（shellapi.h 文档约定）
         _ = win32.ShellExecuteW(self.hwnd, null, z, null, null, win32.SW_SHOWNORMAL);
     }
+}
+
+pub fn openFocused(self: *App) void {
+    self.openSelected() catch |e| self.report(e);
+}
+
+pub fn nsSince(t0: i64) u64 {
+    var freq: i64 = 1;
+    _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&freq);
+    return @intCast(@divTrunc(@as(i128, qpc() - t0) * std.time.ns_per_s, freq));
 }
 
 /// 中键点文件夹：在新标签页打开（资源管理器的行为）。文件不处理。
@@ -1124,7 +1150,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
                 self.focus = row;
                 self.click_pending = row;
             } else self.clickRow(row, ctrl, shift);
-            if (self.path.items.len > 0 and !binview.active(self)) {
+            if (self.path.items.len > 0 and !binview.active(self) and !zipview.active(self)) {
                 self.drag_arm = .{ .x = x, .y = y };
                 _ = win32.SetCapture(self.hwnd);
             }
@@ -1289,6 +1315,8 @@ pub fn setNotice(self: *App, comptime fmt: []const u8, args: anytype, is_error: 
 
 /// 第 `idx` 个条目的完整路径，以 0 结尾。驱动器视图里 "C:" → "C:\"。
 pub fn fullPathZ(self: *const App, buf: *[core.path.max_len + 1]u16, idx: u32) ?[:0]const u16 {
+    // 压缩包里的条目不是文件系统上的文件：预览、属性、Shell 菜单都不适用
+    if (zipview.active(self)) return null;
     if (binview.active(self)) {
         const r = binview.itemPath(self, idx) orelse return null;
         @memcpy(buf[0..r.len], r);
@@ -1337,6 +1365,7 @@ pub fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
     if (self.selected.count() == 0) return;
     // 回收站里的条目是 $R… 文件：只给看属性，复制 / 剪切出去名字会是 $R…
     if (binview.active(self) and !std.mem.eql(u8, verb, "properties")) return;
+    if (zipview.active(self)) return zipview.readOnly(self);
     // 驱动器视图里只允许“复制”和“属性”，不对整个盘执行删除 / 剪切
     if (self.path.items.len == 0 and !(std.mem.eql(u8, verb, "copy") or std.mem.eql(u8, verb, "properties"))) return;
     self.endRename(true);
@@ -1355,6 +1384,7 @@ pub fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
 ///     复制进自己的子文件夹）：交给 Shell 的 paste 动词，冲突对话框、进度窗口、撤销都由系统处理。
 fn pasteHere(self: *App) void {
     if (self.path.items.len == 0) return;
+    if (zipview.active(self)) return zipview.readOnly(self);
     self.endRename(true);
     if (self.tryFastPaste()) return;
     self.shellPaste();
@@ -1594,6 +1624,7 @@ fn shellPaste(self: *App) void {
 fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     self.endRename(true);
     if (binview.active(self)) return binview.contextMenu(self, pt, on_selection);
+    if (zipview.active(self)) return zipview.contextMenu(self, pt, on_selection);
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
     var buf: [core.path.max_len + 1]u16 = undefined;
@@ -1696,6 +1727,7 @@ const DeleteJob = struct {
 fn deletePermanently(self: *App) void {
     if (self.path.items.len == 0) return;
     if (binview.active(self)) return binview.deleteSelection(self);
+    if (zipview.active(self)) return zipview.readOnly(self);
     const count = self.selected.count();
     if (count == 0) return;
     self.endRename(false);
@@ -1773,6 +1805,7 @@ fn onDeleteDone(self: *App, job: *DeleteJob) void {
 
 fn newFolder(self: *App) void {
     if (self.path.items.len == 0 or binview.active(self)) return;
+    if (zipview.active(self)) return zipview.readOnly(self);
     self.endRename(true);
     var buf: [core.path.max_len + 1]u16 = undefined;
     var name_buf: [64]u16 = undefined;
@@ -1808,6 +1841,7 @@ fn newFolder(self: *App) void {
 
 fn beginRename(self: *App) void {
     if (self.path.items.len == 0 or self.edit != null or binview.active(self)) return;
+    if (zipview.active(self)) return zipview.readOnly(self);
     const row = self.focus orelse return;
     const idx = self.rowIdx(row);
     const full = self.list.name(idx);
@@ -2012,7 +2046,7 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
                 return p;
             }
         },
-        .list_blank => if (self.path.items.len == 0 or binview.active(self)) return null,
+        .list_blank => if (self.path.items.len == 0 or binview.active(self) or zipview.active(self)) return null,
         // 导航窗格：放到文件夹 / 驱动器上，放到“回收站”上就是删除到回收站（交给回收站自己的放置目标）
         .nav_row => |i| {
             const n = self.nav.nodes.items[i];
@@ -2168,6 +2202,7 @@ fn recordRename(self: *App, from_full: []const u16, to_full: []const u16) void {
 fn recycleSelection(self: *App) void {
     if (self.selected.count() == 0 or self.path.items.len == 0) return;
     if (binview.active(self)) return binview.deleteSelection(self);
+    if (zipview.active(self)) return zipview.readOnly(self);
     self.endRename(true);
     var paths: std.ArrayList([:0]const u16) = .empty;
     defer {
@@ -2231,6 +2266,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         },
         .terminal => self.openTerminal(),
         .new_window => self.newWindow(),
+        .extract_all => if (zipview.active(self)) zipview.extractHere(self, false) else self.setNotice("先打开一个压缩包（.zip）", .{}, false),
     }
 }
 
@@ -2595,6 +2631,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             if (self.drop_target) |t| t.unregister();
             self.drop_target = null;
             binview.clear(self);
+            zipview.close(self);
             self.undo.deinit(self.gpa);
             // 还在跑的复制 / 删除：线程发完成消息失败后自己释放
             self.copy_jobs.deinit(self.gpa);

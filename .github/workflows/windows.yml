@@ -29,6 +29,25 @@ jobs:
         run: python -m ziglang build -Doptimize=ReleaseFast
 
       # 用户要求：复用系统 API 之前先和自己写的实现实测对比。结果同时写进 Job Summary。
+      # 基准第 14 节用的压缩包：2000 个文件（含中文名、子文件夹，内容可压缩），用系统自带的 Compress-Archive 生成
+      - name: 准备基准用的 zip
+        shell: pwsh
+        run: |
+          $src = Join-Path $env:RUNNER_TEMP 'zfe-zipsrc'
+          New-Item -ItemType Directory -Force $src | Out-Null
+          $line = ('zfe zip benchmark line ' * 8) + "`r`n"
+          for ($d = 0; $d -lt 20; $d++) {
+            $dir = New-Item -ItemType Directory -Force (Join-Path $src ("文件夹$d\sub"))
+            for ($i = 0; $i -lt 100; $i++) {
+              $p = if ($i % 2) { Join-Path $dir.FullName "文件$i.txt" } else { Join-Path $dir.Parent.FullName "f$i.log" }
+              [System.IO.File]::WriteAllText($p, $line * (20 + ($i * 37) % 400))
+            }
+          }
+          $zip = Join-Path $env:RUNNER_TEMP 'zfe-bench.zip'
+          Compress-Archive -Path (Join-Path $src '*') -DestinationPath $zip -Force
+          "ZFE_BENCH_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "zip：$((Get-Item $zip).Length) 字节"
+
       - name: 基准对比：自研 NT 实现 vs Windows 原生 API
         shell: cmd
         run: zig-out\bin\zfe-bench.exe > bench.md
@@ -58,7 +77,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、拖放、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、拖放、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -314,6 +333,30 @@ jobs:
           $want = '"' + (Join-Path $ud.FullName 'b.txt') + '"'
           WaitFor { (Get-Clipboard -Raw) -eq $want } "Ctrl+Shift+C 复制路径 $want"
           if (-not $p.HasExited) { "✓ 命令面板、复制路径" } else { throw "zfe 退出了" }
+
+          # 压缩包：地址栏输入 zip 路径像文件夹一样打开；命令面板“全部解压”（拼音首字母 qbjy）解到旁边的同名文件夹
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          $zsrc = New-Item -ItemType Directory -Force (Join-Path $root 'zipsrc\内层')
+          Set-Content -Path (Join-Path $zsrc.FullName '说明.txt') -Value 'hello zip'
+          Set-Content -Path (Join-Path $root 'zipsrc\top.txt') -Value 'top'
+          $zf = Join-Path $root 'pack.zip'
+          Compress-Archive -Path (Join-Path $root 'zipsrc\*') -DestinationPath $zf -Force
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($zf -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 1200
+          Snap "e2e-zip"
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('qbjy')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          WaitFor { Test-Path (Join-Path $root 'pack\内层\说明.txt') } '命令面板“全部解压”把 pack.zip 解到 pack 文件夹'
+          if ((Get-Content (Join-Path $root 'pack\内层\说明.txt')) -ne 'hello zip') { Snap "e2e-fail"; throw "解压出来的内容不对" }
+          if (-not (Test-Path (Join-Path $root 'pack\top.txt'))) { Snap "e2e-fail"; throw "top.txt 没解出来" }
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-zip-extracted"
+          if (-not $p.HasExited) { "✓ 压缩包：打开 zip、全部解压" } else { throw "zfe 退出了" }
 
           # 拖放：用真实鼠标输入把 z.txt 那一行拖到 a-box 文件夹那一行上，松开后文件应被移进文件夹
           #（拖出走 SHDoDragDrop，放下走我们注册的放置目标 → a-box 的 Shell 放置目标，同盘默认移动）

@@ -14,6 +14,7 @@ const d2d = @import("../platform/win/d2d.zig");
 const dirscan = @import("../platform/win/dirscan.zig");
 const App = @import("App.zig");
 const binview = @import("binview.zig");
+const ziparchive = @import("../platform/win/ziparchive.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const entries = core.entries;
@@ -386,6 +387,20 @@ pub fn commit(self: *App, raw: []u16) void {
             if (std.mem.indexOfScalar(u16, z, '~') != null) {
                 const ln = win32.GetLongPathNameW(z, zin.ptr, n_max);
                 if (ln > 0 and ln < n_max) return self.navigate(zin[0..ln], .push) catch |e| self.report(e);
+            }
+            return self.navigate(normalized, .push) catch |e| self.report(e);
+        }
+        // zip 文件，或者 zip 里面的路径：当文件夹打开（资源管理器也这样）
+        if (ziparchive.splitPath(normalized)) |zlen| {
+            if (std.mem.indexOfScalar(u16, z[0..zlen], '~') != null) {
+                const save = normalized.ptr[zlen];
+                normalized.ptr[zlen] = 0;
+                const ln = win32.GetLongPathNameW(normalized.ptr[0..zlen :0], zin.ptr, n_max);
+                normalized.ptr[zlen] = save;
+                if (ln > 0 and ln + (normalized.len - zlen) < n_max) {
+                    @memcpy(zin[ln..][0 .. normalized.len - zlen], normalized[zlen..]);
+                    return self.navigate(zin[0 .. ln + normalized.len - zlen], .push) catch |e| self.report(e);
+                }
             }
             return self.navigate(normalized, .push) catch |e| self.report(e);
         }

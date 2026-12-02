@@ -126,3 +126,16 @@ test classify {
     try std.testing.expectEqual(Kind.other, classify(L("文件.文档")));
     try std.testing.expectEqual(Kind.executable, classify(L("setup.exe")));
 }
+
+/// 名字以 `.zip` 结尾（不分大小写）：资源管理器把这种文件当文件夹打开。
+pub fn isZip(name: []const u16) bool {
+    if (name.len < 4) return false;
+    const e = name[name.len - 4 ..];
+    return e[0] == '.' and (e[1] | 0x20) == 'z' and (e[2] | 0x20) == 'i' and (e[3] | 0x20) == 'p';
+}
+
+test isZip {
+    try std.testing.expect(isZip(L("C:\\a\\b.ZIP")));
+    try std.testing.expect(!isZip(L("b.zipx")));
+    try std.testing.expect(!isZip(L("zip")));
+}

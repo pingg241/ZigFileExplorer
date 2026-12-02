@@ -43,6 +43,7 @@ pub const Cmd = enum {
     empty_bin,
     terminal,
     new_window,
+    extract_all,
 };
 
 const Info = struct { label: []const u16, keys: []const u16, alias: []const u16 };
@@ -81,6 +82,7 @@ pub fn info(c: Cmd) Info {
         .empty_bin => .{ .label = L("清空回收站"), .keys = L(""), .alias = L("empty recycle bin trash") },
         .terminal => .{ .label = L("在终端中打开"), .keys = L(""), .alias = L("open in terminal powershell cmd") },
         .new_window => .{ .label = L("新建窗口"), .keys = L("Ctrl+N"), .alias = L("new window") },
+        .extract_all => .{ .label = L("全部解压"), .keys = L(""), .alias = L("extract all unzip") },
     };
 }
 

@@ -29,6 +29,7 @@ const search = @import("platform/win/search.zig");
 const com = @import("platform/win/com.zig");
 const recycle_op = @import("platform/win/recycle.zig");
 const recyclebin = @import("platform/win/recyclebin.zig");
+const ziparchive = @import("platform/win/ziparchive.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -87,6 +88,7 @@ pub fn main(init: std.process.Init) !void {
     try benchIndex(gpa, base_z);
     try benchPinyin(gpa);
     try benchRecycleBin(gpa, base_z);
+    try benchZip(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -2053,5 +2055,157 @@ fn benchMoveToBin(gpa: std.mem.Allocator, hwnd: win32.HWND, dir: []const u16) !v
     }
     var stats: fastdelete.Stats = .{};
     recyclebin.destroy(gpa, mine.items, &stats) catch {};
+    try out.flush();
+}
+
+// ============================================================================ 14. 压缩包
+
+extern "kernel32" fn GetEnvironmentVariableW([*:0]const u16, [*]u16, u32) callconv(.winapi) u32;
+const BHID_EnumItems = com.GUID.parse("{94f60519-2850-4924-aa5a-d15e84868039}");
+const IID_IEnumShellItems = com.GUID.parse("{70629033-e363-4a28-a567-0db78006e6d7}");
+
+const TreeCount = struct { files: u64 = 0, bytes: u64 = 0 };
+
+/// 递归数文件个数和字节数（NT 枚举，不跟随链接）。
+fn countTree(gpa: std.mem.Allocator, path: []const u16, acc: *TreeCount) void {
+    var nb: [4200]u16 = undefined;
+    const ntp = core.path.toNt(&nb, path) catch return;
+    var list: core.entries.List = .{};
+    defer list.deinit(gpa);
+    const raw = gpa.alignedAlloc(u8, .@"8", dirscan.buffer_size) catch return;
+    defer gpa.free(raw);
+    const never: std.atomic.Value(u32) = .init(0);
+    dirscan.scan(gpa, ntp, &list, raw[0..dirscan.buffer_size], .{ .current = &never, .mine = 0 }) catch return;
+    const s = list.items.slice();
+    for (0..list.len()) |i| {
+        const a = s.items(.attrs)[i];
+        const n = list.name(@intCast(i));
+        if (a.DIRECTORY) {
+            if (a.REPARSE_POINT or std.mem.eql(u16, n, L(".")) or std.mem.eql(u16, n, L(".."))) continue;
+            var pb: PathBuf = .{};
+            _ = pb.set(path);
+            pb.push(n);
+            countTree(gpa, pb.slice(), acc);
+        } else {
+            acc.files += 1;
+            acc.bytes += s.items(.size)[i];
+        }
+    }
+}
+
+/// Shell 的 zip 文件夹（zipfldr）：IShellFolder 枚举根下的条目并取显示名——资源管理器打开 zip 的做法。
+fn shellListZip(zip_path: [:0]const u16) !usize {
+    const sf = try shell.IShellFolder.fromPath(zip_path.ptr);
+    defer sf.release();
+    const en = try sf.enumObjects(shell.SHCONTF_FOLDERS | shell.SHCONTF_NONFOLDERS | shell.SHCONTF_INCLUDEHIDDEN);
+    defer en.release();
+    var n: usize = 0;
+    var batch: [64]?*shell.ITEMIDLIST = undefined;
+    while (true) {
+        const got = en.next(&batch);
+        if (got == 0) break;
+        for (batch[0..got]) |item| {
+            const it = item.?;
+            defer win32.CoTaskMemFree(it);
+            var sr: shell.STRRET = undefined;
+            sf.getDisplayNameOf(it, shell.SHGDN_INFOLDER, &sr) catch continue;
+            var str: ?[*:0]u16 = null;
+            if (shell.StrRetToStrW(&sr, it, &str) >= 0) win32.CoTaskMemFree(str);
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// Shell 解压：把 zip 文件夹里的全部条目用 IFileOperation::CopyItems 复制出来（资源管理器拖出 / “全部解压”走的也是 zipfldr）。
+fn shellExtractZip(zip_path: [:0]const u16, dest: [:0]const u16) !void {
+    const zi = try shell.IShellItem.fromPath(zip_path.ptr);
+    defer zi.release();
+    var en: ?*anyopaque = null;
+    try com.check(com.call(fn (*shell.IShellItem, ?*anyopaque, *const com.GUID, *const com.GUID, *?*anyopaque) callconv(.winapi) com.HRESULT, zi, 3, .{ null, &BHID_EnumItems, &IID_IEnumShellItems, &en }));
+    defer com.release(en.?);
+    const di = try shell.IShellItem.fromPath(dest.ptr);
+    defer di.release();
+    const op = try shell.IFileOperation.create();
+    defer op.release();
+    try op.setOperationFlags(shell.FOF_NO_UI);
+    // IFileOperation::CopyItems（槽 17）：接受 IEnumShellItems
+    try com.check(com.call(fn (*shell.IFileOperation, *anyopaque, *shell.IShellItem) callconv(.winapi) com.HRESULT, op, 17, .{ en.?, di }));
+    try op.performOperations();
+}
+
+fn benchZip(gpa: std.mem.Allocator, base: [:0]const u16) !void {
+    try out.print("\n### 14. 压缩包：打开 zip、全部解压\n\n", .{});
+    var envbuf: [1024]u16 = undefined;
+    const n = GetEnvironmentVariableW(L("ZFE_BENCH_ZIP"), &envbuf, envbuf.len);
+    if (n == 0 or n >= envbuf.len) {
+        try out.print("（跳过：没有设置 ZFE_BENCH_ZIP）\n", .{});
+        return;
+    }
+    envbuf[n] = 0;
+    const zp = envbuf[0..n :0];
+
+    // ---- 打开并列出根文件夹
+    var ours_best: f64 = std.math.inf(f64);
+    var ours_n: usize = 0;
+    var total_entries: usize = 0;
+    for (0..3) |_| {
+        const t0 = qpc();
+        const a = try ziparchive.Archive.open(gpa, zp);
+        var list: core.entries.List = .{};
+        try a.listDir(gpa, &.{}, &list);
+        ours_best = @min(ours_best, msSince(t0));
+        ours_n = list.len();
+        total_entries = a.entries.len;
+        list.deinit(gpa);
+        a.close();
+    }
+    var shell_best: f64 = std.math.inf(f64);
+    var shell_n: usize = 0;
+    for (0..3) |_| {
+        const t0 = qpc();
+        shell_n = shellListZip(zp) catch 0;
+        shell_best = @min(shell_best, msSince(t0));
+    }
+    try out.print("压缩包里共 {d} 个条目。\n\n| 打开 zip、列出根文件夹 | 耗时 | 根下条目 |\n|---|---:|---:|\n", .{total_entries});
+    try out.print("| **zfe：映射文件 + 解析中央目录** | {d:.2} ms | {d} |\n", .{ ours_best, ours_n });
+    try out.print("| Shell：zip 文件夹（IShellFolder 枚举 + 显示名，资源管理器的做法） | {d:.2} ms | {d} |\n\n", .{ shell_best, shell_n });
+    try out.flush();
+
+    // ---- 全部解压
+    try out.print("| 全部解压 | 耗时 | 文件 | 字节 |\n|---|---:|---:|---:|\n", .{});
+    const cpus = @min(16, std.Thread.getCpuCount() catch 4);
+    const Variant = struct { name: []const u8, threads: usize, dir: []const u16 };
+    const variants = [_]Variant{
+        .{ .name = "**zfe：多线程解压**", .threads = cpus, .dir = L("zip-ours") },
+        .{ .name = "zfe：单线程", .threads = 1, .dir = L("zip-ours1") },
+    };
+    var counts: [3]TreeCount = .{ .{}, .{}, .{} };
+    for (variants, 0..) |v, vi| {
+        var d: PathBuf = .{};
+        _ = d.set(base);
+        d.push(v.dir);
+        const a = try ziparchive.Archive.open(gpa, zp);
+        defer a.close();
+        var stats: ziparchive.Stats = .{};
+        const t0 = qpc();
+        try ziparchive.extract(gpa, a, &.{}, &.{}, d.slice(), v.threads, &stats);
+        const ms = msSince(t0);
+        countTree(gpa, d.slice(), &counts[vi]);
+        try out.print("| {s}（{d} 线程） | {d:.0} ms | {d} | {d} |\n", .{ v.name, v.threads, ms, counts[vi].files, counts[vi].bytes });
+        try out.flush();
+    }
+    {
+        var d: PathBuf = .{};
+        _ = d.set(base);
+        d.push(L("zip-shell"));
+        _ = win32.CreateDirectoryW(d.z(), null);
+        const t0 = qpc();
+        const ok = if (shellExtractZip(zp, d.z())) true else |_| false;
+        const ms = msSince(t0);
+        countTree(gpa, d.slice(), &counts[2]);
+        try out.print("| Shell：IFileOperation 从 zip 文件夹复制出来 | {d:.0} ms{s} | {d} | {d} |\n", .{ ms, if (ok) "" else "（报错）", counts[2].files, counts[2].bytes });
+    }
+    try out.print("\n检查：三种做法解出的文件数和字节数{s}。\n", .{if (counts[0].files == counts[2].files and counts[0].bytes == counts[2].bytes and counts[1].files == counts[0].files) "一致" else "不一致"});
     try out.flush();
 }

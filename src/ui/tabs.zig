@@ -40,8 +40,13 @@ pub const State = struct {
     scroll: f32 = 0,
     scroll_target: f32 = 0,
     status: App.Status = .idle,
+    /// 回收站视图的条目（binview.zig）和打开着的压缩包（zipview.zig），跟着标签页走
+    bin_items: @import("binview.zig").Items = .empty,
+    zip: ?*@import("../platform/win/ziparchive.zig").Archive = null,
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
+        @import("../platform/win/recyclebin.zig").freeItems(gpa, &s.bin_items);
+        if (s.zip) |z| z.close();
         s.path.deinit(gpa);
         for (s.back.items) |p| gpa.free(p);
         s.back.deinit(gpa);

@@ -36,6 +36,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   拖放（拖到别的程序或文件夹，从别处拖进来；放到文件夹行上就放进那个文件夹）、
   Shell 右键菜单、属性；目录变化自动刷新
 - **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级、新窗口
+- **压缩包**：双击 .zip 或在地址栏输入 `…\a.zip\子文件夹` 像文件夹一样浏览（映射文件、直接读中央目录，不解压），
+  双击文件解压到临时文件夹打开，右键“解压到…”/“全部解压”多线程解压到旁边的同名文件夹（基准第 14 节和系统的 zip 文件夹对比）
 - **命令面板**（Ctrl+Shift+P）：所有命令都能搜，拼音首字母也行（`xjwjj` → 新建文件夹）；复制路径、在终端中打开
 - **删到回收站**：本地 NTFS 盘上自己写 `$I` 记录、把文件改名成 `$R`（和 Shell 在磁盘上做的完全一样，Shell 的回收站视图照常显示、能还原），
   比走 IFileOperation 快（基准第 13 节）；回收站设置成“直接删除”、超过容量、组策略、文件被占用等情况都交回 Shell 按它的规则处理
@@ -88,6 +90,7 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   entries.zig      按列存储的目录条目 + comptime 特化的排序
   natural.zig      UTF-16 自然排序比较
   search.zig       文件名匹配（多词、通配符、大小写折叠）
+  zip.zig          zip 中央目录解析、单个条目解压（store / deflate，CRC 校验，挡住 zip slip）
   pinyin.zig       拼音匹配；pinyin.bin 由 tools/gen_pinyin.py 从 pypinyin 的数据生成（MIT，见 THIRD_PARTY.md）
   textsniff.zig    文本编码判断（预览窗格）
   index.zig        整卷文件名索引（按列存储、父文件夹链判断范围、多线程搜索、增量更新）
@@ -97,6 +100,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
   mft.zig          读 MFT 建索引（FSCTL_ENUM_USN_DATA），跟着 USN 日志更新（FSCTL_READ_USN_JOURNAL）
   recyclebin.zig   读 $Recycle.Bin 的 $I / $R，自己删到回收站、还原、永久删除
   recycle.zig      删到回收站（IFileOperation + 进度回调，撤销时还原）
+  ziparchive.zig   把 zip 映射进内存当文件夹列、多线程解压
   dragdrop.zig     拖出（SHDoDragDrop）和放置目标（转给目标文件夹的 Shell 放置目标）
   fastdelete.zig fastcopy.zig search.zig watcher.zig shell.zig prevhost.zig
   com.zig d2d.zig dwrite.zig win32.zig nt.zig
@@ -104,6 +108,7 @@ src/ui/
   App.zig          窗口、输入、绘制
   binview.zig      回收站视图
   palette.zig      命令面板
+  zipview.zig      压缩包视图
   undo.zig         撤销 / 重做
   tabs.zig split.zig grid.zig preview.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig

@@ -97,6 +97,7 @@ pub fn hitTest(self: *const App, x: f32, y: f32) ?App.Hit {
 /// 进入搜索框输入（Ctrl+F / Ctrl+E / F3 / 点击）。
 pub fn beginEdit(self: *App) void {
     if (self.path.items.len == 0 or binview.active(self)) return self.setNotice("请先打开一个文件夹再搜索", .{}, false);
+    if (@import("zipview.zig").active(self)) return self.setNotice("压缩包里暂不支持搜索，请先解压", .{}, false);
     if (self.edit) |e| {
         if (self.edit_kind == .search) {
             _ = win32.SetFocus(e);
