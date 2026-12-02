@@ -48,6 +48,8 @@ pub const Palette = struct {
     thumb_hover: ColorF,
     track: ColorF,
     err: ColorF,
+    /// 成功 / 已同步（云盘状态的绿勾）
+    ok: ColorF,
     /// 原地重命名用的系统 EDIT 控件（GDI，COLORREF 格式）
     edit_text: u32,
     edit_back: u32,
@@ -81,6 +83,7 @@ pub const light: Palette = .{
     .thumb_hover = .rgba(0x000000, 0.55),
     .track = .rgba(0x000000, 0.03),
     .err = .rgb(0xC42B1C),
+    .ok = .rgb(0x0F7B0F),
     .edit_text = win32.colorref(0x1A1A1A),
     .edit_back = win32.colorref(0xFFFFFF),
 };
@@ -112,6 +115,7 @@ pub const dark: Palette = .{
     .thumb_hover = .rgba(0xFFFFFF, 0.55),
     .track = .rgba(0xFFFFFF, 0.04),
     .err = .rgb(0xFF99A4),
+    .ok = .rgb(0x6CCB5F),
     .edit_text = win32.colorref(0xFFFFFF),
     .edit_back = win32.colorref(0x2B2B2B),
 };

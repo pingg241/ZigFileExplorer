@@ -47,6 +47,8 @@ const quickpins = @import("quickpins.zig");
 const settings_mod = @import("settings.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 const columns_mod = @import("columns.zig");
+const cloudview = @import("cloudview.zig");
+const cloudroots = @import("../platform/win/cloudroots.zig");
 const drivesview = @import("drivesview.zig");
 const bgmenu = @import("bgmenu.zig");
 const fullscreen = @import("fullscreen.zig");
@@ -280,6 +282,10 @@ folder_sizes: bool = true,
 group_by: core.groups.Key = .none,
 /// 详细信息视图的列（两栏共用，存在注册表里）
 columns: columns_mod.Set = .default,
+/// “状态”列是进云盘时自动加上的（不存、离开云盘时去掉）
+auto_status: bool = false,
+/// 导航窗格里的云盘（OneDrive 等），启动时从注册表读一次
+cloud: cloudroots.Roots = .{},
 /// 正在拖动列标题的分隔线：第几条、按下时的 x、各列原来的宽度、名称列还能让出多少
 col_drag: ?struct { b: u8, x0: f32, w0: [columns_mod.max]f32, room: f32 } = null,
 groups: std.ArrayList(core.groups.Group) = .empty,
@@ -306,6 +312,8 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.gfx = try Gfx.init();
     errdefer self.gfx.deinit();
     try self.nav.init(gpa);
+    self.cloud = cloudroots.list(gpa) catch .{};
+    self.nav.setCloud(gpa, self.cloud.items);
     try self.tabs.init(gpa);
 
     const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null) orelse return error.NoModule);
@@ -398,6 +406,7 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
         try self.path.appendSlice(self.gpa, target);
         self.updateTitle();
         addressbar.rebuild(self);
+        cloudview.syncColumns(self);
     }
 
     if (!binview.active(self)) binview.clear(self);
@@ -1453,7 +1462,7 @@ fn onMouseUp(self: *App, x: f32, y: f32) void {
         self.tabs.drag = null;
         if (self.col_drag != null) {
             self.col_drag = null;
-            columns_mod.save(&self.columns);
+            self.saveColumns();
         }
         _ = win32.ReleaseCapture();
         self.invalidate();
@@ -2412,7 +2421,7 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
         .nav_row => |i| {
             const n = self.nav.nodes.items[i];
             const p: []const u16 = switch (n.kind) {
-                .known, .pinned, .drive, .folder => n.path,
+                .cloud, .known, .pinned, .drive, .folder => n.path,
                 .bin => L("::{645FF040-5081-101B-9F08-00AA002F954E}"),
                 .separator, .computer => return null,
             };
@@ -2661,7 +2670,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         },
         .fit_columns => {
             for (0..self.columns.n) |i| self.fitColumn(i);
-            columns_mod.save(&self.columns);
+            self.saveColumns();
             self.invalidate();
         },
         .map_drive => netview.mapDrive(self),
@@ -3089,7 +3098,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
                 .header_split => |b| {
                     self.col_drag = null;
                     if (b == 0) self.fitName() else self.fitColumn(b - 1);
-                    columns_mod.save(&self.columns);
+                    self.saveColumns();
                     self.invalidate();
                 },
                 else => {},
@@ -3182,6 +3191,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.del_jobs.deinit(self.gpa);
             self.clearBatch();
             self.rename_batch.deinit(self.gpa);
+            self.cloud.deinit(self.gpa);
             win32.PostQuitMessage(0);
             return 0;
         },
@@ -3650,6 +3660,10 @@ const DetailRows = struct {
         for (self.columns.slice(), 0..) |col, ci| {
             const r = self.colRect(ci);
             if (r.left >= cr) break;
+            if (col.kind == .status) {
+                if (!drives_view) cloudview.paintStatus(self, p, r.left + pad + 8, y + row_h / 2, a);
+                continue;
+            }
             const t = self.cellText(col.kind, idx, a, drives_view, tbuf);
             if (t.len == 0) continue;
             const right_align = columns_mod.rightAligned(col.kind);
@@ -3690,7 +3704,12 @@ fn cellText(self: *App, kind: columns_mod.Kind, idx: u32, a: entries.Attributes,
             if (drives_view) return &.{};
             return entries.attrLetters(a, buf[0..8]);
         },
+        .status => return &.{}, // 画成图标（cloudview.paintStatus）
     }
+}
+
+pub fn saveColumns(self: *const App) void {
+    columns_mod.save(&self.columns, if (self.auto_status) .status else null);
 }
 
 /// 最多量多少行（大文件夹里双击分隔线也要立刻有反应）。

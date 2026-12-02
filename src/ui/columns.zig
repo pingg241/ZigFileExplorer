@@ -11,7 +11,7 @@ const App = @import("App.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
-pub const Kind = enum(u8) { modified, type, size, created, accessed, attributes };
+pub const Kind = enum(u8) { modified, type, size, created, accessed, attributes, status };
 
 pub const max = std.enums.values(Kind).len;
 pub const min_w: f32 = 48;
@@ -50,14 +50,15 @@ pub const Set = struct {
         return null;
     }
 
-    /// 打开 / 关掉一列。新列加在“大小”前面（大小靠右对齐，放最后好看），没有大小就加在最后。
+    /// 打开 / 关掉一列。新列加在“大小”前面（大小靠右对齐，放最后好看），没有大小就加在最后；
+    /// “状态”列紧挨着名称（资源管理器在 OneDrive 里就是这样排的）。
     pub fn toggle(s: *Set, k: Kind) void {
         if (s.indexOf(k)) |i| {
             std.mem.copyForwards(Col, s.cols[i .. s.n - 1], s.cols[i + 1 .. s.n]);
             s.n -= 1;
             return;
         }
-        const at = if (k != .size) (s.indexOf(.size) orelse s.n) else s.n;
+        const at = if (k == .status) 0 else if (k != .size) (s.indexOf(.size) orelse s.n) else s.n;
         std.mem.copyBackwards(Col, s.cols[at + 1 .. s.n + 1], s.cols[at..s.n]);
         s.cols[at] = .{ .kind = k, .width = defaultWidth(k) };
         s.n += 1;
@@ -98,6 +99,7 @@ pub fn defaultWidth(k: Kind) f32 {
         .type => 140,
         .size => 110,
         .attributes => 72,
+        .status => 64,
     };
 }
 
@@ -109,6 +111,7 @@ pub fn label(k: Kind, recycle: bool) []const u16 {
         .created => L("创建日期"),
         .accessed => L("访问日期"),
         .attributes => L("属性"),
+        .status => L("状态"),
     };
 }
 
@@ -120,6 +123,7 @@ pub fn sortKey(k: Kind) core.entries.SortKey {
         .created => .created,
         .accessed => .accessed,
         .attributes => .attributes,
+        .status => .status,
     };
 }
 
@@ -147,13 +151,17 @@ pub fn load() Set {
     return s;
 }
 
-pub fn save(s: *const Set) void {
+/// `skip`：不存的那一列（进云盘时自动加上的“状态”列）。
+pub fn save(s: *const Set, skip: ?Kind) void {
     var buf: [2 * max]u8 = undefined;
-    for (s.slice(), 0..) |c, i| {
-        buf[2 * i] = @backingInt(c.kind);
-        buf[2 * i + 1] = @intFromFloat(std.math.clamp(@round(c.width / 2), 0, 255));
+    var n: usize = 0;
+    for (s.slice()) |c| {
+        if (skip == c.kind) continue;
+        buf[2 * n] = @backingInt(c.kind);
+        buf[2 * n + 1] = @intFromFloat(std.math.clamp(@round(c.width / 2), 0, 255));
+        n += 1;
     }
-    _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, zfe_key, L("Columns"), win32.REG_BINARY, &buf, @intCast(2 * s.n));
+    _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, zfe_key, L("Columns"), win32.REG_BINARY, &buf, @intCast(2 * n));
 }
 
 // ---- 列标题右键菜单
@@ -162,7 +170,7 @@ pub fn headerMenu(self: *App, pt: win32.POINT) void {
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
     _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_CHECKED | win32.MF_GRAYED, 1, L("名称"));
-    const all = [_]Kind{ .modified, .type, .size, .created, .accessed, .attributes };
+    const all = [_]Kind{ .modified, .type, .size, .created, .accessed, .attributes, .status };
     for (all) |k| {
         var z: [16:0]u16 = @splat(0);
         const t = label(k, false);
@@ -188,7 +196,9 @@ pub fn headerMenu(self: *App, pt: win32.POINT) void {
             self.resort();
         }
     } else return;
-    save(&self.columns);
+    // 手动开关过“状态”列，就不再当成自动加的
+    if (cmd == 100 + @as(usize, @backingInt(Kind.status)) or cmd == 2) self.auto_status = false;
+    self.saveColumns();
     self.invalidate();
 }
 
@@ -210,4 +220,6 @@ test "增减列、分隔线拖动" {
     try std.testing.expectEqual(@as(f32, 320 - min_w), s.cols[0].width);
     s.dragSplit(0, w0, -500, 100);
     try std.testing.expectEqual(@as(f32, 260), s.cols[0].width); // 名称最多让出 100
+    s.toggle(.status);
+    try std.testing.expectEqual(Kind.status, s.cols[0].kind); // 状态紧挨名称
 }

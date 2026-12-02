@@ -36,6 +36,7 @@ const foldersize = @import("platform/win/foldersize.zig");
 const contentsearch = @import("platform/win/contentsearch.zig");
 const netshare = @import("platform/win/netshare.zig");
 const volinfo = @import("platform/win/volinfo.zig");
+const cloudroots = @import("platform/win/cloudroots.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -117,6 +118,7 @@ pub fn main(init: std.process.Init) !void {
     try benchXz(gpa);
     try benchVolumes();
     try benchNewMenu(base_z);
+    try benchCloudRoots();
 }
 
 fn windowsBuild() u32 {
@@ -3332,6 +3334,83 @@ fn benchNewMenu(base: [:0]const u16) !void {
     }
     try out.print("\n", .{});
     try out.flush();
+}
+
+// ---------------------------------------------------------------- 25. 导航窗格的云盘
+
+/// 导航窗格里的云盘（OneDrive 等）：zfe 按微软给云存储提供程序的文档直接读注册表（cloudroots.zig）；
+/// 资源管理器是枚举桌面外壳文件夹里要进导航窗格的项（SHCONTF_NAVIGATION_ENUM），云盘是其中一部分。
+/// 两边各跑一遍，列出拿到的项，再比耗时。
+fn benchCloudRoots() !void {
+    try out.print("\n### 25. 导航窗格的云盘（OneDrive 等）\n\n", .{});
+    try out.flush();
+    const gpa = std.heap.page_allocator;
+    var roots = try cloudroots.list(gpa);
+    try out.print("zfe 读到 {d} 个云盘", .{roots.items.len});
+    for (roots.items, 0..) |r, i| try out.print("{s}「{f}」", .{ if (i == 0) "：" else "、", std.unicode.fmtUtf16Le(r.label) });
+    try out.print("\n\n", .{});
+    roots.deinit(gpa);
+
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    var shell_items: usize = 0;
+    var best_reg: f64 = std.math.inf(f64);
+    var best_shell: f64 = std.math.inf(f64);
+    const rounds = 20;
+    for (0..5) |round| {
+        var t0 = qpc();
+        for (0..rounds) |_| {
+            var rs = try cloudroots.list(gpa);
+            rs.deinit(gpa);
+        }
+        best_reg = @min(best_reg, msSince(t0));
+        t0 = qpc();
+        for (0..rounds) |k| {
+            const n = shellNavItems(if (round == 0 and k == 0) &names else null) catch |e| {
+                try out.print("桌面外壳文件夹枚举失败：{t}\n", .{e});
+                try out.flush();
+                return;
+            };
+            if (round == 0 and k == 0) shell_items = n;
+        }
+        best_shell = @min(best_shell, msSince(t0));
+    }
+    try out.print("资源管理器的枚举拿到 {d} 项：{s}\n\n", .{ shell_items, names.items });
+    try out.print("| 做法 | 每次（{d} 次一轮，5 轮取最快） |\n|---|---:|\n", .{rounds});
+    try out.print("| zfe：读注册表（NameSpace + CLSID） | {d:.3} ms |\n", .{best_reg / rounds});
+    try out.print("| SHGetDesktopFolder + EnumObjects(SHCONTF_NAVIGATION_ENUM) + GetDisplayNameOf | {d:.3} ms |\n", .{best_shell / rounds});
+    try out.flush();
+}
+
+/// 资源管理器导航窗格顶层项的枚举；`names` 不为 null 时把显示名用“、”连起来放进去。返回项数。
+fn shellNavItems(names: ?*std.ArrayList(u8)) !usize {
+    var desk: ?*shell.IShellFolder = null;
+    try com.check(shell.SHGetDesktopFolder(&desk));
+    defer desk.?.release();
+    const e = try desk.?.enumObjects(shell.SHCONTF_FOLDERS | shell.SHCONTF_NAVIGATION_ENUM);
+    defer e.release();
+    var n: usize = 0;
+    var buf: [16]?*shell.ITEMIDLIST = undefined;
+    while (true) {
+        const got = e.next(&buf);
+        if (got == 0) break;
+        for (buf[0..got]) |pidl| {
+            defer win32.CoTaskMemFree(pidl);
+            var sr: shell.STRRET = undefined;
+            desk.?.getDisplayNameOf(pidl.?, shell.SHGDN_NORMAL, &sr) catch continue;
+            var str: ?[*:0]u16 = null;
+            if (shell.StrRetToStrW(&sr, pidl, &str) < 0) continue;
+            defer win32.CoTaskMemFree(str);
+            n += 1;
+            if (names) |l| {
+                if (l.items.len > 0) try l.appendSlice(std.heap.page_allocator, "、");
+                var tmp: [256]u8 = undefined;
+                const s8 = std.unicode.utf16LeToUtf8(&tmp, std.mem.span(str.?)[0..@min(std.mem.span(str.?).len, 80)]) catch 0;
+                try l.appendSlice(std.heap.page_allocator, tmp[0..s8]);
+            }
+        }
+    }
+    return n;
 }
 
 fn msBetween(a: i64, b: i64) f64 {

@@ -1,4 +1,6 @@
 //! 左侧导航窗格，布局和 Windows 11 资源管理器一样：
+//!   云盘（OneDrive 等，platform/win/cloudroots.zig；没有就不显示这一组）
+//!   ──────
 //!   桌面 / 下载 / 文档 / 图片 / 音乐 / 视频（已知文件夹，SHGetKnownFolderPath）
 //!   快速访问里固定的其他文件夹（和资源管理器共用，后台读出来后再插进来）
 //!   回收站
@@ -18,6 +20,7 @@ const dirscan = @import("../platform/win/dirscan.zig");
 const App = @import("App.zig");
 const binview = @import("binview.zig");
 const quickaccess = @import("../platform/win/quickaccess.zig");
+const cloudroots = @import("../platform/win/cloudroots.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const Allocator = std.mem.Allocator;
@@ -31,7 +34,7 @@ pub const default_w: f32 = 230;
 /// 拖动调整宽度的热区（右边缘两侧各几 DIP）
 pub const grip: f32 = 4;
 
-pub const Kind = enum { known, pinned, bin, separator, computer, drive, folder };
+pub const Kind = enum { cloud, known, pinned, bin, separator, computer, drive, folder };
 
 pub const Node = struct {
     kind: Kind,
@@ -42,6 +45,8 @@ pub const Node = struct {
     /// 规范化 Win32 路径；“此电脑”是空串
     path: []u16,
     label: []u16,
+    /// 云盘节点的“::{CLSID}”（拿系统图标用；指向 App.cloud 里的字符串）
+    shell_id: []const u16 = &.{},
 };
 
 pub const Pane = struct {
@@ -159,7 +164,7 @@ pub const Pane = struct {
         for (pane.nodes.items, 0..) |n, i| {
             if (n.kind == .separator) continue;
             if (n.path.len != path.len or !eqlIgnoreCase(n.path, path)) continue;
-            if (n.kind == .known or n.kind == .pinned) {
+            if (n.kind == .known or n.kind == .pinned or n.kind == .cloud) {
                 if (fallback == null) fallback = i;
                 continue;
             }
@@ -192,6 +197,18 @@ pub const Pane = struct {
             pane.add(gpa, at, .pinned, 0, it.path, it.label) catch return;
             at += 1;
         }
+    }
+
+    /// 云盘放在最上面一组，后面一条分隔线（资源管理器里 OneDrive 和“主文件夹”在同一组）。
+    pub fn setCloud(pane: *Pane, gpa: Allocator, roots: []const cloudroots.Root) void {
+        if (roots.len == 0) return;
+        var at: usize = 0;
+        for (roots) |*r| {
+            pane.add(gpa, at, .cloud, 0, r.path, r.label) catch return;
+            pane.nodes.items[at].shell_id = r.shellId();
+            at += 1;
+        }
+        pane.add(gpa, at, .separator, 0, &.{}, &.{}) catch {};
     }
 
     pub fn contentHeight(pane: *const Pane) f32 {
@@ -382,6 +399,7 @@ fn iconAsk(n: Node) @import("icons.zig").Ask {
         .drive => .{ .kind = .drive, .id = n.path[0..@min(2, n.path.len)] },
         .computer => .{ .kind = .shell, .id = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") },
         .bin => .{ .kind = .shell, .id = L("::{645FF040-5081-101B-9F08-00AA002F954E}") },
+        .cloud => .{ .kind = .shell, .id = n.shell_id },
         .known, .pinned => blk: {
             const cut = std.mem.lastIndexOfScalar(u16, n.path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.path[0..cut], .id = n.path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };

@@ -31,7 +31,7 @@ pub const Entry = struct {
 };
 
 /// 排序 / 列。前四个是资源管理器详细信息视图的默认列，后面是可以在列标题右键菜单里加上的列。
-pub const SortKey = enum { name, size, modified, type, created, accessed, attributes };
+pub const SortKey = enum { name, size, modified, type, created, accessed, attributes, status };
 
 /// 和资源管理器“显示隐藏的项目 / 隐藏受保护的操作系统文件”一样的过滤规则（进程内全局，UI 线程写，
 /// 扫描线程在排序时读一次）。`show_hidden` 关时不显示带 HIDDEN 属性的项；`show_protected` 关时不显示
@@ -263,6 +263,25 @@ pub fn attrLetters(a: Attributes, buf: *[8]u16) []const u16 {
     return buf[0..n];
 }
 
+/// 云盘（OneDrive 等）里一项的同步状态，只看属性（OneDrive 文档：
+/// https://learn.microsoft.com/en-us/sharepoint/files-on-demand-windows ）：
+/// PINNED = 始终保留在此设备上，UNPINNED = 仅联机可用，都没有 = 在此设备上可用。
+/// RECALL_ON_DATA_ACCESS（内容不全在本地）和 OFFLINE 也算仅联机可用。
+pub const CloudState = enum(u8) { online, local, pinned };
+
+pub fn cloudState(a: Attributes) CloudState {
+    if (a.PINNED) return .pinned;
+    if (a.UNPINNED or a.RECALL_ON_DATA_ACCESS or a.OFFLINE) return .online;
+    return .local;
+}
+
+test "云盘同步状态" {
+    try std.testing.expectEqual(CloudState.pinned, cloudState(.{ .PINNED = true, .ARCHIVE = true }));
+    try std.testing.expectEqual(CloudState.online, cloudState(.{ .UNPINNED = true }));
+    try std.testing.expectEqual(CloudState.online, cloudState(.{ .RECALL_ON_DATA_ACCESS = true }));
+    try std.testing.expectEqual(CloudState.local, cloudState(.{ .ARCHIVE = true }));
+}
+
 fn attrKey(a: Attributes) u64 {
     var buf: [8]u16 = undefined;
     const l = attrLetters(a, &buf);
@@ -287,6 +306,7 @@ fn Comparator(comptime key: SortKey, comptime dir: Direction) type {
                 .created => std.math.order(c.ctime[a], c.ctime[b]),
                 .accessed => std.math.order(c.atime[a], c.atime[b]),
                 .attributes => std.math.order(attrKey(c.attrs[a]), attrKey(c.attrs[b])),
+                .status => std.math.order(@backingInt(cloudState(c.attrs[a])), @backingInt(cloudState(c.attrs[b]))),
             };
             if (key != .name and o == .eq) o = natural.compare(c.nameOf(a), c.nameOf(b));
             if (o == .eq) o = natural.compare(c.fullName(a), c.fullName(b));

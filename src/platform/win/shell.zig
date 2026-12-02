@@ -112,6 +112,9 @@ pub const IFileOperation = opaque {
 pub const SHCONTF_FOLDERS = 0x20;
 pub const SHCONTF_NONFOLDERS = 0x40;
 pub const SHCONTF_INCLUDEHIDDEN = 0x80;
+pub const SHCONTF_NAVIGATION_ENUM = 0x1000; // shobjidl.h：导航窗格要显示的项
+pub const SHGDN_NORMAL = 0x0;
+pub extern "shell32" fn SHGetDesktopFolder(*?*IShellFolder) callconv(.winapi) HRESULT;
 pub const SHGDN_INFOLDER = 0x1;
 pub const SHGDN_FORPARSING = 0x8000;
 
