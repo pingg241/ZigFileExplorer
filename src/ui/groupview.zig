@@ -109,7 +109,7 @@ pub fn rankItems(self: *App, key: Key, order: []const u32, ranks: []u16) ?usize 
             const sz = s.items(.size);
             for (order, ranks) |idx, *r| r.* = if (attrs[idx].DIRECTORY) 0 else 1 + groups.sizeRank(rr, sz[idx]);
         },
-        .dimensions, .duration, .authors, .title, .tags => {
+        .dimensions, .duration, .authors, .title, .tags, .rating => {
             n_ranks = propRanks(self, key, order, ranks) orelse return null;
         },
         .type => {
@@ -211,7 +211,7 @@ pub fn rankLabel(self: *App, key: Key, rank: u16, idx: u32, buf: *[40]u16) []con
             const a = self.list.items.items(.attrs)[idx];
             break :blk self.type_names.get(self.list.baseName(idx), a.DIRECTORY);
         },
-        .dimensions, .duration, .authors, .title, .tags => unreachable, // 上面处理了
+        .dimensions, .duration, .authors, .title, .tags, .rating => unreachable, // 上面处理了
     };
 }
 

@@ -12,7 +12,7 @@ const App = @import("App.zig");
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
 /// 后五个是 Shell 属性列（propcols.zig 在后台线程读）。
-pub const Kind = enum(u8) { modified, type, size, created, accessed, attributes, status, dimensions, duration, authors, title, tags };
+pub const Kind = enum(u8) { modified, type, size, created, accessed, attributes, status, dimensions, duration, authors, title, tags, rating };
 
 pub const max = std.enums.values(Kind).len;
 pub const min_w: f32 = 48;
@@ -104,6 +104,7 @@ pub fn defaultWidth(k: Kind) f32 {
         .dimensions => 110,
         .duration => 90,
         .authors, .title, .tags => 150,
+        .rating => 100,
     };
 }
 
@@ -121,6 +122,7 @@ pub fn label(k: Kind, recycle: bool) []const u16 {
         .authors => L("作者"),
         .title => L("标题"),
         .tags => L("标记"),
+        .rating => L("分级"),
     };
 }
 
@@ -139,6 +141,7 @@ pub fn sortKey(k: Kind) ?core.entries.SortKey {
         .authors => .authors,
         .title => .title,
         .tags => .tags,
+        .rating => .rating,
     };
 }
 
@@ -185,7 +188,7 @@ pub fn headerMenu(self: *App, pt: win32.POINT) void {
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
     _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_CHECKED | win32.MF_GRAYED, 1, L("名称"));
-    const all = [_]Kind{ .modified, .type, .size, .created, .accessed, .attributes, .status, .dimensions, .duration, .authors, .title, .tags };
+    const all = [_]Kind{ .modified, .type, .size, .created, .accessed, .attributes, .status, .dimensions, .duration, .authors, .title, .tags, .rating };
     for (all) |k| {
         if (k == .dimensions) _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
         var z: [16:0]u16 = @splat(0);

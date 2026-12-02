@@ -1268,9 +1268,9 @@ jobs:
           if ($p.HasExited) { throw "zfe.exe 打开预览窗格后退出，代码 $($p.ExitCode)" }
           "✓ 预览窗格"
 
-          # 属性列：命令面板「选择详细信息视图的列」弹出列菜单，从底部往上数第 7 项是「尺寸」、第 6 项是「时长」
+          # 属性列：命令面板「选择详细信息视图的列」弹出列菜单，从底部往上数第 8 项是「尺寸」、第 7 项是「时长」
           Get-ChildItem C:\Windows\Media\*.wav -ErrorAction SilentlyContinue | Select-Object -First 3 | Copy-Item -Destination $pics.FullName
-          foreach ($ups in 7, 6) {
+          foreach ($ups in 8, 7) {
             [System.Windows.Forms.SendKeys]::SendWait('^+p')
             Start-Sleep -Milliseconds 500
             [System.Windows.Forms.SendKeys]::SendWait('choose columns')

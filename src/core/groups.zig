@@ -24,6 +24,7 @@ pub const Key = enum(u8) {
     authors,
     title,
     tags,
+    rating,
 
     pub fn label(k: Key) []const u8 {
         return switch (k) {
@@ -39,6 +40,7 @@ pub const Key = enum(u8) {
             .authors => "作者",
             .title => "标题",
             .tags => "标记",
+            .rating => "分级",
         };
     }
 

@@ -116,6 +116,7 @@ pub fn keyOf(self: *const App, col: u8) ?Key {
         .authors => .authors,
         .title => .title,
         .tags => .tags,
+        .rating => .rating,
         else => null,
     };
 }

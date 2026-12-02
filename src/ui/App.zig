@@ -3176,6 +3176,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .sort_accessed => self.setSort(.accessed),
         .sort_attributes => self.setSort(.attributes),
         .sort_dimensions => self.setSort(.dimensions),
+        .sort_rating => self.setSort(.rating),
         .sort_duration => self.setSort(.duration),
         .group_none => self.setGroup(.none),
         .group_name => self.setGroup(.name),
@@ -3187,6 +3188,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .group_dimensions => self.setGroup(.dimensions),
         .group_duration => self.setGroup(.duration),
         .group_authors => self.setGroup(.authors),
+        .group_rating => self.setGroup(.rating),
         .choose_columns => {
             // 菜单出现在列标题下面（和右键列标题一样）
             var pt: win32.POINT = .{ .x = @intFromFloat(self.nameRight() * self.dpi / 96), .y = @intFromFloat(self.listTop() * self.dpi / 96) };
@@ -4349,7 +4351,7 @@ pub fn cellText(self: *App, kind: columns_mod.Kind, idx: u32, a: entries.Attribu
             return entries.attrLetters(a, buf[0..8]);
         },
         .status => return &.{}, // 画成图标（cloudview.paintStatus）
-        .dimensions, .duration, .authors, .title, .tags => return propcols.cellText(self, kind, idx, buf),
+        .dimensions, .duration, .authors, .title, .tags, .rating => return propcols.cellText(self, kind, idx, buf),
     }
 }
 

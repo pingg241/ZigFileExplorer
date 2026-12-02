@@ -32,7 +32,7 @@ pub const Entry = struct {
 
 /// 排序 / 列。前四个是资源管理器详细信息视图的默认列，后面是可以在列标题右键菜单里加上的列。
 /// dimensions 以后是 Shell 属性列：值不在列表里，排序时由调用方通过 `Ext` 传进来。
-pub const SortKey = enum { name, size, modified, type, created, accessed, attributes, status, dimensions, duration, authors, title, tags };
+pub const SortKey = enum { name, size, modified, type, created, accessed, attributes, status, dimensions, duration, authors, title, tags, rating };
 
 /// 按 Shell 属性列排序（值要另外读）。
 pub fn isExt(key: SortKey) bool {
@@ -327,7 +327,7 @@ fn Comparator(comptime key: SortKey, comptime dir: Direction) type {
 
             // 属性列：没有值的总在最后（不随方向反过来）
             switch (key) {
-                .dimensions, .duration => {
+                .dimensions, .duration, .rating => {
                     const ma = c.num(a) == ext_missing;
                     if (ma != (c.num(b) == ext_missing)) return !ma;
                 },
@@ -348,7 +348,7 @@ fn Comparator(comptime key: SortKey, comptime dir: Direction) type {
                 .accessed => std.math.order(c.atime[a], c.atime[b]),
                 .attributes => std.math.order(attrKey(c.attrs[a]), attrKey(c.attrs[b])),
                 .status => std.math.order(@backingInt(cloudState(c.attrs[a])), @backingInt(cloudState(c.attrs[b]))),
-                .dimensions, .duration => std.math.order(c.num(a), c.num(b)),
+                .dimensions, .duration, .rating => std.math.order(c.num(a), c.num(b)),
                 .authors, .title, .tags => natural.compare(c.text(a), c.text(b)),
             };
             if (key != .name and o == .eq) o = natural.compare(c.nameOf(a), c.nameOf(b));

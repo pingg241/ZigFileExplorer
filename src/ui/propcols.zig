@@ -103,7 +103,7 @@ fn clearMap(s: *State, gpa: std.mem.Allocator) void {
 
 pub fn isProp(k: columns.Kind) bool {
     return switch (k) {
-        .dimensions, .duration, .authors, .title, .tags => true,
+        .dimensions, .duration, .authors, .title, .tags, .rating => true,
         else => false,
     };
 }
@@ -115,6 +115,7 @@ fn wantOf(k: columns.Kind) Want {
         .authors => .{ .authors = true },
         .title => .{ .title = true },
         .tags => .{ .tags = true },
+        .rating => .{ .rating = true },
         else => .{},
     };
 }
@@ -139,6 +140,7 @@ pub fn kindOfGroup(key: core.groups.Key) ?columns.Kind {
         .authors => .authors,
         .title => .title,
         .tags => .tags,
+        .rating => .rating,
         else => null,
     };
 }
@@ -150,6 +152,7 @@ fn kindOfSort(key: core.entries.SortKey) ?columns.Kind {
         .authors => .authors,
         .title => .title,
         .tags => .tags,
+        .rating => .rating,
         else => null,
     };
 }
@@ -250,6 +253,10 @@ pub fn groupVals(self: *App, kind: columns.Kind, arena: std.mem.Allocator) ?[]co
                 break :blk .{ .has = true, .num = std.math.mul(u64, sz.w, sz.h) catch std.math.maxInt(u64), .text = txt };
             } else .{ .has = false },
             .duration => if (p.duration_ms) |ms| .{ .has = true, .num = ms } else .{ .has = false },
+            .rating => blk: {
+                const stars = mediaprops.starsOfRating(p.rating orelse 0);
+                break :blk if (stars == 0) .{ .has = false } else .{ .has = true, .num = stars };
+            },
             else => blk: {
                 var buf: [40]u16 = undefined;
                 const txt = format(p, kind, &buf); // 文字类直接返回缓存里的，不用 buf
@@ -274,7 +281,7 @@ fn valsOf(self: *App, kind: columns.Kind, missing_out: *bool) SortVals {
     const n = self.list.len();
     const need = wanted(self);
     var v: SortVals = .{};
-    const numeric = kind == .dimensions or kind == .duration;
+    const numeric = kind == .dimensions or kind == .duration or kind == .rating;
     if (numeric) {
         v.num = self.gpa.alloc(u64, n) catch return .{};
         v.ext.num = v.num;
@@ -292,6 +299,7 @@ fn valsOf(self: *App, kind: columns.Kind, missing_out: *bool) SortVals {
         if (numeric) {
             v.num[i] = switch (kind) {
                 .dimensions => if (p.size) |sz| std.math.mul(u64, sz.w, sz.h) catch core.entries.ext_missing - 1 else core.entries.ext_missing,
+                .rating => if (p.rating) |r| (if (r > 0) r else core.entries.ext_missing) else core.entries.ext_missing,
                 else => p.duration_ms orelse core.entries.ext_missing,
             };
         } else {
@@ -313,6 +321,7 @@ pub fn format(p: mediaprops.Props, kind: columns.Kind, buf: *[40]u16) []const u1
         .authors => p.authors orelse &.{},
         .title => p.title orelse &.{},
         .tags => p.tags orelse &.{},
+        .rating => starsText(buf, mediaprops.starsOfRating(p.rating orelse 0)),
         else => &.{},
     };
 }
@@ -326,6 +335,13 @@ pub fn write(self: *App, idx: u32, edit: mediaprops.Edit) void {
     e.text = self.gpa.dupe(u16, edit.text) catch return;
     const all: Want = .{ .size = true, .duration = true, .authors = true, .title = true, .tags = true, .rating = true };
     if (!enqueueEdit(self, full, orWant(all, wanted(self)), e)) self.gpa.free(e.text);
+}
+
+/// 分级显示成五颗星（实心的是得到的星数）；没有分级显示空。
+fn starsText(buf: *[40]u16, n: u32) []const u16 {
+    if (n == 0) return &.{};
+    for (0..5) |i| buf[i] = if (i < n) 0x2605 else 0x2606; // ★ ☆
+    return buf[0..5];
 }
 
 fn enqueue(self: *App, full: []const u16, want: Want) void {
