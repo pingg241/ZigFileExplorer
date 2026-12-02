@@ -22,6 +22,7 @@ const fastdelete = @import("platform/win/fastdelete.zig");
 const shell = @import("platform/win/shell.zig");
 const fastcopy = @import("platform/win/fastcopy.zig");
 const icons = @import("ui/icons.zig");
+const search = @import("platform/win/search.zig");
 const com = @import("platform/win/com.zig");
 
 const windows = std.os.windows;
@@ -75,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
     try benchCopyBig(gpa, base_z, scale);
     try benchMove(gpa, base_z, scale);
     try benchIcons(gpa, scale);
+    try benchSearch(gpa);
 }
 
 fn windowsBuild() u32 {
@@ -1222,4 +1224,101 @@ fn benchIcons(gpa: std.mem.Allocator, scale: u32) !void {
         try out.flush();
     }
     try out.print("\n两轮取好的一轮，系统图像列表已经热了。zfe 的数字包含把图标转成 Direct2D 能用的预乘像素；另外三种只取到 HICON / HBITMAP 序号为止，还没画。\n", .{});
+}
+
+// ============================================================================ 8. 递归搜索文件名
+
+const SearchFn = *const fn (gpa: std.mem.Allocator, root: [:0]const u16, m: *const core.search.Matcher) anyerror!usize;
+
+fn searchZfe(comptime threads: u32) SearchFn {
+    return struct {
+        fn f(gpa: std.mem.Allocator, root: [:0]const u16, m: *const core.search.Matcher) !usize {
+            var ntb: [4200]u16 = undefined;
+            var sink: search.Sink = .{ .hwnd = null, .msg = 0, .gen = 0 };
+            defer sink.batch.deinit(gpa);
+            var never: std.atomic.Value(u32) = .init(0);
+            try search.run(gpa, toNt(&ntb, root), m, &sink, .{ .current = &never, .mine = 0 }, threads);
+            return sink.batch.len();
+        }
+    }.f;
+}
+
+/// 传统写法：FindFirstFileExW（Basic + LARGE_FETCH，已经是 Win32 最快的组合）逐层递归，单线程。
+fn searchFind(gpa: std.mem.Allocator, root: [:0]const u16, m: *const core.search.Matcher) !usize {
+    var pb: PathBuf = .{};
+    _ = pb.set(root);
+    var found: usize = 0;
+    try searchFindRec(gpa, &pb, m, &found);
+    return found;
+}
+
+fn searchFindRec(gpa: std.mem.Allocator, pb: *PathBuf, m: *const core.search.Matcher, found: *usize) !void {
+    const base = pb.len;
+    pb.push(L("*"));
+    var fd: win32.WIN32_FIND_DATAW = undefined;
+    const h = win32.FindFirstFileExW(pb.z(), win32.FindExInfoBasic, &fd, win32.FindExSearchNameMatch, null, win32.FIND_FIRST_EX_LARGE_FETCH);
+    pb.len = base;
+    pb.buf[base] = 0;
+    if (h == win32.INVALID_HANDLE_VALUE) return;
+    defer _ = win32.FindClose(h);
+    while (true) {
+        const name = std.mem.sliceTo(&fd.cFileName, 0);
+        if (!(name.len == 1 and name[0] == '.') and !(name.len == 2 and name[0] == '.' and name[1] == '.')) {
+            if (m.matches(name)) found.* += 1;
+            const attrs: windows.FILE.ATTRIBUTE = @bitCast(fd.dwFileAttributes);
+            if (attrs.DIRECTORY and !attrs.REPARSE_POINT and pb.len + name.len + 2 < pb.buf.len) {
+                pb.push(name);
+                try searchFindRec(gpa, pb, m, found);
+                pb.len = base;
+                pb.buf[base] = 0;
+            }
+        }
+        if (!win32.FindNextFileW(h, &fd).toBool()) break;
+    }
+}
+
+fn benchSearch(gpa: std.mem.Allocator) !void {
+    var win_buf: [300]u16 = undefined;
+    const sl = win32.GetSystemDirectoryW(&win_buf, win_buf.len);
+    if (sl < 4) return;
+    // C:\Windows\System32 → C:\Windows
+    const cut = std.mem.lastIndexOfScalar(u16, win_buf[0..sl], '\\') orelse return;
+    win_buf[cut] = 0;
+    const root: [:0]const u16 = win_buf[0..cut :0];
+
+    const queries = [_][]const u16{ L("*.dll"), L("config") };
+    const methods = [_]struct { label: []const u8, f: SearchFn }{
+        .{ .label = "**NT 枚举 + 多线程（zfe 采用）**", .f = searchZfe(0) },
+        .{ .label = "NT 枚举，单线程", .f = searchZfe(1) },
+        .{ .label = "FindFirstFileExW 递归（Basic + LARGE_FETCH）", .f = searchFind },
+    };
+    try out.print("\n### 8. 在 C:\\Windows 里递归搜索文件名（不用索引，不进入目录联接）\n\n", .{});
+    try out.print("| 查询 | 做法 | 耗时 | 命中 | 相对 zfe |\n|---|---|---:|---:|---:|\n", .{});
+    try out.flush();
+    for (queries) |q| {
+        var m = (try core.search.Matcher.init(gpa, q)).?;
+        defer m.deinit(gpa);
+        var zfe_ms: f64 = 0;
+        for (methods, 0..) |meth, mi| {
+            var best: f64 = std.math.inf(f64);
+            var hits: usize = 0;
+            var failed: ?anyerror = null;
+            for (0..2) |_| {
+                const t0 = qpc();
+                hits = meth.f(gpa, root, &m) catch |e| {
+                    failed = e;
+                    break;
+                };
+                best = @min(best, msSince(t0));
+            }
+            if (failed) |e| {
+                try out.print("| `{f}` | {s} | 失败：{t} | | |\n", .{ std.unicode.fmtUtf16Le(q), meth.label, e });
+            } else {
+                if (mi == 0) zfe_ms = best;
+                try out.print("| `{f}` | {s} | {d:.0} ms | {d} | {d:.2}× |\n", .{ std.unicode.fmtUtf16Le(q), meth.label, best, hits, best / zfe_ms });
+            }
+            try out.flush();
+        }
+    }
+    try out.print("\n两轮取好的一轮（目录缓存已热）。资源管理器在没有索引的位置搜索时走 Shell 命名空间，比这里最慢的一行还要慢；有索引的位置它查 Windows Search 数据库，zfe 计划用 MFT/USN 建自己的索引（第 4 阶段）。\n", .{});
 }

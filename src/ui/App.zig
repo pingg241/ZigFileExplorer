@@ -28,6 +28,7 @@ const addressbar = @import("address.zig");
 const navpane = @import("navpane.zig");
 const tabs_mod = @import("tabs.zig");
 const icons_mod = @import("icons.zig");
+const searchbox = @import("searchbox.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -106,13 +107,16 @@ pub const Hit = union(enum) {
     tab: u16,
     tab_close: u16,
     tab_new,
+    /// 搜索框 / 它的清除按钮
+    search_box,
+    search_clear,
     header: Column,
     row: u32,
     scrollbar,
     list_blank,
 };
 
-pub const EditKind = enum { rename, address };
+pub const EditKind = enum { rename, address, search };
 
 pub const Status = union(enum) {
     idle,
@@ -173,6 +177,8 @@ menu_crumb: ?u16 = null,
 nav: navpane.Pane = .{},
 /// 标签页（见 tabs.zig）：当前标签页的状态就是上面那些字段
 tabs: tabs_mod.Tabs = .{},
+/// 搜索框（见 searchbox.zig）
+search: searchbox.State = .{},
 /// 正在后台进行的永久删除。
 del_job: ?*DeleteJob = null,
 /// `--bench startup`：第一帧和第一次完整列出文件夹后记录时间并退出
@@ -276,6 +282,7 @@ fn fitToWorkArea(self: *App) void {
 const HistoryMode = enum { push, no_history, silent };
 
 pub fn navigate(self: *App, target: []const u16, mode: HistoryMode) !void {
+    if (mode != .silent) searchbox.reset(self);
     if (mode != .silent) {
         self.endRename(false);
         self.notice.clearRetainingCapacity();
@@ -333,6 +340,7 @@ fn clearKeep(self: *App) void {
 /// 静默重扫当前目录：记下选中项（按名字）、焦点和滚动位置，扫完后恢复。
 pub fn refreshSilent(self: *App) void {
     if (self.path.items.len == 0) return;
+    if (self.search.active) return searchbox.rerun(self);
     self.clearKeep();
     var it = self.selected.iterator(.{});
     while (it.next()) |idx| {
@@ -646,7 +654,14 @@ fn nameRight(self: *const App) f32 {
 
 pub fn addressRect(self: *const App) d2d.RectF {
     const left = Button.refresh.rect().right + 8;
-    return .{ .left = left, .top = btn_y, .right = @max(left + 40, self.width - pad), .bottom = btn_y + btn_size };
+    return .{ .left = left, .top = btn_y, .right = @max(left + 40, self.searchRect().left - 8), .bottom = btn_y + btn_size };
+}
+
+/// 工具栏最右边的搜索框。
+pub fn searchRect(self: *const App) d2d.RectF {
+    const w = std.math.clamp(self.width * 0.22, 150, 300);
+    const right = self.width - pad;
+    return .{ .left = right - w, .top = btn_y, .right = right, .bottom = btn_y + btn_size };
 }
 
 fn maxScroll(self: *const App) f32 {
@@ -660,7 +675,7 @@ fn clampScroll(self: *App) void {
 }
 
 /// 立即跳到某个位置（键盘导航、拖动滚动条都不做动画，和系统一致）。
-fn jumpTo(self: *App, y: f32) void {
+pub fn jumpTo(self: *App, y: f32) void {
     self.scroll = y;
     self.scroll_target = y;
     self.clampScroll();
@@ -701,6 +716,7 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
         }
         const a = self.addressRect();
         if (x >= a.left and x < a.right and y >= a.top and y < a.bottom) return addressbar.hitTest(self, x);
+        if (searchbox.hitTest(self, x, y)) |h| return h;
         return .none;
     }
     if (y < self.height - status_h) {
@@ -814,7 +830,7 @@ fn typeAhead(self: *App, ch: u16, time: u32) void {
     var k: u32 = 0;
     while (k < n) : (k += 1) {
         const row = (start + k) % n;
-        const name = self.list.name(self.list.order.items[row]);
+        const name = self.list.baseName(self.list.order.items[row]);
         if (name.len >= prefix.len and startsWithIgnoreCase(name, prefix)) {
             self.selectOnly(row);
             self.ensureVisible();
@@ -842,6 +858,7 @@ fn onKey(self: *App, vk: usize) !void {
         'X' => return self.invokeOnSelection("cut"),
         'V' => return self.pasteHere(),
         'L' => return addressbar.beginEdit(self),
+        'F', 'E' => return searchbox.beginEdit(self),
         'T' => return tabs_mod.openCurrent(self),
         'W' => return tabs_mod.close(self, self.tabs.active),
         win32.VK_TAB => return tabs_mod.cycle(self, if (shift) -1 else 1),
@@ -859,7 +876,9 @@ fn onKey(self: *App, vk: usize) !void {
         win32.VK_DELETE => if (shift) self.deletePermanently() else self.invokeOnSelection("delete"),
         win32.VK_F2 => self.beginRename(),
         win32.VK_F4 => addressbar.beginEdit(self),
+        win32.VK_F3 => searchbox.beginEdit(self),
         win32.VK_ESCAPE => {
+            if (self.search.active) return searchbox.clear(self);
             self.clearSelection();
             self.invalidate();
         },
@@ -987,6 +1006,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
         },
         .nav_blank => {},
         .tab, .tab_close, .tab_new => tabs_mod.onMouseDown(self, hit),
+        .search_box, .search_clear => searchbox.onMouseDown(self, hit),
         .none => {},
     }
     self.invalidate();
@@ -1573,13 +1593,15 @@ fn beginRename(self: *App) void {
     if (self.path.items.len == 0 or self.edit != null) return;
     const row = self.focus orelse return;
     const idx = self.rowIdx(row);
-    const name = self.list.name(idx);
+    const full = self.list.name(idx);
+    const name = self.list.baseName(idx);
     self.selectOnly(row);
     self.ensureVisible();
     self.invalidate();
 
+    // edit_name 存完整的名字（搜索结果里带文件夹部分），编辑框里只显示最后一段
     self.edit_name.clearRetainingCapacity();
-    self.edit_name.appendSlice(self.gpa, name) catch return;
+    self.edit_name.appendSlice(self.gpa, full) catch return;
     const y = listTop() + @as(f32, @floatFromInt(row)) * row_h - self.scroll;
     const r: d2d.RectF = .{ .left = self.listLeft() + pad + icon_slot - 6, .top = y + 2, .right = self.nameRight() - 8, .bottom = y + row_h - 2 };
     const edit = self.createEdit(name, r, 255, true) orelse return;
@@ -1671,6 +1693,7 @@ fn endEdit(self: *App, how: EditEnd) void {
     switch (self.edit_kind) {
         .rename => if (how != .cancel) self.doRename(self.edit_name.items, buf[0..got]),
         .address => if (how == .enter) addressbar.commit(self, buf[0..got]),
+        .search => searchbox.onEditEnd(self, buf[0..got], how == .cancel),
     }
     self.invalidate();
 }
@@ -1687,7 +1710,8 @@ fn doRename(self: *App, old: []const u16, new_raw: []const u16) void {
     var b: [core.path.max_len + 1]u16 = undefined;
     const pa = core.path.join(a[0..core.path.max_len], self.path.items, old) catch return;
     a[pa.len] = 0;
-    const pb = core.path.join(b[0..core.path.max_len], self.path.items, new) catch return;
+    // 搜索结果里 old 是相对路径：新名字放回同一个文件夹
+    const pb = core.path.join(b[0..core.path.max_len], pa[0 .. (std.mem.lastIndexOfScalar(u16, pa, '\\') orelse pa.len) + 1], new) catch return;
     b[pb.len] = 0;
     // MoveFileExW 不带 REPLACE_EXISTING：目标已存在时失败，不会覆盖
     if (!win32.MoveFileExW(a[0..pa.len :0], b[0..pb.len :0], 0).toBool()) {
@@ -1804,9 +1828,25 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             if (wp == timer_refresh) {
                 _ = win32.KillTimer(hwnd, timer_refresh);
                 self.refreshSilent();
-            } else if (wp == timer_progress) {
+            } else if (wp == timer_progress or wp == searchbox.timer_progress) {
                 self.invalidate();
+            } else if (wp == searchbox.timer_debounce) {
+                searchbox.onDebounce(self);
             }
+            return 0;
+        },
+        searchbox.WM_SEARCH => {
+            searchbox.onResults(self, wp);
+            return 0;
+        },
+        searchbox.WM_SEARCH_DONE => {
+            searchbox.onDone(self, @ptrFromInt(@as(usize, @bitCast(lp))));
+            return 0;
+        },
+        win32.WM_COMMAND => {
+            // 搜索框内容变了（EN_CHANGE）
+            if (win32.hiword(@as(isize, @bitCast(wp))) == win32.EN_CHANGE and self.edit != null and self.edit_kind == .search and lp == @as(isize, @bitCast(@intFromPtr(self.edit.?))))
+                searchbox.onChange(self);
             return 0;
         },
         WM_DIR_CHANGED => {
@@ -1893,6 +1933,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         win32.WM_DESTROY => {
             self.stopWatcher();
+            self.search.deinit(self.gpa);
             self.icons.deinit();
             win32.PostQuitMessage(0);
             return 0;
@@ -2141,6 +2182,7 @@ fn paintToolbar(self: *App, p: Painter, hit: Hit) void {
     }
 
     addressbar.paint(self, p, hit);
+    searchbox.paint(self, p, hit);
 
     p.hline(0, self.width, chrome_h - 0.5, pal.line);
 }
@@ -2176,6 +2218,13 @@ fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         // 列分隔线：短竖线，不贯穿整个标题
         if (i > 0) p.vline(col.left - 0.5, top + 8, bottom - 8, pal.line);
     }
+    if (self.search.active) {
+        // 搜索结果多一列“所在文件夹”（和行里的分法一致）
+        const name_left = lx + pad + icon_slot;
+        const split = name_left + (nr - name_left) * 0.55;
+        p.vline(split - pad - 0.5, top + 8, bottom - 8, pal.line);
+        p.text(L("所在文件夹"), self.gfx.text, .{ .left = split, .top = top, .right = nr - pad, .bottom = bottom }, pal.text2);
+    }
     p.hline(lx, self.width, bottom - 0.5, pal.line);
 }
 
@@ -2192,7 +2241,9 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
     defer p.rt.popClip();
 
     if (n == 0) {
-        const msg: ?[]const u16 = switch (self.status) {
+        const msg: ?[]const u16 = if (self.search.active)
+            (if (self.search.running) L("正在搜索…") else L("没有与搜索条件匹配的项。"))
+        else switch (self.status) {
             .loading => L("正在读取…"),
             .failed => |e| errorText(e),
             .ok => L("此文件夹为空"),
@@ -2218,7 +2269,8 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
         const idx = self.list.order.items[row];
         const y = top + @as(f32, @floatFromInt(row)) * row_h - self.scroll;
         const a = attrs[idx];
-        const name = self.list.name(idx);
+        const name = self.list.baseName(idx);
+        const folder = self.list.folder(idx);
         const selected = self.selected.isSet(idx);
         const is_focus = self.focus == row;
         const hovered = hit == .row and hit.row == row;
@@ -2242,7 +2294,7 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
         // ---- 图标：系统图标（后台取、按扩展名缓存），还没取到时画矢量占位
         const ix = lx + pad;
         const iy = y + row_h / 2;
-        const sys_icon = self.drawSystemIcon(p, self.iconAsk(name, a, drives_view, &ebuf), ix, iy, if (a.HIDDEN) 0.5 else 1);
+        const sys_icon = self.drawSystemIcon(p, self.iconAsk(self.list.name(idx), name, a, drives_view, &ebuf), ix, iy, if (a.HIDDEN) 0.5 else 1);
         if (sys_icon) {} else if (drives_view) {
             drawDriveIcon(p, pal, ix, iy);
         } else if (a.DIRECTORY) {
@@ -2260,7 +2312,15 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
 
         // ---- 文字
         const text_color = if (a.HIDDEN) pal.text3 else pal.text;
-        p.text(name, self.gfx.text, .{ .left = lx + pad + icon_slot, .top = y, .right = nr - 8, .bottom = y + row_h }, text_color);
+        const name_left = lx + pad + icon_slot;
+        if (self.search.active) {
+            // 搜索结果：名称列再分成“名称 | 所在文件夹”
+            const split = name_left + (nr - name_left) * 0.55;
+            p.text(name, self.gfx.text, .{ .left = name_left, .top = y, .right = split - 8, .bottom = y + row_h }, text_color);
+            p.text(if (folder.len > 0) folder else L("."), self.gfx.text, .{ .left = split, .top = y, .right = nr - 8, .bottom = y + row_h }, pal.text2);
+        } else {
+            p.text(name, self.gfx.text, .{ .left = name_left, .top = y, .right = nr - 8, .bottom = y + row_h }, text_color);
+        }
         if (mtimes[idx] != 0) {
             if (localDateTime(mtimes[idx])) |dt| {
                 p.text(core.format.dateTime(&tbuf, dt), self.gfx.text, .{ .left = nr + pad, .top = y, .right = nr + col_date_w - 8, .bottom = y + row_h }, pal.text2);
@@ -2294,14 +2354,15 @@ fn paintStatus(self: *App, p: Painter) void {
 }
 
 /// 列表里一行该用哪个系统图标。
-fn iconAsk(self: *const App, name: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16) icons_mod.Ask {
+/// `name` 是列表里的名字（搜索结果里是相对路径），`base` 是最后一段。
+fn iconAsk(self: *const App, name: []const u16, base: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16) icons_mod.Ask {
     if (drives_view) return .{ .kind = .drive, .id = name };
     if (a.DIRECTORY) {
         // 只有带“只读”或“系统”属性的文件夹才可能用 desktop.ini 自定义图标
         if (a.READONLY or a.SYSTEM) return .{ .kind = .file, .id = name, .dir = self.path.items, .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
         return .{ .kind = .folder };
     }
-    return switch (core.filetype.iconKey(ebuf, name)) {
+    return switch (core.filetype.iconKey(ebuf, base)) {
         .per_file => .{ .kind = .file, .id = name, .dir = self.path.items, .attrs = win32.FILE_ATTRIBUTE_NORMAL },
         .ext => |e| .{ .kind = .ext, .id = e },
     };
@@ -2364,7 +2425,7 @@ fn errorText(e: dirscan.Error) []const u16 {
 fn statusText(self: *const App, buf: *[512]u16) []const u16 {
     var tmp: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&tmp);
-    switch (self.status) {
+    if (self.search.active) searchbox.statusText(self, &w) else switch (self.status) {
         .idle => w.print("{d} 个项目", .{self.list.len()}) catch {},
         .loading => w.writeAll("正在读取…") catch {},
         .ok => |ok| {

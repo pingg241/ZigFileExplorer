@@ -15,6 +15,9 @@ pub const Attributes = std.os.windows.FILE.ATTRIBUTE;
 pub const Entry = struct {
     name_off: u32,
     name_len: u16,
+    /// 名字里文件夹部分的长度（含末尾的 `\`）。普通列表里为 0；
+    /// 搜索结果的名字是相对搜索根的路径（`sub\dir\a.txt`），排序和显示只看最后一段。
+    dir_len: u16,
     attrs: Attributes,
     /// 逻辑大小（EndOfFile），字节。
     size: u64,
@@ -63,9 +66,16 @@ pub const List = struct {
         for (dst, file_name) |*d, s| d.* = s;
         errdefer self.names.shrinkRetainingCapacity(off);
 
+        var dir_len: u16 = 0;
+        var i = file_name.len;
+        while (i > 0) : (i -= 1) if (file_name[i - 1] == '\\') {
+            dir_len = @intCast(i);
+            break;
+        };
         try self.items.append(gpa, .{
             .name_off = off,
             .name_len = @intCast(file_name.len),
+            .dir_len = dir_len,
             .attrs = e.attrs,
             .size = e.size,
             .mtime = e.mtime,
@@ -85,6 +95,17 @@ pub const List = struct {
         return self.names.items[off..][0..s.items(.name_len)[index]];
     }
 
+    /// 最后一段（搜索结果里的文件名；普通列表里就是 name）。
+    pub fn baseName(self: *const List, index: u32) []const u16 {
+        return self.name(index)[self.items.items(.dir_len)[index]..];
+    }
+
+    /// 文件夹部分（不含末尾的 `\`）；普通列表里为空。
+    pub fn folder(self: *const List, index: u32) []const u16 {
+        const d = self.items.items(.dir_len)[index];
+        return if (d == 0) &.{} else self.name(index)[0 .. d - 1];
+    }
+
     /// 重建 `order` 并排序。文件夹总是排在文件前面（和资源管理器一致），方向只影响组内顺序。
     pub fn sort(self: *List, gpa: Allocator, key: SortKey, dir: Direction) Allocator.Error!void {
         const n: u32 = @intCast(self.items.len);
@@ -96,6 +117,7 @@ pub const List = struct {
             .names = self.names.items,
             .name_off = s.items(.name_off),
             .name_len = s.items(.name_len),
+            .dir_len = s.items(.dir_len),
             .attrs = s.items(.attrs),
             .size = s.items(.size),
             .mtime = s.items(.mtime),
@@ -113,11 +135,16 @@ const Columns = struct {
     names: []const u16,
     name_off: []const u32,
     name_len: []const u16,
+    dir_len: []const u16,
     attrs: []const Attributes,
     size: []const u64,
     mtime: []const i64,
 
+    /// 排序用最后一段；同名时再比完整路径（见 Comparator）
     inline fn nameOf(c: Columns, i: u32) []const u16 {
+        return c.names[c.name_off[i] + c.dir_len[i] ..][0 .. c.name_len[i] - c.dir_len[i]];
+    }
+    inline fn fullName(c: Columns, i: u32) []const u16 {
         return c.names[c.name_off[i]..][0..c.name_len[i]];
     }
 };
@@ -143,6 +170,7 @@ fn Comparator(comptime key: SortKey, comptime dir: Direction) type {
                 .type => if (da) .eq else natural.compare(extension(c.nameOf(a)), extension(c.nameOf(b))),
             };
             if (key != .name and o == .eq) o = natural.compare(c.nameOf(a), c.nameOf(b));
+            if (o == .eq) o = natural.compare(c.fullName(a), c.fullName(b));
             if (o == .eq) o = std.math.order(a, b); // 全序 → 结果确定
             return switch (dir) {
                 .asc => o == .lt,
@@ -199,6 +227,19 @@ test "按大小、时间、类型排序" {
     try expectOrder(&list, &.{ L("src"), L("Docs"), L("b10.txt"), L("a.txt"), L("B2.log") });
     try list.sort(t.allocator, .type, .asc);
     try expectOrder(&list, &.{ L("Docs"), L("src"), L("B2.log"), L("a.txt"), L("b10.txt") });
+}
+
+test "搜索结果：按最后一段排序，文件夹部分单独取" {
+    var list: List = .{};
+    defer list.deinit(t.allocator);
+    try list.append(t.allocator, L("z\\a2.txt"), .{ .attrs = .{}, .size = 1, .mtime = 1 });
+    try list.append(t.allocator, L("a\\b\\a10.txt"), .{ .attrs = .{}, .size = 1, .mtime = 1 });
+    try list.append(t.allocator, L("a1.txt"), .{ .attrs = .{}, .size = 1, .mtime = 1 });
+    try list.sort(t.allocator, .name, .asc);
+    try expectOrder(&list, &.{ L("a1.txt"), L("z\\a2.txt"), L("a\\b\\a10.txt") });
+    try t.expectEqualSlices(u16, L("a10.txt"), list.baseName(1));
+    try t.expectEqualSlices(u16, L("a\\b"), list.folder(1));
+    try t.expectEqualSlices(u16, L(""), list.folder(2));
 }
 
 test "extension" {

@@ -580,3 +580,6 @@ pub extern "gdi32" fn GdiFlush() callconv(.winapi) BOOL;
 pub const SHGFI_ICON = 0x100;
 pub extern "kernel32" fn GetSystemDirectoryW([*]u16, u32) callconv(.winapi) u32;
 pub extern "kernel32" fn GetLongPathNameW([*:0]const u16, [*]u16, u32) callconv(.winapi) u32;
+pub const WM_COMMAND = 0x0111;
+pub const EN_CHANGE = 0x0300;
+pub const VK_F3 = 0x72;

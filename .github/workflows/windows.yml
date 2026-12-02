@@ -58,7 +58,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：Ctrl+V 粘贴、Ctrl+Shift+N 新建并重命名、Ctrl+A + Shift+Delete 永久删除
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -185,6 +185,34 @@ jobs:
           WaitFor { (Test-Path (Join-Path $deep 'c9.txt')) -and (Test-Path (Join-Path $deep 'sub')) -and (Get-ChildItem -Force $cut).Count -eq 0 } 'Ctrl+V 把剪切的 10 个文件和 1 个文件夹移动过来，源文件夹空了'
           Start-Sleep -Milliseconds 500
           Snap "e2e-move"
+
+          # 搜索：Ctrl+F 输入 needle，结果来自多层子文件夹；Ctrl+A + Shift+Delete 只删掉搜到的那些
+          $find = Join-Path $root 'find'
+          New-Item -ItemType Directory -Force (Join-Path $find 'a'), (Join-Path $find 'b\c'), (Join-Path $find 'needle_dir') | Out-Null
+          Set-Content -Path (Join-Path $find 'a\needle1.txt') -Value 'n1'
+          Set-Content -Path (Join-Path $find 'b\c\Needle2.log') -Value 'n2'
+          Set-Content -Path (Join-Path $find 'needle_dir\x.txt') -Value 'x'
+          Set-Content -Path (Join-Path $find 'other.txt') -Value 'o'
+          Set-Content -Path (Join-Path $find 'b\keep.txt') -Value 'k'
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          # SendKeys 里 ~ 表示回车（%TEMP% 常是 RUNNER~1 这样的短名），要写成 {~}
+          [System.Windows.Forms.SendKeys]::SendWait(($find -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('^f')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('needle{ENTER}')
+          Start-Sleep -Milliseconds 1000
+          Snap "e2e-search"
+          [System.Windows.Forms.SendKeys]::SendWait('^a')
+          [System.Windows.Forms.SendKeys]::SendWait('+{DEL}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('y')
+          WaitFor { -not (Test-Path (Join-Path $find 'a\needle1.txt')) -and -not (Test-Path (Join-Path $find 'b\c\Needle2.log')) -and -not (Test-Path (Join-Path $find 'needle_dir')) } '搜索 needle 后全选删除：三个子文件夹里搜到的都删了'
+          if (-not (Test-Path (Join-Path $find 'other.txt')) -or -not (Test-Path (Join-Path $find 'b\keep.txt'))) { Snap "e2e-fail"; throw "搜索结果之外的文件也被删了" }
+          "✓ 没搜到的 other.txt 和 b\keep.txt 还在"
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-search-deleted"
           if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }
           Stop-Process -Id $p.Id
 

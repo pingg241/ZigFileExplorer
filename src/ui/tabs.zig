@@ -92,6 +92,7 @@ pub fn count(self: *const App) usize {
 /// 切到第 i 个标签页。
 pub fn activate(self: *App, i: usize) void {
     if (i == self.tabs.active or i >= count(self)) return;
+    @import("searchbox.zig").reset(self); // 搜索不跟着标签页走：切回来时显示文件夹本身
     self.endRename(false);
     self.loader.invalidate(); // 丢弃正在进行的扫描结果
     self.stopWatcher();
@@ -125,6 +126,7 @@ pub fn open(self: *App, path: []const u16) void {
         fresh.deinit(self.gpa);
         return;
     };
+    @import("searchbox.zig").reset(self);
     self.endRename(false);
     self.loader.invalidate();
     self.stopWatcher();
