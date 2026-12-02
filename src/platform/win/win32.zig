@@ -339,6 +339,26 @@ pub extern "user32" fn RegisterClipboardFormatW([*:0]const u16) callconv(.winapi
 pub extern "kernel32" fn GlobalLock(windows.HANDLE) callconv(.winapi) ?*anyopaque;
 pub extern "kernel32" fn GlobalUnlock(windows.HANDLE) callconv(.winapi) BOOL;
 pub extern "shell32" fn DragQueryFileW(windows.HANDLE, u32, ?[*]u16, u32) callconv(.winapi) u32;
+// ---- 基准模式用：墙上时间和峰值内存
+pub const WM_CLOSE = 0x0010;
+pub extern "kernel32" fn GetSystemTimePreciseAsFileTime(*windows.FILETIME) callconv(.winapi) void;
+pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) windows.HANDLE;
+pub const PROCESS_MEMORY_COUNTERS = extern struct {
+    cb: u32 = @sizeOf(PROCESS_MEMORY_COUNTERS),
+    PageFaultCount: u32 = 0,
+    PeakWorkingSetSize: usize = 0,
+    WorkingSetSize: usize = 0,
+    QuotaPeakPagedPoolUsage: usize = 0,
+    QuotaPagedPoolUsage: usize = 0,
+    QuotaPeakNonPagedPoolUsage: usize = 0,
+    QuotaNonPagedPoolUsage: usize = 0,
+    PagefileUsage: usize = 0,
+    PeakPagefileUsage: usize = 0,
+};
+comptime {
+    std.debug.assert(@sizeOf(PROCESS_MEMORY_COUNTERS) == 72);
+}
+pub extern "kernel32" fn K32GetProcessMemoryInfo(windows.HANDLE, *PROCESS_MEMORY_COUNTERS, u32) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CreateDirectoryExW([*:0]const u16, [*:0]const u16, ?*anyopaque) callconv(.winapi) BOOL;
 pub const GENERIC_READ: u32 = 0x80000000;
 pub const CREATE_ALWAYS = 2;

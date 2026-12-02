@@ -23,6 +23,7 @@ const shell = @import("../platform/win/shell.zig");
 const fastdelete = @import("../platform/win/fastdelete.zig");
 const fastcopy = @import("../platform/win/fastcopy.zig");
 const watcher_mod = @import("../platform/win/watcher.zig");
+const benchmode = @import("../benchmode.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -92,7 +93,7 @@ const Hit = union(enum) {
 const Status = union(enum) {
     idle,
     loading,
-    ok: struct { elapsed_ns: u64 },
+    ok: struct { elapsed_ns: u64, sort_ns: u64 = 0 },
     failed: dirscan.Error,
 };
 
@@ -138,6 +139,8 @@ edit_brush_color: u32 = 0,
 edit_name: std.ArrayList(u16) = .empty,
 /// 正在后台进行的永久删除。
 del_job: ?*DeleteJob = null,
+/// `--bench startup`：第一帧和第一次完整列出文件夹后记录时间并退出
+bench: ?*benchmode.Startup = null,
 copy_job: ?*CopyJob = null,
 /// 操作结果提示（显示在状态栏，换目录时清除）。
 notice: std.ArrayList(u16) = .empty,
@@ -450,7 +453,7 @@ fn onScanDone(self: *App, r: *loader_mod.Result) void {
         self.list.deinit(self.gpa);
         self.list = r.list;
         r.list = .{};
-        self.status = .{ .ok = .{ .elapsed_ns = r.elapsed_ns } };
+        self.status = .{ .ok = .{ .elapsed_ns = r.elapsed_ns, .sort_ns = r.sort_ns } };
         // 扫描期间用户可能改了排序方式
         if (r.sort_key != self.sort_key or r.sort_dir != self.sort_dir)
             self.list.sort(self.gpa, self.sort_key, self.sort_dir) catch {};
@@ -1868,11 +1871,28 @@ fn paint(self: *App) void {
     self.paintStatus(p);
 
     const hr = rt.endDraw();
+    if (self.bench) |b| self.benchAfterPaint(b);
     if (hr == d2d.ERR_RECREATE_TARGET) {
         self.gfx.discardTarget();
         self.invalidate();
     } else if (animating) {
         self.invalidate();
+    }
+}
+
+fn benchAfterPaint(self: *App, b: *benchmode.Startup) void {
+    if (b.done) return;
+    if (b.first_frame_ms == null) b.first_frame_ms = benchmode.msBetween(benchmode.t0_qpc, benchmode.qpc());
+    switch (self.status) {
+        // 这一帧已经画出了完整列表
+        .ok => |ok| {
+            const total = @as(f64, @floatFromInt(ok.elapsed_ns)) / std.time.ns_per_ms;
+            const sort = @as(f64, @floatFromInt(ok.sort_ns)) / std.time.ns_per_ms;
+            b.report(self.list.len(), total - sort, sort);
+            _ = win32.PostMessageW(self.hwnd, win32.WM_CLOSE, 0, 0);
+        },
+        .failed => _ = win32.PostMessageW(self.hwnd, win32.WM_CLOSE, 0, 0),
+        else => {},
     }
 }
 

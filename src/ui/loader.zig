@@ -19,6 +19,8 @@ pub const Result = struct {
     list: core.entries.List = .{},
     err: ?dirscan.Error = null,
     elapsed_ns: u64 = 0,
+    /// 其中排序用的时间（elapsed_ns 包括它）
+    sort_ns: u64 = 0,
     sort_key: core.entries.SortKey,
     sort_dir: core.entries.Direction,
 
@@ -80,7 +82,9 @@ pub const Loader = struct {
             .mine = r.gen,
         });
         // 排序也在后台线程做完，UI 拿到就能直接画。
+        const t1 = qpc();
         try r.list.sort(self.gpa, r.sort_key, r.sort_dir);
+        r.sort_ns = qpcElapsedNs(t1);
     }
 };
 

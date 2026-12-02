@@ -8,12 +8,14 @@ const builtin = @import("builtin");
 const core = @import("core");
 const win32 = @import("platform/win/win32.zig");
 const App = @import("ui/App.zig");
+const benchmode = @import("benchmode.zig");
 
 comptime {
     if (builtin.target.os.tag != .windows) @compileError("zfe 只支持 Windows 目标");
 }
 
 pub fn main(init: std.process.Init) !void {
+    benchmode.markStart();
     // 每显示器 DPI 感知 v2：文字在高分屏和混合 DPI 多屏下都清晰（Windows 10 1703+）。
     _ = win32.SetProcessDpiAwarenessContext(win32.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // ShellExecuteW 打开文件时，某些文件关联处理程序需要 COM（MS 文档建议 STA）。
@@ -23,11 +25,19 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
 
     const start = try startPath(arena, init);
+    const args = try init.minimal.args.toSlice(arena);
+    const bench = benchmode.parse(args);
+    if (bench) |b| if (b.mode == .list) return benchmode.runList(init.io, gpa, start, b.out);
+
+    var startup: benchmode.Startup = undefined;
     const app = App.create(gpa, start) catch |e| {
         fatal(e);
         return e;
     };
-    _ = app; // 进程结束时由系统回收
+    if (bench) |b| {
+        startup = .{ .io = init.io, .out = b.out };
+        app.bench = &startup;
+    }
 
     var msg: win32.MSG = undefined;
     while (win32.GetMessageW(&msg, null, 0, 0).toBool()) {
