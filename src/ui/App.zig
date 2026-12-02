@@ -4783,20 +4783,26 @@ pub fn iconAsk(self: *App, name_in: []const u16, base: []const u16, a: core.entr
         dir = name_in[0..cut];
         name = name_in[cut + 1 ..];
     }
+    // 第三方覆盖图标只问真实的文件系统项目（压缩包里、回收站里的不是）
+    const real = dir.len > 0 and !zipview.active(self) and !binview.active(self);
+    const ov_dir: []const u16 = if (real) dir else &.{};
+    const ov_name: []const u16 = if (real) name else &.{};
     if (a.DIRECTORY) {
         // 只有带“只读”或“系统”属性的文件夹才可能用 desktop.ini 自定义图标
-        if (a.READONLY or a.SYSTEM) return .{ .kind = .file, .id = name, .dir = dir, .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
-        return .{ .kind = .folder };
+        if (a.READONLY or a.SYSTEM) return .{ .kind = .file, .id = name, .dir = dir, .attrs = win32.FILE_ATTRIBUTE_DIRECTORY, .ov_dir = ov_dir, .ov_name = ov_name };
+        return .{ .kind = .folder, .ov_dir = ov_dir, .ov_name = ov_name };
     }
     const link = self.ext_cache.isShortcut(name);
     return switch (core.filetype.iconKey(ebuf, base)) {
-        .per_file => .{ .kind = .file, .id = name, .dir = dir, .attrs = win32.FILE_ATTRIBUTE_NORMAL, .link = link },
-        .ext => |e| .{ .kind = .ext, .id = e, .link = link },
+        .per_file => .{ .kind = .file, .id = name, .dir = dir, .attrs = win32.FILE_ATTRIBUTE_NORMAL, .link = link, .ov_dir = ov_dir, .ov_name = ov_name },
+        .ext => |e| .{ .kind = .ext, .id = e, .link = link, .ov_dir = ov_dir, .ov_name = ov_name },
     };
 }
 
 pub fn drawSystemIcon(self: *App, p: Painter, ask: icons_mod.Ask, x: f32, cy: f32, opacity: f32) bool {
-    return self.icons.draw(p.rt, self.gfx.target_gen, self.dpi / 96.0, ask, x, cy - 8, opacity);
+    if (!self.icons.draw(p.rt, self.gfx.target_gen, self.dpi / 96.0, ask, x, cy - 8, opacity)) return false;
+    self.icons.drawOverlay(p.rt, self.gfx.target_gen, self.dpi / 96.0, ask, x, cy - 8, opacity);
+    return true;
 }
 
 pub fn insetRect(r: d2d.RectF, d: f32) d2d.RectF {

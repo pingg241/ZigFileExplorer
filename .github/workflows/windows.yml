@@ -34,6 +34,25 @@ jobs:
           if ($ver -ne (Get-Content .zigversion).Trim()) { throw "Zig 版本是 $ver，不是 .zigversion 里锁定的版本" }
           "Zig $ver"
 
+      # 第三方覆盖图标：登记一个只认名字带 zfe-ov 的测试处理程序（ci/overlay-handler.zig），测试和端到端里用。
+      # 登记法照 https://learn.microsoft.com/en-us/windows/win32/shell/how-to-register-icon-overlay-handlers ；
+      # 键名前面加空格排在前面（只有排在前面的 15 个处理程序会被加载）
+      - name: 登记测试用的覆盖图标处理程序
+        shell: pwsh
+        run: |
+          python -m ziglang build overlay-test
+          $dll = (Resolve-Path 'zig-out\bin\zfe-overlay-test.dll').Path
+          $clsid = '{3cc690ea-ed2a-4c8c-b03d-59cb69a89741}'
+          $inproc = New-Item -Force "HKLM:\SOFTWARE\Classes\CLSID\$clsid\InprocServer32"
+          Set-ItemProperty -Path $inproc.PSPath -Name '(default)' -Value $dll
+          Set-ItemProperty -Path $inproc.PSPath -Name 'ThreadingModel' -Value 'Apartment'
+          $ids = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers'
+          $k = New-Item -Force "$ids\   ZfeOverlayTest"
+          Set-ItemProperty -Path $k.PSPath -Name '(default)' -Value $clsid
+          New-ItemProperty -Force -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved' -Name $clsid -Value 'zfe overlay test' | Out-Null
+          "已登记的覆盖图标处理程序："
+          Get-ChildItem $ids | ForEach-Object { '  [' + $_.PSChildName + '] ' + $_.GetValue('') }
+
       - name: 测试（核心 + 真实 NT / Direct2D / DirectWrite 调用）
         run: python -m ziglang build test --summary all
 
@@ -127,7 +146,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络、文件夹选项、主文件夹收藏
+      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络、文件夹选项、主文件夹收藏、第三方覆盖图标
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -1015,6 +1034,37 @@ jobs:
             "::warning::这台 Windows 上固定到快速访问没有生效（快速访问里没出现 $($qaDir.FullName)），跳过这一项"
           }
           if ($p.HasExited) { throw "zfe 退出了" }
+
+          # 第三方覆盖图标：前面登记的测试处理程序（ci/overlay-handler.zig）给名字带 zfe-ov 的文件叠覆盖图。
+          # 同一类型的两个文件，只有 zfe-ov-a.txt 应该叠上：比较两行图标那一小块的像素
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          $ovDir = New-Item -ItemType Directory -Force (Join-Path $root 'overlay')
+          Set-Content -Path (Join-Path $ovDir.FullName 'plain.txt') -Value 'p'
+          Set-Content -Path (Join-Path $ovDir.FullName 'zfe-ov-a.txt') -Value 'o'
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($ovDir.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 2500
+          [Zfe.Mouse]::SetCursorPos([int]($origin.X + 600 * $scale), [int]($origin.Y + 400 * $scale)) | Out-Null
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-overlay"
+          function IconPatch([int]$row) {
+            $l = [int]($origin.X + 240 * $scale); $t = [int]($origin.Y + (118 + 28 * $row + 7) * $scale)
+            $w = [int](20 * $scale); $h = [int](14 * $scale)
+            $bm = New-Object System.Drawing.Bitmap $w, $h
+            [System.Drawing.Graphics]::FromImage($bm).CopyFromScreen($l, $t, 0, 0, (New-Object System.Drawing.Size $w, $h))
+            return $bm
+          }
+          $pa = IconPatch 0
+          $pb = IconPatch 1
+          $diff = 0
+          for ($yy = 0; $yy -lt $pa.Height; $yy++) { for ($xx = 0; $xx -lt $pa.Width; $xx++) {
+            $c1 = $pa.GetPixel($xx, $yy); $c2 = $pb.GetPixel($xx, $yy)
+            if ([Math]::Abs($c1.R - $c2.R) + [Math]::Abs($c1.G - $c2.G) + [Math]::Abs($c1.B - $c2.B) -gt 60) { $diff++ }
+          } }
+          "覆盖图标：两行图标有 $diff 个像素不同"
+          if ($diff -lt 8) { Snap "e2e-fail"; throw "名字带 zfe-ov 的文件图标上没有叠第三方覆盖图（和普通 txt 只差 $diff 个像素）" }
+          "✓ 第三方覆盖图标：测试处理程序认领的文件叠上了覆盖图"
 
           # 搜索筛选：size:>1mb 只剩 2 MB 的 big.bin；datemodified:<2021 kind:file 只剩改成 2020 年的 old.txt（在子文件夹里）
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')

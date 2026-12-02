@@ -77,6 +77,19 @@ pub fn build(b: *std.Build) void {
     bench_step.dependOn(&bench_run.step);
     b.getInstallStep().dependOn(&bench_install.step);
 
+    // CI 专用的覆盖图标处理程序 DLL（ci/overlay-handler.zig），端到端测第三方覆盖图标；不进默认安装。
+    const ov_dll = b.addLibrary(.{
+        .name = "zfe-overlay-test",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ci/overlay-handler.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    const ov_step = b.step("overlay-test", "构建 CI 用的覆盖图标处理程序 DLL");
+    ov_step.dependOn(&b.addInstallArtifact(ov_dll, .{}).step);
+
     // 单元测试：核心模块是纯 Zig，在构建主机（包括 Linux CI）上直接跑。
     const host = b.graph.host;
     const core_tests = b.addTest(.{

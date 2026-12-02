@@ -285,6 +285,7 @@ const Cells = struct {
         const iy = r.top + top_pad;
         const opacity: f32 = if (a.HIDDEN) 0.5 else 1;
         var drawn = false;
+        const ask = self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf);
         if (!drives_view and !a.DIRECTORY and !self.view_opts.icons_only and self.icons_big.thumbWorth(name)) {
             const folder = self.list.folder(idx);
             var dir_buf: [core.path.max_len]u16 = undefined;
@@ -292,7 +293,9 @@ const Cells = struct {
                 drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, .{ .kind = .thumb, .id = name, .dir = dir }, ix, iy, opacity);
             }
         }
-        if (!drawn) drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf), ix, iy, opacity);
+        if (!drawn) drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, ask, ix, iy, opacity);
+        // 第三方覆盖图标（版本控制状态、同步状态）叠在缩略图 / 图标上，和资源管理器一样
+        if (drawn) self.icons_big.drawOverlay(p.rt, self.gfx.target_gen, scale, ask, ix, iy, opacity);
         if (!drawn) {
             // 还没取到：在图标框中央画小号矢量占位
             const cx = ix + c.icon / 2 - 8;
@@ -320,13 +323,15 @@ fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name:
         drawn = self.drawSystemIcon(p, self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf), ix - 2, cy, opacity);
     } else {
         const iy = cy - c.icon / 2;
+        const ask = self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf);
         if (!drives_view and !a.DIRECTORY and !self.view_opts.icons_only and self.icons_big.thumbWorth(name)) {
             var dir_buf: [core.path.max_len]u16 = undefined;
             if (dirOf(&dir_buf, self.path.items, self.list.folder(idx))) |dir| {
                 drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, .{ .kind = .thumb, .id = name, .dir = dir }, ix, iy, opacity);
             }
         }
-        if (!drawn) drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf), ix, iy, opacity);
+        if (!drawn) drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, ask, ix, iy, opacity);
+        if (drawn) self.icons_big.drawOverlay(p.rt, self.gfx.target_gen, scale, ask, ix, iy, opacity);
     }
     if (!drawn) {
         const px = if (c.icon <= 16) ix - 2 else ix + c.icon / 2 - 8;

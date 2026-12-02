@@ -22,6 +22,7 @@ const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const com = @import("../platform/win/com.zig");
 const shell = @import("../platform/win/shell.zig");
+const overlays = @import("../platform/win/overlays.zig");
 
 pub const WM_ICONS = win32.WM_APP + 6;
 
@@ -39,6 +40,8 @@ pub const Kind = enum(u8) {
     shell = 's',
     /// 缩略图（IShellItemImageFactory，只要缩略图、不要图标）：id 是文件名，dir 是所在文件夹
     thumb = 't',
+    /// 第三方覆盖图标（platform/win/overlays.zig）：id 是文件名，dir 是所在文件夹；没有覆盖图就是“取不到”
+    overlay = 'o',
 };
 
 pub const Ask = struct {
@@ -49,6 +52,9 @@ pub const Ask = struct {
     attrs: u32 = 0,
     /// 叠上快捷方式箭头（系统图像列表里的覆盖图，SHGetIconOverlayIndex(NULL, IDO_SHGIOI_LINK)）
     link: bool = false,
+    /// 真实的文件 / 文件夹（所在文件夹 + 名字），用来问第三方覆盖图标；空 = 不问
+    ov_dir: []const u16 = &.{},
+    ov_name: []const u16 = &.{},
 };
 
 /// 序号表或像素表超过这个数就整体清空重来（每个像素图 16×16 时 1 KiB，32×32 时 4 KiB）。
@@ -58,6 +64,8 @@ const max_file_keys = 8192;
 const max_thumb_bytes = 192 * 1024 * 1024;
 /// 缩略图没有系统图像列表序号：从这里开始编号，和图标序号分开
 const thumb_base: i32 = 0x4000_0000;
+/// 覆盖图单独画（不和图标合成）：系统图像列表序号加上这个，和图标（高位可能带快捷方式箭头）分开
+const overlay_base: i32 = 0x2000_0000;
 /// 同一扩展名连续这么多个文件都取不到缩略图（且从没取到过）就不再为它取
 const thumb_give_up = 3;
 
@@ -73,6 +81,7 @@ pub const Request = struct {
     thumb: bool = false,
     ext_hash: u64 = 0,
     link: bool = false,
+    overlay: bool = false,
 };
 
 pub const Image = struct {
@@ -137,10 +146,12 @@ pub const Cache = struct {
     /// 位图所属的渲染目标“代”（渲染目标重建后旧位图不能再用）
     target_gen: u32 = 0,
     scratch: std.ArrayList(u8) = .empty,
+    /// 登记了第三方覆盖图标处理程序：每个看得见的文件去问一遍（后台）；没有就完全不问
+    overlays_on: bool = false,
 
     /// 启动工作线程。失败时不报错：只是一直画矢量图标。
     pub fn init(c: *Cache, gpa: std.mem.Allocator, hwnd: win32.HWND) void {
-        c.* = .{ .gpa = gpa };
+        c.* = .{ .gpa = gpa, .overlays_on = overlays.registeredCount() > 0 };
         const sh = gpa.create(Shared) catch return;
         sh.* = .{ .gpa = gpa, .hwnd = hwnd };
         const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, work, .{sh}) catch {
@@ -239,6 +250,12 @@ pub const Cache = struct {
         return true;
     }
 
+    /// 在图标（或缩略图）上叠第三方覆盖图；覆盖图和图标一样大，图案在角上。还没问到或没有就什么都不画。
+    pub fn drawOverlay(c: *Cache, rt: *d2d.HwndRenderTarget, target_gen: u32, scale: f32, ask: Ask, x: f32, top: f32, opacity: f32) void {
+        if (!c.overlays_on or ask.ov_name.len == 0) return;
+        _ = c.draw(rt, target_gen, scale, .{ .kind = .overlay, .id = ask.ov_name, .dir = ask.ov_dir }, x, top, opacity);
+    }
+
     fn releaseBitmaps(c: *Cache) void {
         var ii = c.images.valueIterator();
         while (ii.next()) |img| {
@@ -251,7 +268,7 @@ pub const Cache = struct {
     fn makeKey(c: *Cache, ask: Ask) ![]const u8 {
         c.scratch.clearRetainingCapacity();
         try c.scratch.append(c.gpa, @backingInt(ask.kind));
-        if (ask.kind == .file or ask.kind == .thumb) {
+        if (ask.kind == .file or ask.kind == .thumb or ask.kind == .overlay) {
             try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(ask.dir));
             try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(&[_]u16{0}));
         }
@@ -263,7 +280,8 @@ pub const Cache = struct {
 
     fn request(c: *Cache, ask: Ask, key: []const u8) void {
         const sh = c.shared orelse return;
-        if ((ask.kind == .file or ask.kind == .thumb) and c.file_keys >= max_file_keys) c.dropFileKeys();
+        const per_file = ask.kind == .file or ask.kind == .thumb or ask.kind == .overlay;
+        if (per_file and c.file_keys >= max_file_keys) c.dropFileKeys();
         // 先把要分配的都分配好，失败时什么都不留下
         const map_key = c.gpa.dupe(u8, key) catch return;
         const req_key = c.gpa.dupe(u8, key) catch {
@@ -281,7 +299,7 @@ pub const Cache = struct {
             c.gpa.free(path);
             return;
         };
-        if (ask.kind == .file or ask.kind == .thumb) c.file_keys += 1;
+        if (per_file) c.file_keys += 1;
         const req: Request = .{
             .gen = c.gen,
             .key = req_key,
@@ -290,13 +308,14 @@ pub const Cache = struct {
                 .ext => win32.FILE_ATTRIBUTE_NORMAL,
                 .folder => win32.FILE_ATTRIBUTE_DIRECTORY,
                 .file => ask.attrs,
-                .drive, .shell, .thumb => 0,
+                .drive, .shell, .thumb, .overlay => 0,
             },
             .use_attrs = ask.kind == .ext or ask.kind == .folder,
             .px = c.px,
             .thumb = ask.kind == .thumb,
             .ext_hash = if (ask.kind == .thumb) extHash(ask.id) else 0,
-            .link = ask.link and ask.kind != .thumb,
+            .link = ask.link and ask.kind != .thumb and ask.kind != .overlay,
+            .overlay = ask.kind == .overlay,
         };
         win32.AcquireSRWLockExclusive(&sh.lock);
         const ok = if (sh.queue.append(c.gpa, req)) true else |_| false;
@@ -317,7 +336,7 @@ pub const Cache = struct {
         var it = c.keys.iterator();
         while (it.next()) |e| {
             const k = e.key_ptr.*[0];
-            if ((k == @backingInt(Kind.file) or k == @backingInt(Kind.thumb)) and e.value_ptr.* != .pending)
+            if ((k == @backingInt(Kind.file) or k == @backingInt(Kind.thumb) or k == @backingInt(Kind.overlay)) and e.value_ptr.* != .pending)
                 doomed.append(c.gpa, e.key_ptr.*) catch break;
         }
         for (doomed.items) |k| {
@@ -426,7 +445,7 @@ pub fn requestPath(gpa: std.mem.Allocator, ask: Ask) ![:0]u16 {
         .folder => std.mem.concatWithSentinel(gpa, u16, &.{L("folder")}, 0),
         .drive => std.mem.concatWithSentinel(gpa, u16, &.{ ask.id, L("\\") }, 0),
         .shell => std.mem.concatWithSentinel(gpa, u16, &.{ask.id}, 0),
-        .file, .thumb => blk: {
+        .file, .thumb, .overlay => blk: {
             const sep: []const u16 = if (ask.dir.len > 0 and ask.dir[ask.dir.len - 1] == '\\') &.{} else L("\\");
             break :blk std.mem.concatWithSentinel(gpa, u16, &.{ ask.dir, sep, ask.id }, 0);
         },
@@ -435,12 +454,18 @@ pub fn requestPath(gpa: std.mem.Allocator, ask: Ask) ![:0]u16 {
 
 // ======================================================================== 工作线程
 
-/// IImageList（commoncontrols.h）的槽位：GetIcon 10，GetIconSize 16。
+/// IImageList（commoncontrols.h）的槽位：GetIcon 10，GetIconSize 16，GetOverlayImage 31。
 const ImageList = opaque {
     fn getIcon(self: *ImageList, i: i32, flags: u32) ?win32.HICON {
         var h: ?win32.HICON = null;
         const hr = com.call(fn (*ImageList, i32, u32, *?win32.HICON) callconv(.winapi) com.HRESULT, self, 10, .{ i, flags, &h });
         return if (hr < 0) null else h;
+    }
+    /// 覆盖序号（1…15）在图像列表里对应的图像序号（GetOverlayImage，槽位 31）。
+    fn getOverlayImage(self: *ImageList, ov: i32) ?i32 {
+        var i: i32 = -1;
+        const hr = com.call(fn (*ImageList, i32, *i32) callconv(.winapi) com.HRESULT, self, 31, .{ ov, &i });
+        return if (hr < 0 or i < 0) null else i;
     }
     fn getIconSize(self: *ImageList) ?[2]i32 {
         var cx: i32 = 0;
@@ -590,9 +615,36 @@ pub const Worker = struct {
         return @max(w.link_overlay, 0);
     }
 
+    /// 第三方覆盖图：问 Shell 这一项有没有覆盖序号，有就取那张覆盖图（单独的像素，画的时候叠上去）。
+    /// 快捷方式箭头已经合成在图标里了，不再叠一次。
+    fn thirdPartyOverlay(w: *Worker, req: Request) Result {
+        var res: Result = .{ .gen = req.gen, .key = req.key, .index = -1, .image = null };
+        if (req.gen != w.have_gen) {
+            w.have.clearRetainingCapacity();
+            w.have_gen = req.gen;
+        }
+        w.useSize(req.px);
+        const ov = overlays.indexOf(req.path.ptr);
+        if (ov == 0 or ov == w.linkOverlay()) return res;
+        const l = w.list orelse return res;
+        const img = l.getOverlayImage(ov) orelse return res;
+        const index = overlay_base + img;
+        res.index = index;
+        const gop = w.have.getOrPut(w.gpa, index) catch return res;
+        if (!gop.found_existing) {
+            res.image = w.pixels(img, 0);
+            if (res.image == null) {
+                _ = w.have.remove(index);
+                res.index = -1;
+            }
+        }
+        return res;
+    }
+
     pub fn handle(w: *Worker, req: Request) Result {
         defer w.gpa.free(req.path);
         if (req.thumb) return w.thumb(req);
+        if (req.overlay) return w.thirdPartyOverlay(req);
         var res: Result = .{ .gen = req.gen, .key = req.key, .index = -1, .image = null };
         if (req.gen != w.have_gen) {
             w.have.clearRetainingCapacity();

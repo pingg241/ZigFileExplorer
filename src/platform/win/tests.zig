@@ -12,6 +12,7 @@ const fastdelete = @import("fastdelete.zig");
 const shell = @import("shell.zig");
 const fastcopy = @import("fastcopy.zig");
 const tarcreate = @import("tarcreate.zig");
+const overlays = @import("overlays.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const t = std.testing;
@@ -199,6 +200,40 @@ test "Mica：系统背景材质 + 扩展框架 + 预乘 alpha 的 HwndRenderTarg
 test "注册表读 DWORD" {
     // 这个值在所有 Windows 上都存在（CurrentMajorVersionNumber 在 HKLM，不能用）；读一个肯定不存在的值验证返回 null。
     try t.expect(win32.readUserDword(L("Software\\zfe-does-not-exist-7c1d"), L("x")) == null);
+}
+
+test "第三方覆盖图标：CI 登记的测试处理程序给名字带 zfe-ov 的文件叠覆盖图（没登记就跳过）" {
+    // CI 先 zig build overlay-test 再把 ci/overlay-handler.zig 登记到 HKLM；本机没登记就没法测
+    var hk: ?win32.HKEY = null;
+    const clsid_key = L("Software\\Classes\\CLSID\\{3cc690ea-ed2a-4c8c-b03d-59cb69a89741}\\InprocServer32");
+    if (win32.RegOpenKeyExW(@ptrFromInt(0x80000002), clsid_key, 0, win32.KEY_QUERY_VALUE, &hk) != 0) return error.SkipZigTest;
+    _ = win32.RegCloseKey(hk.?);
+    try t.expect(overlays.registeredCount() > 0);
+    _ = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
+    defer win32.CoUninitialize();
+
+    var db: [300]u16 = undefined;
+    const dir = tempDir(&db, "overlay");
+    db[dir.len] = 0;
+    _ = win32.CreateDirectoryW(db[0..dir.len :0], null);
+    defer _ = win32.RemoveDirectoryW(db[0..dir.len :0]);
+    const names = [_][]const u16{ L("\\zfe-ov-probe.txt"), L("\\plain.txt") };
+    var got: [2]i32 = undefined;
+    for (names, &got) |nm, *g| {
+        var pb: [340]u16 = undefined;
+        @memcpy(pb[0..dir.len], dir);
+        @memcpy(pb[dir.len..][0..nm.len], nm);
+        pb[dir.len + nm.len] = 0;
+        const path = pb[0 .. dir.len + nm.len :0];
+        const h = win32.CreateFileW(path, 0x40000000, 0, null, 2, 0x80, null); // GENERIC_WRITE, CREATE_ALWAYS, NORMAL
+        try t.expect(h != std.os.windows.INVALID_HANDLE_VALUE);
+        std.os.windows.CloseHandle(h);
+        defer _ = win32.DeleteFileW(path);
+        g.* = overlays.indexOf(path);
+    }
+    std.debug.print("覆盖序号：zfe-ov-probe.txt = {d}，plain.txt = {d}\n", .{ got[0], got[1] });
+    try t.expect(got[0] >= 1 and got[0] <= 15);
+    try t.expectEqual(@as(i32, 0), got[1]);
 }
 
 // ---------------------------------------------------------------- 快速删除
