@@ -1,0 +1,537 @@
+//! 系统图标：后台 STA 线程取，按扩展名缓存，取到之前先画矢量占位。
+//!
+//! 资源管理器里慢的不是“画图标”，而是“取图标”：`SHGetFileInfo` 要查注册表、加载图标处理程序
+//! （第三方 Shell 扩展）、可能读文件头，同步做会卡住 UI。这里的做法和 Explorer++、Open Salamander
+//! 一样：UI 线程只查缓存，没有就排队交给一个后台线程，先画矢量图标，取到以后再重画。
+//!
+//! 缓存分两层：
+//!   键（扩展名 / 文件路径 / 驱动器 / 普通文件夹）→ 系统图像列表里的序号
+//!   序号 → 像素（以及按需在当前渲染目标上创建的 D2D 位图）
+//! 大多数文件按扩展名共用一个键；只有 exe、lnk、ico 等图标随文件不同的类型才按文件取
+//! （见 core.filetype.iconKey）。很多扩展名对应同一个序号（比如所有未知类型），像素只取一次。
+//! 文件夹只有带“只读”或“系统”属性的才可能用 desktop.ini 自定义图标（Windows 的规定），
+//! 只对这些文件夹按路径取，其余文件夹共用一个图标。
+//!
+//! 像素的取法：图像列表 → HICON → 分别画在黑底和白底的 32 位 DIB 上，
+//! 两次结果的差就是透明度，黑底那张就是预乘过的颜色。这样不论图标是带 alpha 的 32 位图标
+//! 还是老式的掩码图标都能得到正确的预乘 BGRA，直接交给 Direct2D。
+
+const std = @import("std");
+const core = @import("core");
+const win32 = @import("../platform/win/win32.zig");
+const d2d = @import("../platform/win/d2d.zig");
+const com = @import("../platform/win/com.zig");
+
+pub const WM_ICONS = win32.WM_APP + 6;
+
+/// 缓存键的类别（键的第一个字节）。
+pub const Kind = enum(u8) {
+    /// 按扩展名：id 是小写扩展名（含点）
+    ext = 'e',
+    /// 按文件：id 是文件名，dir 是所在文件夹
+    file = 'p',
+    /// 普通文件夹（共用一个图标）
+    folder = 'f',
+    /// 驱动器：id 是 “C:”
+    drive = 'v',
+    /// Shell 解析名（例如“此电脑”的 ::{CLSID}），原样交给 SHGetFileInfo
+    shell = 's',
+};
+
+pub const Ask = struct {
+    kind: Kind,
+    id: []const u16 = &.{},
+    dir: []const u16 = &.{},
+    /// 只对 .file 有意义：文件属性（取不到时用来推断）
+    attrs: u32 = 0,
+};
+
+/// 序号表或像素表超过这个数就整体清空重来（每个像素图 16×16 时 1 KiB，32×32 时 4 KiB）。
+const max_images = 4096;
+const max_file_keys = 8192;
+
+pub const Request = struct {
+    gen: u32,
+    /// 缓存键（所有权交给结果）
+    key: []u8,
+    /// 交给 SHGetFileInfo 的路径
+    path: [:0]u16,
+    attrs: u32,
+    use_attrs: bool,
+    px: u32,
+};
+
+pub const Image = struct {
+    w: u32,
+    h: u32,
+    pixels: []u8,
+};
+
+pub const Result = struct {
+    gen: u32,
+    key: []u8,
+    /// -1 表示取不到
+    index: i32,
+    /// 这个序号第一次取到时才带像素
+    image: ?Image,
+};
+
+/// 两个线程共享的部分（锁保护）。UI 线程关闭时把所有权交给工作线程，由它释放。
+const Shared = struct {
+    gpa: std.mem.Allocator,
+    hwnd: win32.HWND,
+    lock: win32.SRWLOCK = .{},
+    cv: win32.CONDITION_VARIABLE = .{},
+    queue: std.ArrayList(Request) = .empty,
+    done: std.ArrayList(Result) = .empty,
+    quit: bool = false,
+    /// 已经投递过 WM_ICONS 还没被处理：避免一次排队几百条消息
+    posted: bool = false,
+};
+
+const Slot = union(enum) {
+    pending,
+    failed,
+    index: i32,
+};
+
+const Img = struct {
+    w: u32,
+    h: u32,
+    pixels: []u8,
+    bmp: ?*d2d.Bitmap = null,
+};
+
+pub const Cache = struct {
+    gpa: std.mem.Allocator,
+    shared: ?*Shared = null,
+    gen: u32 = 1,
+    /// 需要的图标像素尺寸（16 DIP × 缩放比例）
+    px: u32 = 16,
+    keys: std.StringHashMapUnmanaged(Slot) = .empty,
+    images: std.AutoHashMapUnmanaged(i32, Img) = .empty,
+    file_keys: u32 = 0,
+    /// 位图所属的渲染目标“代”（渲染目标重建后旧位图不能再用）
+    target_gen: u32 = 0,
+    scratch: std.ArrayList(u8) = .empty,
+
+    /// 启动工作线程。失败时不报错：只是一直画矢量图标。
+    pub fn init(c: *Cache, gpa: std.mem.Allocator, hwnd: win32.HWND) void {
+        c.* = .{ .gpa = gpa };
+        const sh = gpa.create(Shared) catch return;
+        sh.* = .{ .gpa = gpa, .hwnd = hwnd };
+        const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, work, .{sh}) catch {
+            gpa.destroy(sh);
+            return;
+        };
+        t.detach();
+        c.shared = sh;
+    }
+
+    pub fn deinit(c: *Cache) void {
+        if (c.shared) |sh| {
+            // 工作线程可能正卡在一个慢的网络路径上：不等它，让它自己收尾并释放 Shared。
+            win32.AcquireSRWLockExclusive(&sh.lock);
+            sh.quit = true;
+            win32.ReleaseSRWLockExclusive(&sh.lock);
+            win32.WakeAllConditionVariable(&sh.cv);
+            c.shared = null;
+        }
+        c.clear();
+        c.keys.deinit(c.gpa);
+        c.images.deinit(c.gpa);
+        c.scratch.deinit(c.gpa);
+    }
+
+    fn clear(c: *Cache) void {
+        var it = c.keys.keyIterator();
+        while (it.next()) |k| c.gpa.free(k.*);
+        c.keys.clearRetainingCapacity();
+        var ii = c.images.valueIterator();
+        while (ii.next()) |img| {
+            if (img.bmp) |b| b.release();
+            c.gpa.free(img.pixels);
+        }
+        c.images.clearRetainingCapacity();
+        c.file_keys = 0;
+        c.gen +%= 1;
+    }
+
+    /// DPI 变了：图标尺寸跟着变，全部重取。
+    pub fn setScale(c: *Cache, scale: f32) void {
+        const px: u32 = @intFromFloat(@round(16 * scale));
+        if (px == c.px) return;
+        c.clear();
+        c.px = px;
+    }
+
+    /// 在 (x, cy) 处画一个 16 DIP 的图标；还没有就排队去取并返回 false（调用方画占位）。
+    pub fn draw(c: *Cache, rt: *d2d.HwndRenderTarget, target_gen: u32, scale: f32, ask: Ask, x: f32, cy: f32, opacity: f32) bool {
+        if (c.shared == null) return false;
+        if (target_gen != c.target_gen) {
+            c.releaseBitmaps();
+            c.target_gen = target_gen;
+        }
+        const key = c.makeKey(ask) catch return false;
+        const slot = c.keys.get(key) orelse {
+            c.request(ask, key);
+            return false;
+        };
+        const index = switch (slot) {
+            .index => |i| i,
+            else => return false,
+        };
+        const img = c.images.getPtr(index) orelse return false;
+        if (img.bmp == null) {
+            img.bmp = rt.createBitmap(.{ .width = img.w, .height = img.h }, img.pixels.ptr, img.w * 4, &.{
+                .pixelFormat = .{ .format = d2d.DXGI_FORMAT_B8G8R8A8_UNORM, .alphaMode = d2d.ALPHA_MODE_PREMULTIPLIED },
+            }) catch return false;
+        }
+        // 对齐到设备像素：图标像素和屏幕像素一一对应时最清楚
+        const left = @round(x * scale) / scale;
+        const top = @round((cy - 8) * scale) / scale;
+        const exact = img.w == c.px;
+        rt.drawBitmap(img.bmp.?, .{ .left = left, .top = top, .right = left + 16, .bottom = top + 16 }, opacity, if (exact) d2d.BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR else d2d.BITMAP_INTERPOLATION_MODE_LINEAR);
+        return true;
+    }
+
+    fn releaseBitmaps(c: *Cache) void {
+        var ii = c.images.valueIterator();
+        while (ii.next()) |img| {
+            if (img.bmp) |b| b.release();
+            img.bmp = null;
+        }
+    }
+
+    /// 键 = 类别字节 + UTF-16 内容（按文件时是“文件夹\文件名”）。放在 scratch 里，查表不分配。
+    fn makeKey(c: *Cache, ask: Ask) ![]const u8 {
+        c.scratch.clearRetainingCapacity();
+        try c.scratch.append(c.gpa, @intFromEnum(ask.kind));
+        if (ask.kind == .file) {
+            try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(ask.dir));
+            try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(&[_]u16{0}));
+        }
+        try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(ask.id));
+        return c.scratch.items;
+    }
+
+    fn request(c: *Cache, ask: Ask, key: []const u8) void {
+        const sh = c.shared orelse return;
+        if (ask.kind == .file and c.file_keys >= max_file_keys) c.dropFileKeys();
+        // 先把要分配的都分配好，失败时什么都不留下
+        const map_key = c.gpa.dupe(u8, key) catch return;
+        const req_key = c.gpa.dupe(u8, key) catch {
+            c.gpa.free(map_key);
+            return;
+        };
+        const path = requestPath(c.gpa, ask) catch {
+            c.gpa.free(map_key);
+            c.gpa.free(req_key);
+            return;
+        };
+        c.keys.put(c.gpa, map_key, .pending) catch {
+            c.gpa.free(map_key);
+            c.gpa.free(req_key);
+            c.gpa.free(path);
+            return;
+        };
+        if (ask.kind == .file) c.file_keys += 1;
+        const req: Request = .{
+            .gen = c.gen,
+            .key = req_key,
+            .path = path,
+            .attrs = switch (ask.kind) {
+                .ext => win32.FILE_ATTRIBUTE_NORMAL,
+                .folder => win32.FILE_ATTRIBUTE_DIRECTORY,
+                .file => ask.attrs,
+                .drive, .shell => 0,
+            },
+            .use_attrs = ask.kind == .ext or ask.kind == .folder,
+            .px = c.px,
+        };
+        win32.AcquireSRWLockExclusive(&sh.lock);
+        const ok = if (sh.queue.append(c.gpa, req)) true else |_| false;
+        win32.ReleaseSRWLockExclusive(&sh.lock);
+        if (ok) {
+            win32.WakeConditionVariable(&sh.cv);
+        } else {
+            c.gpa.free(req_key);
+            c.gpa.free(path);
+            c.keys.getPtr(key).?.* = .failed;
+        }
+    }
+
+    /// 按文件的键太多了（比如翻过一个有几万个 exe 的文件夹）：丢掉它们，用到时再取。
+    fn dropFileKeys(c: *Cache) void {
+        var doomed: std.ArrayList([]const u8) = .empty;
+        defer doomed.deinit(c.gpa);
+        var it = c.keys.iterator();
+        while (it.next()) |e| {
+            if (e.key_ptr.*[0] == @intFromEnum(Kind.file) and e.value_ptr.* != .pending)
+                doomed.append(c.gpa, e.key_ptr.*) catch break;
+        }
+        for (doomed.items) |k| {
+            _ = c.keys.remove(k);
+            c.gpa.free(k);
+        }
+        c.file_keys -|= @intCast(doomed.items.len);
+    }
+
+    /// 收取工作线程的结果（WM_ICONS）。返回是否有新图标（需要重画）。
+    pub fn collect(c: *Cache) bool {
+        const sh = c.shared orelse return false;
+        win32.AcquireSRWLockExclusive(&sh.lock);
+        var done = sh.done;
+        sh.done = .empty;
+        sh.posted = false;
+        win32.ReleaseSRWLockExclusive(&sh.lock);
+        defer done.deinit(c.gpa);
+
+        var any = false;
+        for (done.items) |r| {
+            defer c.gpa.free(r.key);
+            if (r.gen != c.gen) {
+                if (r.image) |img| c.gpa.free(img.pixels);
+                continue;
+            }
+            if (r.image) |img| {
+                if (c.images.count() >= max_images) {
+                    // 极少见：清空后这批结果作废，下一帧重新排队
+                    c.gpa.free(img.pixels);
+                    c.clear();
+                    continue;
+                }
+                const gop = c.images.getOrPut(c.gpa, r.index) catch {
+                    c.gpa.free(img.pixels);
+                    continue;
+                };
+                if (gop.found_existing) {
+                    if (gop.value_ptr.bmp) |b| b.release();
+                    c.gpa.free(gop.value_ptr.pixels);
+                }
+                gop.value_ptr.* = .{ .w = img.w, .h = img.h, .pixels = img.pixels };
+            }
+            if (c.keys.getPtr(r.key)) |slot| {
+                slot.* = if (r.index >= 0) .{ .index = r.index } else .failed;
+                any = true;
+            }
+        }
+        return any;
+    }
+};
+
+pub fn requestPath(gpa: std.mem.Allocator, ask: Ask) ![:0]u16 {
+    const L = std.unicode.utf8ToUtf16LeStringLiteral;
+    return switch (ask.kind) {
+        // USEFILEATTRIBUTES 时文件不需要存在，只看名字
+        .ext => std.mem.concatWithSentinel(gpa, u16, &.{ L("x"), ask.id }, 0),
+        .folder => std.mem.concatWithSentinel(gpa, u16, &.{L("folder")}, 0),
+        .drive => std.mem.concatWithSentinel(gpa, u16, &.{ ask.id, L("\\") }, 0),
+        .shell => std.mem.concatWithSentinel(gpa, u16, &.{ask.id}, 0),
+        .file => blk: {
+            const sep: []const u16 = if (ask.dir.len > 0 and ask.dir[ask.dir.len - 1] == '\\') &.{} else L("\\");
+            break :blk std.mem.concatWithSentinel(gpa, u16, &.{ ask.dir, sep, ask.id }, 0);
+        },
+    };
+}
+
+// ======================================================================== 工作线程
+
+/// IImageList（commoncontrols.h）的槽位：GetIcon 10，GetIconSize 16。
+const ImageList = opaque {
+    fn getIcon(self: *ImageList, i: i32, flags: u32) ?win32.HICON {
+        var h: ?win32.HICON = null;
+        const hr = com.call(fn (*ImageList, i32, u32, *?win32.HICON) callconv(.winapi) com.HRESULT, self, 10, .{ i, flags, &h });
+        return if (hr < 0) null else h;
+    }
+    fn getIconSize(self: *ImageList) ?[2]i32 {
+        var cx: i32 = 0;
+        var cy: i32 = 0;
+        const hr = com.call(fn (*ImageList, *i32, *i32) callconv(.winapi) com.HRESULT, self, 16, .{ &cx, &cy });
+        return if (hr < 0 or cx <= 0 or cy <= 0) null else .{ cx, cy };
+    }
+};
+
+pub const Worker = struct {
+    gpa: std.mem.Allocator,
+    /// 按像素尺寸选中的系统图像列表
+    list: ?*ImageList = null,
+    list_px: u32 = 0,
+    size: [2]i32 = .{ 0, 0 },
+    /// 本代已经取过像素的序号
+    have: std.AutoHashMapUnmanaged(i32, void) = .empty,
+    have_gen: u32 = 0,
+    dc: ?win32.HDC = null,
+    dib: ?win32.HBITMAP = null,
+    old: ?win32.HGDIOBJ = null,
+    bits: ?[*]u8 = null,
+    dib_size: [2]i32 = .{ 0, 0 },
+
+    pub fn deinit(w: *Worker) void {
+        w.dropDib();
+        if (w.dc) |dc| _ = win32.DeleteDC(dc);
+        if (w.list) |l| com.release(l);
+        w.have.deinit(w.gpa);
+    }
+
+    fn dropDib(w: *Worker) void {
+        if (w.dc) |dc| if (w.old) |o| {
+            _ = win32.SelectObject(dc, o);
+        };
+        if (w.dib) |b| _ = win32.DeleteObject(@ptrCast(b));
+        w.dib = null;
+        w.old = null;
+        w.bits = null;
+    }
+
+    /// 选图像列表：系统小图标够大就用它，否则用大图标（32）或超大图标（48）缩小。
+    fn useSize(w: *Worker, px: u32) void {
+        if (w.list != null and w.list_px == px) return;
+        if (w.list) |l| com.release(l);
+        w.list = null;
+        w.list_px = px;
+        const candidates = [_]i32{ win32.SHIL_SMALL, win32.SHIL_LARGE, win32.SHIL_EXTRALARGE };
+        for (candidates) |which| {
+            var out: ?*anyopaque = null;
+            if (win32.SHGetImageList(which, &win32.IID_IImageList, &out) < 0) continue;
+            const l: *ImageList = @ptrCast(out orelse continue);
+            const sz = l.getIconSize() orelse {
+                com.release(l);
+                continue;
+            };
+            if (sz[0] >= px or which == win32.SHIL_EXTRALARGE) {
+                w.list = l;
+                w.size = sz;
+                return;
+            }
+            com.release(l);
+        }
+    }
+
+    fn ensureDib(w: *Worker) bool {
+        if (w.dc == null) w.dc = win32.CreateCompatibleDC(null);
+        const dc = w.dc orelse return false;
+        if (w.dib != null and w.dib_size[0] == w.size[0] and w.dib_size[1] == w.size[1]) return true;
+        w.dropDib();
+        const bmi: win32.BITMAPINFO = .{ .bmiHeader = .{ .biWidth = w.size[0], .biHeight = -w.size[1] } };
+        var bits: ?*anyopaque = null;
+        const dib = win32.CreateDIBSection(dc, &bmi, win32.DIB_RGB_COLORS, &bits, null, 0) orelse return false;
+        w.dib = dib;
+        w.bits = @ptrCast(bits orelse return false);
+        w.old = win32.SelectObject(dc, @ptrCast(dib));
+        w.dib_size = w.size;
+        return true;
+    }
+
+    fn render(w: *Worker, hicon: win32.HICON, fill: u8) bool {
+        const n: usize = @intCast(w.size[0] * w.size[1] * 4);
+        @memset(w.bits.?[0..n], fill);
+        if (!win32.DrawIconEx(w.dc.?, 0, 0, hicon, w.size[0], w.size[1], 0, null, win32.DI_NORMAL).toBool()) return false;
+        _ = win32.GdiFlush();
+        return true;
+    }
+
+    /// 取序号 `index` 的像素：黑底、白底各画一次，算出预乘 BGRA。
+    fn pixels(w: *Worker, index: i32) ?Image {
+        const l = w.list orelse return null;
+        const hicon = l.getIcon(index, win32.ILD_TRANSPARENT) orelse return null;
+        defer _ = win32.DestroyIcon(hicon);
+        if (!w.ensureDib()) return null;
+        const n: usize = @intCast(w.size[0] * w.size[1] * 4);
+        const out = w.gpa.alloc(u8, n) catch return null;
+        if (!w.render(hicon, 0)) {
+            w.gpa.free(out);
+            return null;
+        }
+        @memcpy(out, w.bits.?[0..n]);
+        if (!w.render(hicon, 0xFF)) {
+            w.gpa.free(out);
+            return null;
+        }
+        const white = w.bits.?[0..n];
+        var i: usize = 0;
+        while (i < n) : (i += 4) {
+            // 黑底：c·a；白底：c·a + 255·(1−a)。差 = 255·(1−a)
+            const diff = @as(i32, white[i + 1]) - @as(i32, out[i + 1]);
+            const a: u8 = @intCast(std.math.clamp(255 - diff, 0, 255));
+            out[i + 0] = @min(out[i + 0], a);
+            out[i + 1] = @min(out[i + 1], a);
+            out[i + 2] = @min(out[i + 2], a);
+            out[i + 3] = a;
+        }
+        return .{ .w = @intCast(w.size[0]), .h = @intCast(w.size[1]), .pixels = out };
+    }
+
+    pub fn handle(w: *Worker, req: Request) Result {
+        defer w.gpa.free(req.path);
+        var res: Result = .{ .gen = req.gen, .key = req.key, .index = -1, .image = null };
+        if (req.gen != w.have_gen) {
+            w.have.clearRetainingCapacity();
+            w.have_gen = req.gen;
+        }
+        w.useSize(req.px);
+        var info: win32.SHFILEINFOW = .{};
+        var flags: u32 = win32.SHGFI_SYSICONINDEX | win32.SHGFI_SMALLICON;
+        if (req.use_attrs) flags |= win32.SHGFI_USEFILEATTRIBUTES;
+        if (win32.SHGetFileInfoW(req.path.ptr, req.attrs, &info, @sizeOf(win32.SHFILEINFOW), flags) == 0) return res;
+        res.index = info.iIcon;
+        const gop = w.have.getOrPut(w.gpa, info.iIcon) catch return res;
+        if (!gop.found_existing) {
+            res.image = w.pixels(info.iIcon);
+            if (res.image == null) {
+                _ = w.have.remove(info.iIcon);
+                res.index = -1;
+            }
+        }
+        return res;
+    }
+};
+
+fn work(sh: *Shared) void {
+    // SHGetFileInfo 需要 COM；图标处理程序很多只支持单线程套间
+    const co = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
+    defer if (co >= 0) win32.CoUninitialize();
+    var w: Worker = .{ .gpa = sh.gpa };
+    defer w.deinit();
+
+    while (true) {
+        win32.AcquireSRWLockExclusive(&sh.lock);
+        while (sh.queue.items.len == 0 and !sh.quit) _ = win32.SleepConditionVariableSRW(&sh.cv, &sh.lock, win32.INFINITE, 0);
+        if (sh.quit) {
+            win32.ReleaseSRWLockExclusive(&sh.lock);
+            break;
+        }
+        // 后进先出：最新的请求对应屏幕上正在显示的行（快速滚动时跳过的行排在后面）
+        const req = sh.queue.pop().?;
+        win32.ReleaseSRWLockExclusive(&sh.lock);
+
+        const res = w.handle(req);
+
+        win32.AcquireSRWLockExclusive(&sh.lock);
+        const quit = sh.quit;
+        const ok = !quit and if (sh.done.append(sh.gpa, res)) true else |_| false;
+        const post = ok and !sh.posted;
+        if (post) sh.posted = true;
+        win32.ReleaseSRWLockExclusive(&sh.lock);
+        if (!ok) {
+            sh.gpa.free(res.key);
+            if (res.image) |img| sh.gpa.free(img.pixels);
+            if (quit) break;
+            continue;
+        }
+        if (post) _ = win32.PostMessageW(sh.hwnd, WM_ICONS, 0, 0);
+    }
+
+    // UI 已经关闭：释放剩下的一切
+    for (sh.queue.items) |r| {
+        sh.gpa.free(r.key);
+        sh.gpa.free(r.path);
+    }
+    sh.queue.deinit(sh.gpa);
+    for (sh.done.items) |r| {
+        sh.gpa.free(r.key);
+        if (r.image) |img| sh.gpa.free(img.pixels);
+    }
+    sh.done.deinit(sh.gpa);
+    sh.gpa.destroy(sh);
+}

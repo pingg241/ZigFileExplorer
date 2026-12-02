@@ -27,6 +27,7 @@ const benchmode = @import("../benchmode.zig");
 const addressbar = @import("address.zig");
 const navpane = @import("navpane.zig");
 const tabs_mod = @import("tabs.zig");
+const icons_mod = @import("icons.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -124,6 +125,8 @@ gpa: Allocator,
 hwnd: win32.HWND = undefined,
 gfx: Gfx = undefined,
 loader: loader_mod.Loader = undefined,
+/// 系统图标缓存（后台线程取图标）
+icons: icons_mod.Cache = .{ .gpa = undefined },
 pal: *const theme.Palette = &theme.light,
 
 /// 当前目录（规范化 Win32 路径）。空 = “此电脑”（驱动器列表）。
@@ -242,6 +245,8 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.loader = .{ .gpa = gpa, .hwnd = self.hwnd };
     self.dpi = @floatFromInt(win32.GetDpiForWindow(self.hwnd));
     if (self.dpi == 0) self.dpi = 96;
+    self.icons.init(gpa, self.hwnd);
+    self.icons.setScale(self.dpi / 96.0);
     self.fitToWorkArea();
     self.syncClientSize();
     try self.navigate(start_path, .no_history);
@@ -1742,6 +1747,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         win32.WM_DPICHANGED => {
             self.dpi = @floatFromInt(win32.hiword(@as(isize, @bitCast(wp))));
             if (self.gfx.rt) |rt| rt.setDpi(self.dpi, self.dpi);
+            self.icons.setScale(self.dpi / 96.0);
             const r: *const win32.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
             _ = win32.SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, win32.SWP_NOZORDER | win32.SWP_NOACTIVATE);
             self.syncClientSize();
@@ -1881,8 +1887,13 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
                 return 1;
             }
         },
+        icons_mod.WM_ICONS => {
+            if (self.icons.collect()) self.invalidate();
+            return 0;
+        },
         win32.WM_DESTROY => {
             self.stopWatcher();
+            self.icons.deinit();
             win32.PostQuitMessage(0);
             return 0;
         },
@@ -1912,6 +1923,8 @@ const Gfx = struct {
     ellipsis: *dwrite.InlineObject,
     rt: ?*d2d.HwndRenderTarget = null,
     brush: ?*d2d.SolidColorBrush = null,
+    /// 每创建一次渲染目标加一：依附于旧目标的位图（图标）要重建
+    target_gen: u32 = 0,
 
     fn init() !Gfx {
         const f = try d2d.Factory.create();
@@ -2004,6 +2017,7 @@ const Gfx = struct {
         errdefer rt.release();
         g.brush = try rt.createSolidColorBrush(.rgb(0));
         g.rt = rt;
+        g.target_gen +%= 1;
         return rt;
     }
 
@@ -2197,6 +2211,7 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
     const mtimes = s.items(.mtime);
     const drives_view = self.path.items.len == 0;
     var tbuf: [40]u16 = undefined;
+    var ebuf: [core.filetype.icon_ext_max]u16 = undefined;
 
     var row = first;
     while (row < last) : (row += 1) {
@@ -2224,10 +2239,11 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
         // 焦点行没被选中时画一个细框，键盘操作时知道“当前在哪”
         if (is_focus and !selected and self.focused) p.strokeRound(insetRect(bg, 0.5), corner, pal.text3, 1);
 
-        // ---- 图标：矢量绘制，不调用 SHGetFileInfo / 系统图像列表（见 ARCHITECTURE.md）
+        // ---- 图标：系统图标（后台取、按扩展名缓存），还没取到时画矢量占位
         const ix = lx + pad;
         const iy = y + row_h / 2;
-        if (drives_view) {
+        const sys_icon = self.drawSystemIcon(p, self.iconAsk(name, a, drives_view, &ebuf), ix, iy, if (a.HIDDEN) 0.5 else 1);
+        if (sys_icon) {} else if (drives_view) {
             drawDriveIcon(p, pal, ix, iy);
         } else if (a.DIRECTORY) {
             drawFolderIcon(p, pal, ix, iy);
@@ -2275,6 +2291,24 @@ fn paintStatus(self: *App, p: Painter) void {
     const st = self.statusText(&sbuf);
     const is_err = self.status == .failed or (self.notice.items.len > 0 and self.notice_is_error);
     p.text(st, self.gfx.text, .{ .left = pad, .top = sy, .right = self.width - pad, .bottom = self.height }, if (is_err) pal.err else pal.text2);
+}
+
+/// 列表里一行该用哪个系统图标。
+fn iconAsk(self: *const App, name: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16) icons_mod.Ask {
+    if (drives_view) return .{ .kind = .drive, .id = name };
+    if (a.DIRECTORY) {
+        // 只有带“只读”或“系统”属性的文件夹才可能用 desktop.ini 自定义图标
+        if (a.READONLY or a.SYSTEM) return .{ .kind = .file, .id = name, .dir = self.path.items, .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
+        return .{ .kind = .folder };
+    }
+    return switch (core.filetype.iconKey(ebuf, name)) {
+        .per_file => .{ .kind = .file, .id = name, .dir = self.path.items, .attrs = win32.FILE_ATTRIBUTE_NORMAL },
+        .ext => |e| .{ .kind = .ext, .id = e },
+    };
+}
+
+pub fn drawSystemIcon(self: *App, p: Painter, ask: icons_mod.Ask, x: f32, cy: f32, opacity: f32) bool {
+    return self.icons.draw(p.rt, self.gfx.target_gen, self.dpi / 96.0, ask, x, cy, opacity);
 }
 
 pub fn insetRect(r: d2d.RectF, d: f32) d2d.RectF {

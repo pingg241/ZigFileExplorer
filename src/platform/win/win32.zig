@@ -524,3 +524,59 @@ pub const FOLDERID_Videos: windows.GUID = .{ .Data1 = 0x18989b1d, .Data2 = 0x99b
 pub const WM_MBUTTONUP = 0x0208;
 pub extern "user32" fn EmptyClipboard() callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetVolumePathNameW([*:0]const u16, [*]u16, u32) callconv(.winapi) BOOL;
+
+// ---- 系统图标（shellapi.h / commoncontrols.h / wingdi.h / winuser.h）
+pub const SHFILEINFOW = extern struct {
+    hIcon: ?HICON = null,
+    iIcon: i32 = 0,
+    dwAttributes: u32 = 0,
+    szDisplayName: [260]u16 = undefined,
+    szTypeName: [80]u16 = undefined,
+};
+pub const SHGFI_SMALLICON = 0x1;
+pub const SHGFI_USEFILEATTRIBUTES = 0x10;
+pub const SHGFI_SYSICONINDEX = 0x4000;
+pub const SHIL_LARGE = 0; // 32×32（随系统 DPI 缩放）
+pub const SHIL_SMALL = 1; // 16×16（随系统 DPI 缩放）
+pub const SHIL_EXTRALARGE = 2; // 48×48
+pub const SHIL_JUMBO = 4; // 256×256
+pub const ILD_TRANSPARENT = 0x1;
+pub const DI_NORMAL = 0x3;
+pub const IID_IImageList: windows.GUID = .{
+    .Data1 = 0x46eb5926,
+    .Data2 = 0x582e,
+    .Data3 = 0x4017,
+    .Data4 = .{ 0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50 },
+};
+pub extern "shell32" fn SHGetFileInfoW(?[*:0]const u16, u32, ?*SHFILEINFOW, u32, u32) callconv(.winapi) usize;
+pub extern "shell32" fn SHGetImageList(i32, *const windows.GUID, *?*anyopaque) callconv(.winapi) HRESULT;
+pub extern "user32" fn DestroyIcon(HICON) callconv(.winapi) BOOL;
+pub extern "user32" fn DrawIconEx(HDC, i32, i32, HICON, i32, i32, u32, ?HBRUSH, u32) callconv(.winapi) BOOL;
+
+pub const BITMAPINFOHEADER = extern struct {
+    biSize: u32 = @sizeOf(BITMAPINFOHEADER),
+    biWidth: i32,
+    biHeight: i32, // 负数表示自上而下
+    biPlanes: u16 = 1,
+    biBitCount: u16 = 32,
+    biCompression: u32 = 0, // BI_RGB
+    biSizeImage: u32 = 0,
+    biXPelsPerMeter: i32 = 0,
+    biYPelsPerMeter: i32 = 0,
+    biClrUsed: u32 = 0,
+    biClrImportant: u32 = 0,
+};
+pub const BITMAPINFO = extern struct {
+    bmiHeader: BITMAPINFOHEADER,
+    bmiColors: [1]u32 = .{0},
+};
+pub const DIB_RGB_COLORS = 0;
+pub const HBITMAP = *opaque {};
+pub extern "gdi32" fn CreateCompatibleDC(?HDC) callconv(.winapi) ?HDC;
+pub extern "gdi32" fn DeleteDC(HDC) callconv(.winapi) BOOL;
+pub extern "gdi32" fn SelectObject(HDC, HGDIOBJ) callconv(.winapi) ?HGDIOBJ;
+pub extern "gdi32" fn CreateDIBSection(?HDC, *const BITMAPINFO, u32, *?*anyopaque, ?windows.HANDLE, u32) callconv(.winapi) ?HBITMAP;
+pub extern "gdi32" fn GdiFlush() callconv(.winapi) BOOL;
+pub const SHGFI_ICON = 0x100;
+pub extern "kernel32" fn GetSystemDirectoryW([*]u16, u32) callconv(.winapi) u32;
+pub extern "kernel32" fn GetLongPathNameW([*:0]const u16, [*]u16, u32) callconv(.winapi) u32;

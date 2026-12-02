@@ -373,6 +373,12 @@ pub fn commit(self: *App, raw: []u16) void {
         const z = normalized.ptr[0..normalized.len :0];
         const attrs = win32.GetFileAttributesW(z);
         if (attrs != win32.INVALID_FILE_ATTRIBUTES and attrs & win32.FILE_ATTRIBUTE_DIRECTORY != 0) {
+            // %TEMP% 之类常展开成 8.3 短名（RUNNER~1）：换成长名，和资源管理器显示的一致。
+            // zin 此后不再用到（`full` 只会指向 full_buf 或 cand），拿来放结果。
+            if (std.mem.indexOfScalar(u16, z, '~') != null) {
+                const ln = win32.GetLongPathNameW(z, zin.ptr, n_max);
+                if (ln > 0 and ln < n_max) return self.navigate(zin[0..ln], .push) catch |e| self.report(e);
+            }
             return self.navigate(normalized, .push) catch |e| self.report(e);
         }
         if (attrs != win32.INVALID_FILE_ATTRIBUTES) {

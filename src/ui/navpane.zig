@@ -336,10 +336,23 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
         }
         const ix = x0 + toggle_w + 2;
         const cy = y + h / 2;
-        switch (n.kind) {
+        if (!self.drawSystemIcon(p, iconAsk(n), ix, cy, 1)) switch (n.kind) {
             .drive, .computer => App.drawDriveIcon(p, pal, ix, cy),
             else => App.drawFolderIcon(p, pal, ix, cy),
-        }
+        };
         p.text(n.label, self.gfx.text, .{ .left = ix + 24, .top = y, .right = w - 10, .bottom = y + h }, pal.text);
     }
+}
+
+/// 导航树里一个节点用哪个系统图标：已知文件夹（桌面、下载…）按路径取，才能拿到它们各自的图标。
+fn iconAsk(n: Node) @import("icons.zig").Ask {
+    return switch (n.kind) {
+        .drive => .{ .kind = .drive, .id = n.path[0..@min(2, n.path.len)] },
+        .computer => .{ .kind = .shell, .id = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") },
+        .known => blk: {
+            const cut = std.mem.lastIndexOfScalar(u16, n.path, '\\') orelse break :blk .{ .kind = .folder };
+            break :blk .{ .kind = .file, .dir = n.path[0..cut], .id = n.path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
+        },
+        else => .{ .kind = .folder },
+    };
 }

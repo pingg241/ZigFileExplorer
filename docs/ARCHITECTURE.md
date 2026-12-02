@@ -11,7 +11,7 @@
 | 文件名字符串 | 常见做法是转成 UTF-8 / 每条一个堆分配 | 保持 UTF-16，全部放进一个连续池 | 内核给的是 UTF-16，DirectWrite 吃的也是 UTF-16：全程零转码、零逐条分配 |
 | 绘制 | 系统列表视图（comctl32 ListView，GDI） | **替换**：Direct2D `HwndRenderTarget` + DirectWrite | GPU 合成、按 DPI 缩放的矢量绘制、子像素文本；配合虚拟列表，每帧只画可见的几十行 |
 | 深浅色 | — | **复用** DWM：`DWMWA_USE_IMMERSIVE_DARK_MODE`、`DWMWA_CAPTION_COLOR`；系统模式读 `AppsUseLightTheme` | 标题栏只有 DWM 能画；客户区自己画两套配色，`WM_SETTINGCHANGE` 时切换 |
-| 图标 | `SHGetFileInfo` / 系统图像列表 / 图标覆盖层处理程序（同步、会加载第三方 Shell 扩展） | 第一版不用，用简单图形区分文件夹/文件/链接 | 图标提取和 Shell 扩展是资源管理器卡顿的常见来源；之后改为后台按扩展名缓存 |
+| 图标 | `SHGetFileInfo` / 系统图像列表 / 图标覆盖层处理程序（同步、会加载第三方 Shell 扩展） | 用，但只在一个后台 STA 线程里调用，按扩展名缓存，UI 线程只查表 | 图标提取和 Shell 扩展是资源管理器卡顿的常见来源；放到后台并按扩展名去重后，UI 永远不等它（实测见 zfe-bench 第 7 节） |
 | 打开文件 | — | **复用** `ShellExecuteW` | 文件关联、“打开方式”等只有 Shell 知道，而且只在用户主动打开时调用一次，没有性能问题 |
 | 时间显示 | — | **复用** `FileTimeToSystemTime` + `SystemTimeToTzSpecificLocalTime` | 正确处理历史日期的夏令时；只对可见行调用 |
 | 窗口与消息循环 | — | **复用** user32 | 没有更快的替代，也不是瓶颈 |
@@ -77,7 +77,7 @@ zfe 列表继续自绘（性能和外观都由自己掌控），但**系统已�
 | 工具栏 | 后退/前进/上一级/刷新：Segoe Fluent Icons（Win11）/ Segoe MDL2 Assets（Win10）字形，悬停/按下/禁用态 | ✅ |
 | 地址栏 | 现在是只读路径；下一步做**面包屑**（每段可点、`›` 分隔、点空白处变成编辑框） | 计划 |
 | 文件列表 | Direct2D 自绘虚拟列表；圆角悬停/选中 + 强调色竖条、失焦变灰；细滚动条可拖动；滚轮平滑滚动（按垂直同步出帧，不用定时器） | ✅ |
-| 图标 | 现在：矢量文件夹/文件/驱动器 + 按扩展名着色。下一步：后台 STA 线程用 `SHGetFileInfo(SHGFI_USEFILEATTRIBUTES)` **按扩展名**取系统图标并缓存（只有 .exe/.ico/.lnk 等才按文件取），先画矢量占位，取到后替换——和 Explorer++/Salamander 同一思路 | 计划 |
+| 图标 | `src/ui/icons.zig`：后台 STA 线程用 `SHGetFileInfo(SHGFI_SYSICONINDEX)` 取系统图像列表序号，**按扩展名**缓存（`SHGFI_USEFILEATTRIBUTES`，不碰磁盘），只有 exe/lnk/ico 等和带只读/系统属性的文件夹（desktop.ini 自定义图标）才按文件取；同一序号的像素只取一次（黑底白底各画一次算出预乘 alpha），UI 线程按需建 D2D 位图。没取到之前画矢量占位——和 Explorer++/Salamander 同一思路 | 已实现 |
 | 导航窗格 | 左侧：快速访问 + 此电脑（驱动器）+ 当前路径的文件夹树，同样自绘，展开时后台读子目录 | 计划 |
 | 右键菜单 | **复用** Shell 的 `IContextMenu`（“打开方式”、压缩软件、Git 等第三方菜单项只有它能给） | 计划 |
 | 拖放 | **复用** OLE `DoDragDrop` / `IDropTarget`，才能和系统资源管理器、其他程序互相拖 | 计划 |
@@ -93,6 +93,6 @@ zfe 列表继续自绘（性能和外观都由自己掌控），但**系统已�
 2. **超大目录流式显示**：扫描线程每批结果先投递，界面边扫边显示。
 3. **全盘索引 / 秒搜**：NTFS 上用 `FSCTL_ENUM_USN_DATA` 遍历 MFT 建索引，`FSCTL_READ_USN_JOURNAL` 增量更新
    （需要管理员权限，需另行确认权限方案）。
-4. **图标**：后台线程按扩展名提取并缓存，UI 先画占位。
+4. **图标**：已完成（后台按扩展名缓存）。下一步：缩略图（`IShellItemImageFactory`，同样放后台）、大图标视图。
 5. 地址栏编辑、多选、复制/移动/删除（文件操作考虑复用 `IFileOperation` 以获得系统一致的冲突处理和撤销）。
 6. 帧延迟：`HwndRenderTarget` 换成 DXGI flip-model 交换链 + `ID2D1DeviceContext`（待测量后决定）。

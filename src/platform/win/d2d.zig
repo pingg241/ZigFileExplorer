@@ -104,6 +104,23 @@ pub const Factory = opaque {
 
 pub const Brush = opaque {};
 
+/// D2D1_BITMAP_PROPERTIES（d2d1.h）。
+pub const BitmapProperties = extern struct {
+    pixelFormat: PixelFormat,
+    dpiX: f32 = 0,
+    dpiY: f32 = 0,
+};
+pub const DXGI_FORMAT_B8G8R8A8_UNORM = 87; // dxgiformat.h 0x57
+pub const ALPHA_MODE_PREMULTIPLIED = 1;
+pub const BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR = 0;
+pub const BITMAP_INTERPOLATION_MODE_LINEAR = 1;
+
+pub const Bitmap = opaque {
+    pub fn release(self: *Bitmap) void {
+        com.release(self);
+    }
+};
+
 pub const SolidColorBrush = opaque {
     pub fn release(self: *SolidColorBrush) void {
         com.release(self);
@@ -130,6 +147,18 @@ pub const HwndRenderTarget = opaque {
         var out: ?*SolidColorBrush = null;
         try com.check(com.call(fn (*Self, *const ColorF, ?*const anyopaque, *?*SolidColorBrush) callconv(.winapi) HRESULT, self, 8, .{ &c, null, &out }));
         return out.?;
+    }
+
+    /// 槽位 4：CreateBitmap（尺寸按值，像素按行跨度给出）
+    pub fn createBitmap(self: *Self, size: SizeU, pixels: [*]const u8, pitch: u32, props: *const BitmapProperties) com.Error!*Bitmap {
+        var out: ?*Bitmap = null;
+        try com.check(com.call(fn (*Self, SizeU, [*]const u8, u32, *const BitmapProperties, *?*Bitmap) callconv(.winapi) HRESULT, self, 4, .{ size, pixels, pitch, props, &out }));
+        return out.?;
+    }
+
+    /// 槽位 26：DrawBitmap
+    pub fn drawBitmap(self: *Self, bmp: *Bitmap, dest: RectF, opacity: f32, interpolation: u32) void {
+        com.call(fn (*Self, *Bitmap, *const RectF, f32, u32, ?*const RectF) callconv(.winapi) void, self, 26, .{ bmp, &dest, opacity, interpolation, null });
     }
 
     /// 槽位 15：DrawLine（点按值传递）

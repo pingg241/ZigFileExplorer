@@ -36,7 +36,10 @@ $Arke = Join-Path $arkeDir "arke-$ver.exe"
 Invoke-WebRequest -Headers @{ 'User-Agent' = 'zfe-ci' } -Uri $exeAsset.browser_download_url -OutFile $Arke
 $actual = (Get-FileHash $Arke -Algorithm SHA256).Hash.ToLower()
 if ($shaAsset) {
-    $expected = ((Invoke-WebRequest -Headers @{ 'User-Agent' = 'zfe-ci' } -Uri $shaAsset.browser_download_url).Content | Out-String).Trim().Split()[0].ToLower()
+    # .sha256 以二进制流下发，.Content 会是字节数组：先存成文件再按文本读
+    $shaFile = Join-Path $arkeDir 'arke.sha256'
+    Invoke-WebRequest -Headers @{ 'User-Agent' = 'zfe-ci' } -Uri $shaAsset.browser_download_url -OutFile $shaFile
+    $expected = (Get-Content -Raw $shaFile).Trim().Split()[0].ToLower()
     if ($expected -ne $actual) { throw "arke-$ver.exe 的 SHA-256 不符：$actual ≠ $expected" }
     "Arke $ver，SHA-256 与发布一致：$actual"
 } else {

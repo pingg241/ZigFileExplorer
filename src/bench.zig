@@ -21,6 +21,8 @@ const dirscan = @import("platform/win/dirscan.zig");
 const fastdelete = @import("platform/win/fastdelete.zig");
 const shell = @import("platform/win/shell.zig");
 const fastcopy = @import("platform/win/fastcopy.zig");
+const icons = @import("ui/icons.zig");
+const com = @import("platform/win/com.zig");
 
 const windows = std.os.windows;
 const ntdll = windows.ntdll;
@@ -72,6 +74,7 @@ pub fn main(init: std.process.Init) !void {
     try benchCopyTree(gpa, base_z, scale);
     try benchCopyBig(gpa, base_z, scale);
     try benchMove(gpa, base_z, scale);
+    try benchIcons(gpa, scale);
 }
 
 fn windowsBuild() u32 {
@@ -1056,4 +1059,167 @@ fn benchMove(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
         try out.flush();
     }
     try out.print("\n同一个卷里移动只是改目录项，不复制数据。资源管理器（IFileOperation）每个文件都要过一遍 Shell 命名空间和复制引擎。\n", .{});
+}
+
+// ============================================================================ 7. 系统图标
+
+const IconFile = struct { path: [:0]const u16, name: []const u16, attrs: u32 };
+const IconFn = *const fn (gpa: std.mem.Allocator, files: []const IconFile) anyerror!usize;
+
+fn iconReq(gpa: std.mem.Allocator, key: []const u8, ask: icons.Ask, use_attrs: bool, attrs: u32) !icons.Request {
+    return .{
+        .gen = 1,
+        .key = try gpa.dupe(u8, key),
+        .path = try icons.requestPath(gpa, ask),
+        .attrs = attrs,
+        .use_attrs = use_attrs,
+        .px = 16,
+    };
+}
+
+fn freeResult(gpa: std.mem.Allocator, r: icons.Result) void {
+    gpa.free(r.key);
+    if (r.image) |img| gpa.free(img.pixels);
+}
+
+/// zfe：按扩展名缓存，只有 exe/lnk/ico 等按文件取；同一个序号的像素只取一次。和界面里的后台线程走同一段代码。
+fn iconsZfe(gpa: std.mem.Allocator, files: []const IconFile) !usize {
+    var w: icons.Worker = .{ .gpa = gpa };
+    defer w.deinit();
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        seen.deinit(gpa);
+    }
+    var calls: usize = 0;
+    var ebuf: [core.filetype.icon_ext_max]u16 = undefined;
+    var kb: std.ArrayList(u8) = .empty;
+    defer kb.deinit(gpa);
+    for (files) |f| {
+        const dir = f.path[0 .. f.path.len - f.name.len - 1];
+        const ask: icons.Ask = switch (core.filetype.iconKey(&ebuf, f.name)) {
+            .per_file => .{ .kind = .file, .id = f.name, .dir = dir, .attrs = f.attrs },
+            .ext => |e| .{ .kind = .ext, .id = e },
+        };
+        kb.clearRetainingCapacity();
+        try kb.append(gpa, @intFromEnum(ask.kind));
+        if (ask.kind == .file) try kb.appendSlice(gpa, std.mem.sliceAsBytes(f.path)) else try kb.appendSlice(gpa, std.mem.sliceAsBytes(ask.id));
+        const gop = try seen.getOrPut(gpa, kb.items);
+        if (gop.found_existing) continue;
+        gop.key_ptr.* = try gpa.dupe(u8, kb.items);
+        calls += 1;
+        const req = try iconReq(gpa, kb.items, ask, ask.kind == .ext, if (ask.kind == .ext) win32.FILE_ATTRIBUTE_NORMAL else f.attrs);
+        freeResult(gpa, w.handle(req));
+    }
+    return calls;
+}
+
+/// 每个文件都调用 SHGetFileInfo(SYSICONINDEX)，同一个序号的像素只取一次（Explorer++ 的做法）。
+fn iconsPerFileIndex(gpa: std.mem.Allocator, files: []const IconFile) !usize {
+    var w: icons.Worker = .{ .gpa = gpa };
+    defer w.deinit();
+    for (files) |f| {
+        const dir = f.path[0 .. f.path.len - f.name.len - 1];
+        const req = try iconReq(gpa, "p", .{ .kind = .file, .id = f.name, .dir = dir }, false, f.attrs);
+        freeResult(gpa, w.handle(req));
+    }
+    return files.len;
+}
+
+/// 每个文件都要一个 HICON（SHGFI_ICON | SHGFI_SMALLICON），用完销毁：很多简单实现的写法。
+fn iconsPerFileHicon(gpa: std.mem.Allocator, files: []const IconFile) !usize {
+    _ = gpa;
+    for (files) |f| {
+        var info: win32.SHFILEINFOW = .{};
+        if (win32.SHGetFileInfoW(f.path.ptr, f.attrs, &info, @sizeOf(win32.SHFILEINFOW), win32.SHGFI_ICON | win32.SHGFI_SMALLICON) == 0) return error.SHGetFileInfoFailed;
+        if (info.hIcon) |h| _ = win32.DestroyIcon(h);
+    }
+    return files.len;
+}
+
+const IID_IShellItemImageFactory: com.GUID = .{
+    .Data1 = 0xbcc18b79,
+    .Data2 = 0xba16,
+    .Data3 = 0x442f,
+    .Data4 = .{ 0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b },
+};
+const SIIGBF_ICONONLY = 0x4;
+const SIZE = extern struct { cx: i32, cy: i32 };
+
+/// IShellItemImageFactory::GetImage(16×16, ICONONLY)：Shell 新接口，每个文件一个 HBITMAP。
+fn iconsImageFactory(gpa: std.mem.Allocator, files: []const IconFile) !usize {
+    _ = gpa;
+    for (files) |f| {
+        var obj: ?*anyopaque = null;
+        try com.check(shell.SHCreateItemFromParsingName(f.path.ptr, null, &IID_IShellItemImageFactory, &obj));
+        const fac = obj.?;
+        defer com.release(fac);
+        var hbmp: ?*anyopaque = null;
+        // GetImage 是槽位 3（IUnknown 之后），SIZE 按值传递
+        try com.check(com.call(fn (*anyopaque, SIZE, u32, *?*anyopaque) callconv(.winapi) com.HRESULT, fac, 3, .{ SIZE{ .cx = 16, .cy = 16 }, @as(u32, SIIGBF_ICONONLY), &hbmp }));
+        if (hbmp) |b| _ = win32.DeleteObject(b);
+    }
+    return files.len;
+}
+
+fn benchIcons(gpa: std.mem.Allocator, scale: u32) !void {
+    var sys_buf: [300]u16 = undefined;
+    const sl = win32.GetSystemDirectoryW(&sys_buf, sys_buf.len);
+    if (sl == 0 or sl >= sys_buf.len - 1) return;
+    sys_buf[sl] = 0;
+    const sys: [:0]const u16 = sys_buf[0..sl :0];
+
+    var list: core.entries.List = .{};
+    defer list.deinit(gpa);
+    try enumNt(gpa, sys, &list);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var files: std.ArrayList(IconFile) = .empty;
+    const limit: usize = 2000 * scale;
+    var per_file: usize = 0;
+    var ebuf: [core.filetype.icon_ext_max]u16 = undefined;
+    const attrs = list.items.items(.attrs);
+    for (0..list.len()) |i| {
+        if (attrs[i].DIRECTORY) continue;
+        const name = list.name(@intCast(i));
+        const path = try std.mem.concatWithSentinel(arena, u16, &.{ sys, L("\\"), name }, 0);
+        try files.append(arena, .{ .path = path, .name = path[path.len - name.len ..], .attrs = @bitCast(attrs[i]) });
+        if (core.filetype.iconKey(&ebuf, name) == .per_file) per_file += 1;
+        if (files.items.len == limit) break;
+    }
+
+    const methods = [_]struct { label: []const u8, f: IconFn }{
+        .{ .label = "**按扩展名缓存，exe/lnk/ico 按文件（zfe 采用）**", .f = iconsZfe },
+        .{ .label = "每个文件 SHGetFileInfo(SYSICONINDEX)", .f = iconsPerFileIndex },
+        .{ .label = "每个文件 SHGetFileInfo(SHGFI_ICON)", .f = iconsPerFileHicon },
+        .{ .label = "每个文件 IShellItemImageFactory::GetImage", .f = iconsImageFactory },
+    };
+    try out.print("\n### 7. 取一屏又一屏的文件图标（System32 里前 {d} 个文件，其中 {d} 个 exe 等需按文件取）\n\n", .{ files.items.len, per_file });
+    try out.print("| 做法 | 总耗时 | 每个文件 | Shell 调用次数 | 相对 zfe |\n|---|---:|---:|---:|---:|\n", .{});
+    try out.flush();
+
+    var zfe_ms: f64 = 0;
+    for (methods, 0..) |m, mi| {
+        var best: f64 = std.math.inf(f64);
+        var calls: usize = 0;
+        var failed: ?anyerror = null;
+        for (0..2) |_| {
+            const t0 = qpc();
+            calls = m.f(gpa, files.items) catch |e| {
+                failed = e;
+                break;
+            };
+            best = @min(best, msSince(t0));
+        }
+        if (failed) |e| {
+            try out.print("| {s} | 失败：{t} | | | |\n", .{ m.label, e });
+        } else {
+            if (mi == 0) zfe_ms = best;
+            try out.print("| {s} | {d:.1} ms | {d:.1} µs | {d} | {d:.2}× |\n", .{ m.label, best, best * 1000 / @as(f64, @floatFromInt(files.items.len)), calls, best / zfe_ms });
+        }
+        try out.flush();
+    }
+    try out.print("\n两轮取好的一轮，系统图像列表已经热了。zfe 的数字包含把图标转成 Direct2D 能用的预乘像素；另外三种只取到 HICON / HBITMAP 序号为止，还没画。\n", .{});
 }

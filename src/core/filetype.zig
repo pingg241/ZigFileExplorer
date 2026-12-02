@@ -62,7 +62,59 @@ pub fn classify(name: []const u16) Kind {
     return map.get(buf[0..ext.len]) orelse .other;
 }
 
+// ---------------------------------------------------------------- 系统图标的缓存键
+
+/// 这些类型的图标存在文件自身里（或由文件内容决定），必须按文件取；其余类型同一扩展名共用一个图标。
+/// 清单对照资源管理器的行为：exe/ico/cur/ani 自带图标，lnk/url/appref-ms 指向别处的图标。
+const per_file = std.StaticStringMap(void).initComptime(.{
+    .{"exe"}, .{"lnk"}, .{"ico"}, .{"cur"}, .{"ani"}, .{"url"}, .{"scr"}, .{"msc"}, .{"cpl"}, .{"appref-ms"}, .{"website"},
+});
+
+pub const icon_ext_max = 32;
+
+/// 图标按什么缓存。
+pub const IconKey = union(enum) {
+    /// 每个文件单独取（键是完整路径）
+    per_file,
+    /// 按小写扩展名（含点；没有扩展名时为空串）共用
+    ext: []const u16,
+};
+
+/// 和 Windows 的 PathFindExtension 一致：最后一个点之后（".gitignore" 的扩展名是 ".gitignore"）。
+pub fn iconKey(buf: *[icon_ext_max]u16, name: []const u16) IconKey {
+    const dot = std.mem.lastIndexOfScalar(u16, name, '.') orelse return .{ .ext = buf[0..0] };
+    const ext = name[dot..];
+    if (ext.len > icon_ext_max) return .per_file; // 罕见：太长的扩展名不缓存，直接按文件取
+    for (ext, 0..) |c, i| buf[i] = if (c >= 'A' and c <= 'Z') c + 32 else c;
+    const lower = buf[0..ext.len];
+    if (ext.len >= 2 and ext.len <= 10) {
+        var a: [10]u8 = undefined;
+        var ascii = true;
+        for (lower[1..], 0..) |c, i| {
+            if (c >= 0x80) {
+                ascii = false;
+                break;
+            }
+            a[i] = @intCast(c);
+        }
+        if (ascii and per_file.has(a[0 .. ext.len - 1])) return .per_file;
+    }
+    return .{ .ext = lower };
+}
+
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
+
+test iconKey {
+    var b: [icon_ext_max]u16 = undefined;
+    try std.testing.expectEqualSlices(u16, L(".jpg"), iconKey(&b, L("Photo.JPG")).ext);
+    try std.testing.expectEqualSlices(u16, L(".gz"), iconKey(&b, L("a.tar.gz")).ext);
+    try std.testing.expectEqualSlices(u16, L(""), iconKey(&b, L("README")).ext);
+    try std.testing.expectEqualSlices(u16, L(".gitignore"), iconKey(&b, L(".gitignore")).ext);
+    try std.testing.expect(iconKey(&b, L("Setup.EXE")) == .per_file);
+    try std.testing.expect(iconKey(&b, L("快捷方式.lnk")) == .per_file);
+    try std.testing.expect(iconKey(&b, L("x.Appref-MS")) == .per_file);
+    try std.testing.expectEqualSlices(u16, L(".文档"), iconKey(&b, L("文件.文档")).ext);
+}
 
 test classify {
     try std.testing.expectEqual(Kind.image, classify(L("Photo.JPG")));
