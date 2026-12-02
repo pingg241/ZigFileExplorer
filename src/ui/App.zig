@@ -1695,6 +1695,7 @@ fn onMouseUp(self: *App, x: f32, y: f32) void {
         self.click_pending = null;
         if (row < self.rowCount()) self.clickRow(row, false, false);
     }
+    _ = tabs_mod.dropOut(self, y);
     defer {
         self.pressed = null;
         self.drag_grab = null;
@@ -3990,6 +3991,7 @@ fn paint(self: *App) void {
     palette_mod.paint(self, p);
     transfer.paint(self, p);
     infotip.paint(self, p);
+    tabs_mod.paintTear(self, p);
 
     const hr = rt.endDraw();
     if (self.bench) |b| self.benchAfterPaint(b);

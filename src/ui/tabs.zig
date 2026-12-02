@@ -313,6 +313,7 @@ pub fn hitTest(self: *const App, x: f32, y: f32) App.Hit {
 /// 拖动标签页：鼠标横向移到哪个标签页的位置，就把拖着的挪到那里。返回 true 表示在拖。
 pub fn dragTo(self: *App, x: f32) bool {
     const from = self.tabs.drag orelse return false;
+    self.invalidate(); // 拖出标签栏时要画跟着鼠标的标签页
     const w = tabWidth(self);
     if (w <= 0) return true;
     const pos = (x - x0) / w;
@@ -322,6 +323,41 @@ pub fn dragTo(self: *App, x: f32) bool {
         self.tabs.drag = to;
     }
     return true;
+}
+
+/// 拖着标签页离开标签栏多远算“拖出来”（松开就拆成新窗口，和 Windows 11 资源管理器一样）。
+const tear_dist: f32 = 48;
+
+/// 正在把标签页拖出标签栏（只剩一个标签页时不拆）。
+pub fn tearing(self: *const App, y: f32) bool {
+    if (self.tabs.drag == null or count(self) < 2) return false;
+    return y > height + tear_dist or y < -tear_dist;
+}
+
+/// 松开鼠标时：拖出来了就在新窗口里打开这个标签页的文件夹，再关掉它。返回 true 表示拆了。
+pub fn dropOut(self: *App, y: f32) bool {
+    const i = self.tabs.drag orelse return false;
+    if (!tearing(self, y)) return false;
+    const p = self.gpa.dupe(u16, tabPath(self, i)) catch return false;
+    defer self.gpa.free(p);
+    self.newWindowAt(p);
+    close(self, i);
+    return true;
+}
+
+/// 拖出标签栏时，被拖的标签页画在鼠标旁边（最后画，盖在最上面）。
+pub fn paintTear(self: *App, p: App.Painter) void {
+    if (!tearing(self, self.mouse_y)) return;
+    const i = self.tabs.drag.?;
+    const pal = self.pal;
+    const w = tabWidth(self);
+    const r: d2d.RectF = .{ .left = self.mouse_x - 24, .top = self.mouse_y - 16, .right = self.mouse_x - 24 + w, .bottom = self.mouse_y + 16 };
+    var k: f32 = 1;
+    while (k <= 4) : (k += 1) p.fillRound(.{ .left = r.left - k, .top = r.top - k + 2, .right = r.right + k, .bottom = r.bottom + k + 2 }, 8 + k, .{ .r = 0, .g = 0, .b = 0, .a = if (pal.dark) 0.10 else 0.035 });
+    p.fillRound(r, 8, pal.toolbar);
+    p.strokeRound(App.insetRect(r, 0.5), 8, pal.accent, 1);
+    App.drawFolderIcon(p, pal, r.left + 12, (r.top + r.bottom) / 2);
+    p.text(titleOf(tabPath(self, i)), self.gfx.text, .{ .left = r.left + 36, .top = r.top, .right = r.right - 8, .bottom = r.bottom }, pal.text);
 }
 
 pub fn onMouseDown(self: *App, hit: App.Hit) void {
