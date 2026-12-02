@@ -465,7 +465,7 @@ fn writeOne(a: *const Archive, e: Entry, folders: []const ?[]u8, path: [:0]const
             const data = folders[sv.folder.?] orelse break :blk false;
             if (sv.off > data.len or e.size > data.len - sv.off) break :blk false;
             const bytes = data[@intCast(sv.off)..][0..@intCast(e.size)];
-            if (sv.crc) |c| if (std.hash.Crc32.hash(bytes) != c) break :blk false;
+            if (sv.crc) |c| if (core.crc32.Crc32.hash(bytes) != c) break :blk false;
             fw.writer.writeAll(bytes) catch break :blk false;
             fw.writer.flush() catch break :blk false;
             break :blk true;

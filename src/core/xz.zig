@@ -7,6 +7,7 @@
 //! 比 std.compress.xz 快：LZMA2 用 core/lzma.zig（输出缓冲区就是字典），CRC64 用切片 8 表法。
 
 const std = @import("std");
+const crc32 = @import("crc32.zig");
 const lzma = @import("lzma.zig");
 const sevenzip = @import("sevenzip.zig");
 
@@ -65,7 +66,7 @@ pub fn decompress(gpa: std.mem.Allocator, out_alloc: std.mem.Allocator, bytes: [
         if (end < 24) return error.BadData;
         const foot = bytes[end - 12 ..][0..12];
         if (foot[10] != 'Y' or foot[11] != 'Z') return error.BadData;
-        if (std.hash.Crc32.hash(foot[4..10]) != std.mem.readInt(u32, foot[0..4], .little)) return error.BadData;
+        if (crc32.Crc32.hash(foot[4..10]) != std.mem.readInt(u32, foot[0..4], .little)) return error.BadData;
         const flags = foot[8..10];
         if (flags[0] != 0 or flags[1] & 0xF0 != 0) return error.Unsupported;
         const check: u4 = @intCast(flags[1] & 0x0F);
@@ -73,7 +74,7 @@ pub fn decompress(gpa: std.mem.Allocator, out_alloc: std.mem.Allocator, bytes: [
         if (index_size > end - 12 - 12) return error.BadData;
         const index_start = end - 12 - index_size;
         const index = bytes[index_start..][0..index_size];
-        if (std.hash.Crc32.hash(index[0 .. index.len - 4]) != std.mem.readInt(u32, index[index.len - 4 ..][0..4], .little)) return error.BadData;
+        if (crc32.Crc32.hash(index[0 .. index.len - 4]) != std.mem.readInt(u32, index[index.len - 4 ..][0..4], .little)) return error.BadData;
         if (index[0] != 0) return error.BadData;
         var i: usize = 1;
         const n = try varint(index, &i);
@@ -98,7 +99,7 @@ pub fn decompress(gpa: std.mem.Allocator, out_alloc: std.mem.Allocator, bytes: [
         const head = bytes[stream_start..][0..12];
         if (!std.mem.eql(u8, head[0..6], &header_magic)) return error.BadData;
         if (!std.mem.eql(u8, head[6..8], flags)) return error.BadData;
-        if (std.hash.Crc32.hash(head[6..8]) != std.mem.readInt(u32, head[8..12], .little)) return error.BadData;
+        if (crc32.Crc32.hash(head[6..8]) != std.mem.readInt(u32, head[8..12], .little)) return error.BadData;
         for (stream_blocks.items) |*b| b.in_off += stream_start + 12;
         try blocks.insertSlice(gpa, 0, stream_blocks.items);
         end = stream_start;
@@ -157,7 +158,7 @@ fn decodeBlock(gpa: std.mem.Allocator, blk: []const u8, unpadded: usize, check: 
     const hsize = (@as(usize, blk[0]) + 1) * 4;
     if (hsize > blk.len) return error.BadData;
     const h = blk[0..hsize];
-    if (std.hash.Crc32.hash(h[0 .. hsize - 4]) != std.mem.readInt(u32, h[hsize - 4 ..][0..4], .little)) return error.BadData;
+    if (crc32.Crc32.hash(h[0 .. hsize - 4]) != std.mem.readInt(u32, h[hsize - 4 ..][0..4], .little)) return error.BadData;
     const flags = h[1];
     if (flags & 0x3C != 0) return error.Unsupported;
     var i: usize = 2;
@@ -215,7 +216,7 @@ fn decodeBlock(gpa: std.mem.Allocator, blk: []const u8, unpadded: usize, check: 
     const cv = blk[blk.len - cs ..];
     switch (check) {
         0 => {},
-        1 => if (std.hash.Crc32.hash(out) != std.mem.readInt(u32, cv[0..4], .little)) return error.BadData,
+        1 => if (crc32.Crc32.hash(out) != std.mem.readInt(u32, cv[0..4], .little)) return error.BadData,
         4 => if (crc64(out) != std.mem.readInt(u64, cv[0..8], .little)) return error.BadData,
         10 => {
             var d: [32]u8 = undefined;

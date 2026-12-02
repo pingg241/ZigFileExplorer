@@ -311,7 +311,7 @@ const Ctx = struct {
         }
         const data = w.input.items;
         e.size = data.len;
-        e.crc = std.hash.Crc32.hash(data);
+        e.crc = core.crc32.Crc32.hash(data);
         var payload: []const u8 = data;
         e.method = 0;
         if (data.len > 0) {
@@ -352,7 +352,7 @@ const Ctx = struct {
         e.offset = c.next.load(.monotonic);
         const hdr_len = zip.localHeaderLen(e.*);
         var pw: PosWriter = .{ .h = c.out, .at = e.offset + hdr_len, .writer = .{ .buffer = &w.window_out, .vtable = &.{ .drain = PosWriter.drain } } };
-        var crc = std.hash.Crc32.init();
+        var crc = core.crc32.Crc32.init();
         var size: u64 = 0;
         w.c = flate.Compress.init(&pw.writer, &w.window, .raw, c.level) catch return error.WriteFailed;
         var rbuf: [256 * 1024]u8 = undefined;

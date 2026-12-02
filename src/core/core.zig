@@ -18,6 +18,7 @@ pub const tar = @import("tar.zig");
 pub const lzma = @import("lzma.zig");
 pub const sevenzip = @import("sevenzip.zig");
 pub const xz = @import("xz.zig");
+pub const crc32 = @import("crc32.zig");
 pub const compare = @import("compare.zig");
 
 test {
@@ -39,5 +40,6 @@ test {
     _ = lzma;
     _ = sevenzip;
     _ = xz;
+    _ = crc32;
     _ = compare;
 }

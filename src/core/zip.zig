@@ -12,6 +12,7 @@
 //!   * 通用标志第 11 位：名字是 UTF-8；否则按 OEM 代码页（中文 Windows 上是 GBK，由调用方转码）。
 
 const std = @import("std");
+const crc32 = @import("crc32.zig");
 const flate = std.compress.flate;
 
 pub const Error = error{ NotZip, Truncated, Unsupported, Encrypted, BadData, CrcMismatch };
@@ -158,7 +159,7 @@ pub const Iterator = struct {
                     const unix: i64 = rd(i32, d, 1);
                     e.mtime = (unix + 11644473600) * 10_000_000;
                 },
-                0x7075 => if (!e.utf8 and d.len > 5 and d[0] == 1 and rd(u32, d, 1) == std.hash.Crc32.hash(e.name)) {
+                0x7075 => if (!e.utf8 and d.len > 5 and d[0] == 1 and rd(u32, d, 1) == crc32.Crc32.hash(e.name)) {
                     e.name = d[5..];
                     e.utf8 = true;
                 },
@@ -184,7 +185,7 @@ pub fn extract(bytes: []const u8, e: Entry, out: *std.Io.Writer) (Error || std.I
     if (e.encrypted) return error.Encrypted;
     const src = try data(bytes, e);
     var hbuf: [64 * 1024]u8 = undefined;
-    var hw = out.hashed(std.hash.Crc32.init(), &hbuf);
+    var hw = out.hashed(crc32.Crc32.init(), &hbuf);
     switch (e.method) {
         0 => {
             if (src.len != e.size) return error.BadData;
@@ -465,7 +466,7 @@ test "写出的 zip 能读回来（deflate、store、文件夹、ZIP64 字段、
         const e: NewEntry = .{
             .name = it.name,
             .method = it.method,
-            .crc = std.hash.Crc32.hash(it.data),
+            .crc = crc32.Crc32.hash(it.data),
             .csize = comp.written().len,
             .size = it.data.len,
             .offset = file.items.len,

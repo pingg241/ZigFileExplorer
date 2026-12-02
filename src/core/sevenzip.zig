@@ -9,6 +9,7 @@
 //! 每个编码器只能一进一出（7-Zip 默认的 LZMA2、LZMA2 + BCJ、LZMA + BCJ 都是）。
 
 const std = @import("std");
+const crc32 = @import("crc32.zig");
 const lzma = @import("lzma.zig");
 
 pub const signature = [6]u8{ '7', 'z', 0xBC, 0xAF, 0x27, 0x1C };
@@ -389,14 +390,14 @@ pub fn open(gpa: std.mem.Allocator, bytes: []const u8) Error!Db {
     var db: Db = .{ .arena = .init(gpa), .packs = &.{}, .folders = &.{}, .files = &.{} };
     errdefer db.deinit();
     const a = db.arena.allocator();
-    if (std.hash.Crc32.hash(bytes[12..32]) != std.mem.readInt(u32, bytes[8..12], .little)) return error.BadArchive;
+    if (crc32.Crc32.hash(bytes[12..32]) != std.mem.readInt(u32, bytes[8..12], .little)) return error.BadArchive;
     const next_off = std.mem.readInt(u64, bytes[12..20], .little);
     const next_size = std.mem.readInt(u64, bytes[20..28], .little);
     const next_crc = std.mem.readInt(u32, bytes[28..32], .little);
     if (next_size == 0) return db; // 空压缩包
     if (next_off > bytes.len - 32 or next_size > bytes.len - 32 - next_off) return error.BadArchive;
     var hdr = bytes[@intCast(32 + next_off)..][0..@intCast(next_size)];
-    if (std.hash.Crc32.hash(hdr) != next_crc) return error.BadArchive;
+    if (crc32.Crc32.hash(hdr) != next_crc) return error.BadArchive;
 
     var r: Reader = .{ .d = hdr };
     var t = try r.byte();
@@ -538,7 +539,7 @@ pub fn unpackFolder(gpa: std.mem.Allocator, bytes: []const u8, packs: []const Pa
     if (out.len != f.unpackSize()) return error.BadArchive;
     try decodeCoder(gpa, bytes, packs, f, f.main, out, threads);
     if (f.crc) |c| {
-        if (std.hash.Crc32.hash(out) != c) return error.BadArchive;
+        if (crc32.Crc32.hash(out) != c) return error.BadArchive;
     }
 }
 
@@ -849,7 +850,7 @@ test "7z archive" {
             defer gpa.free(out);
             try unpackFolder(gpa, bytes, db.packs, fo, out, 2);
             try testing.expectEqualStrings("hello", out[@intCast(f.off)..][0..5]);
-            try testing.expectEqual(std.hash.Crc32.hash("hello"), f.crc.?);
+            try testing.expectEqual(crc32.Crc32.hash("hello"), f.crc.?);
             found += 1;
         } else if (std.mem.eql(u8, name, "dir/empty.txt")) {
             try testing.expect(!f.dir and f.size == 0);

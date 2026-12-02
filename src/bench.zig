@@ -3174,9 +3174,15 @@ fn benchXz(gpa: std.mem.Allocator) !void {
         @memset(buf, 0x5A);
         const t0 = qpc();
         const c = core.xz.crc64(buf);
+        const m64 = msSince(t0);
         const t1 = qpc();
-        const c2 = std.hash.Crc32.hash(buf);
-        try out.print("单算校验：CRC64 {d:.1} ms，CRC32 {d:.1} ms（{x}{x}）。\n\n", .{ msSince(t0) - msSince(t1), msSince(t1), c & 1, c2 & 1 });
+        const c2 = core.crc32.hash(buf);
+        const m32 = msSince(t1);
+        const t2 = qpc();
+        const c3 = std.hash.Crc32.hash(buf);
+        const m32std = msSince(t2);
+        try out.print("单算校验：CRC64（自写 slicing-by-8）{d:.1} ms；CRC32 自写 slicing-by-16 {d:.1} ms，标准库 std.hash.Crc32 {d:.1} ms（{s}）。\n\n", .{ m64, m32, m32std, if (c2 == c3) "结果一致" else "结果不一致" });
+        std.mem.doNotOptimizeAway(c);
     }
     try out.print("| 解开整个 xz | 耗时 | 结果 |\n|---|---:|---|\n", .{});
     const Variant = struct { name: []const u8, threads: usize };
