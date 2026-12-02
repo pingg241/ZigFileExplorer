@@ -27,6 +27,8 @@ pub const compare = @import("compare.zig");
 pub const lnk = @import("lnk.zig");
 pub const library = @import("library.zig");
 pub const wsd = @import("wsd.zig");
+pub const ssdp = @import("ssdp.zig");
+pub const nbns = @import("nbns.zig");
 pub const copyname = @import("copyname.zig");
 pub const mediainfo = @import("mediainfo.zig");
 
@@ -59,5 +61,7 @@ test {
     _ = lnk;
     _ = library;
     _ = wsd;
+    _ = ssdp;
+    _ = nbns;
     _ = copyname;
 }

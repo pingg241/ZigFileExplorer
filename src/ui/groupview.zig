@@ -14,6 +14,7 @@ const win32 = @import("../platform/win/win32.zig");
 const propgroups = @import("../platform/win/propgroups.zig");
 const grid = @import("grid.zig");
 const propcols = @import("propcols.zig");
+const networkview = @import("networkview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const groups = core.groups;
@@ -122,6 +123,12 @@ pub fn rankItems(self: *App, key: Key, order: []const u32, ranks: []u16) ?usize 
             n_ranks = (groups.distinctRanks(gpa, vals, ranks) catch return null) orelse return null;
         },
         .section => {
+            if (networkview.active(self)) {
+                // “网络”：按类别（计算机、媒体设备……）
+                n_ranks = std.enums.values(networkview.Kind).len;
+                for (order, ranks) |idx, *r| r.* = @backingInt(networkview.kindOf(self, idx));
+                return n_ranks;
+            }
             // 主文件夹：前 home_quick 项是快速访问的文件夹，接着 home_fav 项是收藏，其余是最近使用的文件
             n_ranks = 3;
             for (order, ranks) |idx, *r| r.* = if (idx < self.home_quick) 0 else if (idx < self.home_quick + self.home_fav) 1 else 2;
@@ -225,7 +232,7 @@ pub fn rankLabel(self: *App, key: Key, rank: u16, idx: u32, buf: *[40]u16) []con
             const a = self.list.items.items(.attrs)[idx];
             break :blk self.type_names.get(self.list.baseName(idx), a.DIRECTORY);
         },
-        .section => switch (rank) {
+        .section => if (networkview.active(self)) networkview.kindOf(self, idx).label() else switch (rank) {
             0 => L("快速访问"),
             1 => L("收藏"),
             else => L("最近使用的文件"),

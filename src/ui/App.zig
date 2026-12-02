@@ -332,6 +332,8 @@ home_fav: u32 = 0,
 /// 快速访问里的文件夹和收藏的文件（quickpins.zig 读完存一份，主文件夹用）
 quick_paths: std.ArrayList([]u16) = .empty,
 fav_paths: std.ArrayList([]u16) = .empty,
+/// “网络”视图里各项的类别和设备网页（networkview.zig）
+net_info: std.ArrayList(networkview.Info) = .empty,
 /// 所有的库（libraries.zig，启动时读一次；导航窗格和库视图共用）
 libs: libraries.Libs = .{ .arena = .init(std.heap.page_allocator) },
 /// 当前打开的压缩包（zipview.zig）
@@ -570,6 +572,18 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
         self.loader.invalidate();
         self.stopWatcher();
         zipview.close(self);
+        if (mode != .silent) {
+            if (viewmem.get(target)) |sv| {
+                self.sort_key = sv.sort_key;
+                self.sort_dir = sv.sort_dir;
+                self.group_by = sv.group;
+            } else {
+                // 和资源管理器的“网络”一样按类别分组：计算机、媒体设备、网络基础设施……
+                self.sort_key = .name;
+                self.sort_dir = .asc;
+                self.group_by = .section;
+            }
+        }
         try networkview.load(self);
         return;
     }
@@ -4085,6 +4099,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.quick_paths.deinit(self.gpa);
             for (self.fav_paths.items) |q| self.gpa.free(q);
             self.fav_paths.deinit(self.gpa);
+            networkview.clearInfo(self);
+            self.net_info.deinit(self.gpa);
             zipview.close(self);
             self.ext_cache.deinit();
             self.undo.deinit(self.gpa);
@@ -4476,7 +4492,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         else switch (self.status) {
             .loading => L("正在读取…"),
             .failed => |e| errorText(e),
-            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.home(self)) L("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (galleryview.active(self)) L("“图片”里还没有照片和视频") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机（对方要打开“网络发现”）") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
+            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.home(self)) L("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (galleryview.active(self)) L("“图片”里还没有照片和视频") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机和设备（对方要打开“网络发现”）") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
             .idle => null,
         };
         if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = pr, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
@@ -4625,6 +4641,7 @@ pub fn cellText(self: *App, kind: columns_mod.Kind, idx: u32, a: entries.Attribu
             return core.format.dateTime(buf, dt);
         },
         .type => {
+            if (networkview.typeText(self, idx)) |t| return t;
             if (drives_view) {
                 const nm = self.list.name(idx);
                 const root: [4:0]u16 = .{ nm[0], ':', '\\', 0 };
