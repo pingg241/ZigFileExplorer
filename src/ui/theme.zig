@@ -11,6 +11,19 @@
 //!   HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme
 //!   （微软没有把它写进文档，读不到就按浅色处理），并在 WM_SETTINGCHANGE 时重读。
 //!   旧系统上这些 DWM 属性会返回错误，直接忽略即可。
+//! * Mica：和 Windows 11 资源管理器一样，带标签页的标题栏用 Mica Alt（DWMSBT_TABBEDWINDOW，
+//!   "a window with a tabbed title bar"，22621+）。
+//!   https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwm_systembackdrop_type
+//!   要透出来，客户区得是“一整块玻璃”：DwmExtendFrameIntoClientArea 传 -1 边距，渲染目标用
+//!   B8G8R8A8 + 预乘 alpha，要透的地方画成全透明（Kenny Kerr 的 Direct2D + DWM 做法）。
+//!   https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmextendframeintoclientarea
+//!   https://weblogs.asp.net/kennykerr/direct2d-and-the-desktop-window-manager
+//!   设计指南：Mica 只做底层、标签栏这类标题栏区域透明，内容区是盖在上面的层；
+//!   关了“透明效果”、省电模式、窗口失去焦点时系统自己换成纯色。
+//!   https://learn.microsoft.com/en-us/windows/apps/design/style/mica
+//!   带 alpha 的 HwndRenderTarget 默认文字是灰度抗锯齿；不透明的区域可以手动设回 ClearType，
+//!   透明的区域不行（"rendering ClearType text to a transparent surface can create unpredictable results"）。
+//!   https://learn.microsoft.com/en-us/windows/win32/direct2d/supported-pixel-formats-and-alpha-modes
 
 const std = @import("std");
 const d2d = @import("../platform/win/d2d.zig");
@@ -157,10 +170,51 @@ pub fn current() *const Palette {
 }
 
 /// 让非客户区（标题栏）和当前配色一致。失败（Windows 10 等）就保持系统默认样子。
-pub fn applyToWindow(hwnd: win32.HWND, p: *const Palette) void {
+/// `mica` 时标题栏颜色交还给系统（DWMWA_COLOR_DEFAULT），整个窗口后面铺 Mica Alt，
+/// 并把框架扩展到整个客户区，标签栏画成透明就能透出 Mica；见文件头的说明。
+pub fn applyToWindow(hwnd: win32.HWND, p: *const Palette, mica: bool) void {
     const use_dark: i32 = @intFromBool(p.dark); // BOOL
     _ = win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_USE_IMMERSIVE_DARK_MODE, &use_dark, @sizeOf(i32));
-    _ = win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_CAPTION_COLOR, &p.caption, @sizeOf(u32));
+    const caption: u32 = if (mica) win32.DWMWA_COLOR_DEFAULT else p.caption;
+    _ = win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_CAPTION_COLOR, &caption, @sizeOf(u32));
     const corner: u32 = win32.DWMWCP_ROUND;
     _ = win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_WINDOW_CORNER_PREFERENCE, &corner, @sizeOf(u32));
+    // 22621 以前没有这个属性，调用会失败，忽略即可（micaWanted 在那些系统上本来就是 false）
+    const backdrop: u32 = if (mica) win32.DWMSBT_TABBEDWINDOW else win32.DWMSBT_AUTO;
+    _ = win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, @sizeOf(u32));
+    const m: win32.MARGINS = if (mica)
+        .{ .cxLeftWidth = -1, .cxRightWidth = -1, .cyTopHeight = -1, .cyBottomHeight = -1 }
+    else
+        .{ .cxLeftWidth = 0, .cxRightWidth = 0, .cyTopHeight = 0, .cyBottomHeight = 0 };
+    _ = win32.DwmExtendFrameIntoClientArea(hwnd, &m);
+}
+
+/// 要不要用 Mica：Windows 11 22621+（DWMWA_SYSTEMBACKDROP_TYPE 从这个版本才有）、
+/// “设置 → 个性化 → 颜色 → 透明效果”开着（HKCU\...\Themes\Personalize\EnableTransparency，
+/// 读不到按开着，和系统默认一样）、没开高对比度（高对比度下应该用用户选的纯色）。
+pub fn micaWanted() bool {
+    if (windowsBuild() < 22621) return false;
+    var hc: win32.HIGHCONTRASTW = .{ .cbSize = @sizeOf(win32.HIGHCONTRASTW), .dwFlags = 0, .lpszDefaultScheme = null };
+    if (win32.SystemParametersInfoW(win32.SPI_GETHIGHCONTRAST, @sizeOf(win32.HIGHCONTRASTW), &hc, 0).toBool() and
+        hc.dwFlags & win32.HCF_HIGHCONTRASTON != 0) return false;
+    const v = win32.readUserDword(
+        L("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        L("EnableTransparency"),
+    ) orelse 1;
+    return v != 0;
+}
+
+/// 系统是否开着 ClearType。带 alpha 的渲染目标默认会把文字降成灰度抗锯齿，
+/// Mica 打开时不透明的区域要手动设回 ClearType，但只在用户本来就开着 ClearType 时。
+pub fn systemClearType() bool {
+    var t: u32 = 0;
+    if (!win32.SystemParametersInfoW(win32.SPI_GETFONTSMOOTHINGTYPE, 0, &t, 0).toBool()) return true;
+    return t == win32.FE_FONTSMOOTHINGCLEARTYPE;
+}
+
+fn windowsBuild() u32 {
+    var v: std.os.windows.RTL_OSVERSIONINFOW = undefined;
+    v.dwOSVersionInfoSize = @sizeOf(std.os.windows.RTL_OSVERSIONINFOW);
+    _ = std.os.windows.ntdll.RtlGetVersion(&v);
+    return v.dwBuildNumber;
 }

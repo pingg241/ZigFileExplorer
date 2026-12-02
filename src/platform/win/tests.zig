@@ -157,6 +157,45 @@ test "DWM：深色标题栏和标题栏颜色（Windows 11 22000+ 才支持）" 
     try t.expect(win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_CAPTION_COLOR, &color, @sizeOf(u32)) >= 0);
 }
 
+test "Mica：系统背景材质 + 扩展框架 + 预乘 alpha 的 HwndRenderTarget（22621+ 才有背景材质）" {
+    const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null).?);
+    const cls = L("zfe-test-window-mica");
+    const wc: win32.WNDCLASSEXW = .{ .style = 0, .lpfnWndProc = &win32.DefWindowProcW, .hInstance = hinst, .lpszClassName = cls };
+    _ = win32.RegisterClassExW(&wc);
+    const hwnd = win32.CreateWindowExW(0, cls, L("t"), win32.WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, null, null, hinst, null) orelse
+        return error.SkipZigTest;
+    defer _ = win32.DestroyWindow(hwnd);
+
+    const m: win32.MARGINS = .{ .cxLeftWidth = -1, .cxRightWidth = -1, .cyTopHeight = -1, .cyBottomHeight = -1 };
+    try t.expect(win32.DwmExtendFrameIntoClientArea(hwnd, &m) >= 0);
+
+    // 渲染目标：B8G8R8A8 + 预乘 alpha，透明清屏，再在下半部分画不透明的内容和 ClearType 文字
+    const factory = try d2d.Factory.create();
+    defer factory.release();
+    const rt = try factory.createHwndRenderTarget(&.{ .pixelFormat = .{ .format = d2d.DXGI_FORMAT_B8G8R8A8_UNORM, .alphaMode = d2d.ALPHA_MODE_PREMULTIPLIED } }, &.{
+        .hwnd = hwnd,
+        .pixelSize = .{ .width = 320, .height = 240 },
+        .presentOptions = d2d.PRESENT_OPTIONS_NONE,
+    });
+    defer rt.release();
+    const brush = try rt.createSolidColorBrush(d2d.ColorF.rgb(0xF3F3F3));
+    defer brush.release();
+    rt.beginDraw();
+    rt.clear(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    rt.fillRectangle(.{ .left = 0, .top = 38, .right = 320, .bottom = 240 }, brush.asBrush());
+    rt.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_CLEARTYPE);
+    try t.expect(rt.endDraw() >= 0);
+
+    // 背景材质：老系统上属性不存在，跳过
+    const backdrop: u32 = win32.DWMSBT_TABBEDWINDOW;
+    if (win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, @sizeOf(u32)) < 0) return error.SkipZigTest;
+    var got: u32 = 0;
+    try t.expect(win32.DwmGetWindowAttribute(hwnd, win32.DWMWA_SYSTEMBACKDROP_TYPE, &got, @sizeOf(u32)) >= 0);
+    try t.expectEqual(win32.DWMSBT_TABBEDWINDOW, got);
+    const def: u32 = win32.DWMWA_COLOR_DEFAULT;
+    try t.expect(win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_CAPTION_COLOR, &def, @sizeOf(u32)) >= 0);
+}
+
 test "注册表读 DWORD" {
     // 这个值在所有 Windows 上都存在（CurrentMajorVersionNumber 在 HKLM，不能用）；读一个肯定不存在的值验证返回 null。
     try t.expect(win32.readUserDword(L("Software\\zfe-does-not-exist-7c1d"), L("x")) == null);

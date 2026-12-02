@@ -354,6 +354,8 @@ zip_open_ns: u64 = 0,
 view_opts: settings_mod.Shell = .{},
 ext_cache: settings_mod.ExtCache = .{},
 theme_mode: settings_mod.ThemeMode = .system,
+/// 窗口后面铺着 Mica（theme.micaWanted），标签栏画成透明
+mica: bool = false,
 
 typeahead: [64]u16 = undefined,
 typeahead_len: usize = 0,
@@ -419,7 +421,9 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
         self,
     ) orelse return error.CreateWindowFailed;
 
-    theme.applyToWindow(self.hwnd, self.pal); // 在显示之前设置，避免标题栏先白后黑
+    self.mica = theme.micaWanted();
+    self.gfx.alpha = self.mica;
+    theme.applyToWindow(self.hwnd, self.pal, self.mica); // 在显示之前设置，避免标题栏先白后黑
     self.loader = try gpa.create(loader_mod.Loader);
     self.loader.* = .{ .gpa = gpa, .hwnd = self.hwnd };
     self.dpi = @floatFromInt(win32.GetDpiForWindow(self.hwnd));
@@ -1075,9 +1079,20 @@ fn wantPalette(self: *const App) *const theme.Palette {
 
 fn onThemeMaybeChanged(self: *App) void {
     const p = self.wantPalette();
-    if (p == self.pal) return;
+    const mica = theme.micaWanted();
+    if (p == self.pal and mica == self.mica) return;
     self.pal = p;
-    theme.applyToWindow(self.hwnd, p);
+    self.applyFrame(mica);
+}
+
+/// 重新设置标题栏 / Mica / 扩展框架。开关 Mica 时渲染目标的 alpha 模式跟着变，要重建。
+fn applyFrame(self: *App, mica: bool) void {
+    if (mica != self.mica) {
+        self.mica = mica;
+        self.gfx.alpha = mica;
+        self.gfx.discardTarget();
+    }
+    theme.applyToWindow(self.hwnd, self.pal, mica);
     self.invalidate();
 }
 
@@ -3769,6 +3784,11 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.invalidate();
             return 0;
         },
+        win32.WM_DWMCOMPOSITIONCHANGED => {
+            // 文档要求合成状态变了以后重新扩展框架
+            self.applyFrame(self.mica);
+            return 0;
+        },
         win32.WM_SETTINGCHANGE, win32.WM_THEMECHANGED => {
             // 用户在“设置”里切换深浅色时会广播 WM_SETTINGCHANGE；重读一次注册表很便宜
             self.onThemeMaybeChanged();
@@ -4110,6 +4130,8 @@ const Gfx = struct {
     ellipsis: *dwrite.InlineObject,
     rt: ?*d2d.HwndRenderTarget = null,
     brush: ?*d2d.SolidColorBrush = null,
+    /// 渲染目标带预乘 alpha（Mica 打开时，透明的像素让 DWM 透出背景材质）
+    alpha: bool = false,
     /// 每创建一次渲染目标加一：依附于旧目标的位图（图标）要重建
     target_gen: u32 = 0,
 
@@ -4216,7 +4238,8 @@ const Gfx = struct {
         if (g.rt) |rt| return rt;
         var rc: win32.RECT = undefined;
         _ = win32.GetClientRect(hwnd, &rc);
-        const rt = try g.d2d.createHwndRenderTarget(&.{ .dpiX = dpi, .dpiY = dpi }, &.{
+        const pf: d2d.PixelFormat = if (g.alpha) .{ .format = d2d.DXGI_FORMAT_B8G8R8A8_UNORM, .alphaMode = d2d.ALPHA_MODE_PREMULTIPLIED } else .{};
+        const rt = try g.d2d.createHwndRenderTarget(&.{ .pixelFormat = pf, .dpiX = dpi, .dpiY = dpi }, &.{
             .hwnd = hwnd,
             .pixelSize = .{ .width = @intCast(rc.right - rc.left), .height = @intCast(rc.bottom - rc.top) },
             .presentOptions = d2d.PRESENT_OPTIONS_NONE,
@@ -4281,10 +4304,19 @@ fn paint(self: *App) void {
 
     preview_mod.sync(self);
     rt.beginDraw();
-    rt.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_DEFAULT);
-    rt.clear(pal.content);
-
-    tabs_mod.paint(self, p, hit);
+    if (self.mica) {
+        // 标签栏全透明（透出 Mica Alt），其余是盖在上面的不透明层。透明区域上的字只能用灰度抗锯齿
+        rt.clear(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
+        p.fill(.{ .left = 0, .top = tabs_h, .right = self.width, .bottom = self.height }, pal.content);
+        rt.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        tabs_mod.paint(self, p, hit);
+        // 带 alpha 的目标默认是灰度；不透明的区域按系统设置用回 ClearType
+        rt.setTextAntialiasMode(if (theme.systemClearType()) d2d.TEXT_ANTIALIAS_MODE_CLEARTYPE else d2d.TEXT_ANTIALIAS_MODE_DEFAULT);
+    } else {
+        rt.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_DEFAULT);
+        rt.clear(pal.content);
+        tabs_mod.paint(self, p, hit);
+    }
     self.paintToolbar(p, hit);
     navpane.paint(self, p, hit);
     self.paintHeader(p, hit);

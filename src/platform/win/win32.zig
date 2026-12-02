@@ -274,7 +274,20 @@ pub const DWMWA_CAPTION_COLOR = 35; // 22000+，COLORREF
 pub const DWMWA_TEXT_COLOR = 36; // 22000+，COLORREF
 pub const DWMWA_SYSTEMBACKDROP_TYPE = 38; // 22621+
 pub const DWMWCP_ROUND = 2;
+pub const DWMSBT_AUTO = 0;
 pub const DWMSBT_MAINWINDOW = 2; // Mica
+pub const DWMSBT_TABBEDWINDOW = 4; // Mica Alt（带标签页的标题栏用）
+pub const DWMWA_COLOR_DEFAULT: u32 = 0xFFFFFFFF;
+/// uxtheme.h _MARGINS
+pub const MARGINS = extern struct { cxLeftWidth: i32, cxRightWidth: i32, cyTopHeight: i32, cyBottomHeight: i32 };
+pub extern "dwmapi" fn DwmExtendFrameIntoClientArea(HWND, *const MARGINS) callconv(.winapi) HRESULT;
+pub const WM_DWMCOMPOSITIONCHANGED = 0x031E;
+/// winuser.h tagHIGHCONTRASTW
+pub const HIGHCONTRASTW = extern struct { cbSize: u32, dwFlags: u32, lpszDefaultScheme: ?[*:0]u16 };
+pub const SPI_GETHIGHCONTRAST = 0x0042;
+pub const HCF_HIGHCONTRASTON = 0x00000001;
+pub const SPI_GETFONTSMOOTHINGTYPE = 0x200A;
+pub const FE_FONTSMOOTHINGCLEARTYPE = 0x0002;
 pub extern "dwmapi" fn DwmSetWindowAttribute(HWND, u32, *const anyopaque, u32) callconv(.winapi) HRESULT;
 pub extern "dwmapi" fn DwmGetWindowAttribute(HWND, u32, *anyopaque, u32) callconv(.winapi) HRESULT;
 /// dwmapi.h DWMWINDOWATTRIBUTE（从 1 数起第 14 个）：被隐藏（“cloaked”，比如后台的 UWP 窗口）时非 0

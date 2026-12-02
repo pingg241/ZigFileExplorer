@@ -451,7 +451,8 @@ pub fn openCurrent(self: *App) void {
 
 pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
     const pal = self.pal;
-    p.fill(.{ .left = 0, .top = 0, .right = self.width, .bottom = height }, pal.tabstrip);
+    // Mica 打开时这里保持透明（App.paint 已经清成全透明）
+    if (!self.mica) p.fill(.{ .left = 0, .top = 0, .right = self.width, .bottom = height }, pal.tabstrip);
     for (0..count(self)) |i| {
         const r = tabRect(self, i);
         const active = i == self.tabs.active;
