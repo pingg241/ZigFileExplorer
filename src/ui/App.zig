@@ -33,6 +33,7 @@ const split_mod = @import("split.zig");
 const grid = @import("grid.zig");
 const preview_mod = @import("preview.zig");
 const undo_mod = @import("undo.zig");
+const palette_mod = @import("palette.zig");
 const recycle = @import("../platform/win/recycle.zig");
 const dragdrop = @import("../platform/win/dragdrop.zig");
 const binview = @import("binview.zig");
@@ -131,7 +132,7 @@ pub const Hit = union(enum) {
     list_blank,
 };
 
-pub const EditKind = enum { rename, address, search };
+pub const EditKind = enum { rename, address, search, palette };
 
 pub const Status = union(enum) {
     idle,
@@ -191,6 +192,7 @@ edit_name: std.ArrayList(u16) = .empty,
 rename_batch: std.ArrayList([]u16) = .empty,
 /// 编辑框是在重命名还是在输入地址
 edit_kind: EditKind = .rename,
+palette: palette_mod.State = .{},
 /// 地址栏面包屑（见 address.zig），换目录时重建
 crumbs: std.ArrayList(addressbar.Crumb) = .empty,
 /// 正在显示子文件夹菜单的那一段（菜单弹出期间保持高亮）
@@ -943,6 +945,8 @@ fn onKey(self: *App, vk: usize) !void {
     const shift = keyDown(win32.VK_SHIFT);
     // Ctrl+Shift+1 / 2 / 3 / 6：超大 / 大 / 中等图标 / 详细信息（资源管理器的快捷键）
     if (ctrl and shift) switch (vk) {
+        'P' => return palette_mod.openPalette(self),
+        'C' => return self.copyPath(),
         '1' => return grid.setView(self, .xlarge),
         '2' => return grid.setView(self, .large),
         '3' => return grid.setView(self, .medium),
@@ -961,7 +965,7 @@ fn onKey(self: *App, vk: usize) !void {
         win32.VK_TAB => return tabs_mod.cycle(self, if (shift) -1 else 1),
         '1'...'8' => return tabs_mod.activate(self, vk - '1'),
         '9' => return tabs_mod.activate(self, tabs_mod.count(self) - 1),
-        'N' => if (shift) return self.newFolder(),
+        'N' => return if (shift) self.newFolder() else self.newWindow(),
         'R' => return self.refresh(),
         'Z' => return undo_mod.undo(self),
         'Y' => return undo_mod.redo(self),
@@ -1093,6 +1097,7 @@ fn dragThumbTo(self: *App, thumb_top: f32) void {
 }
 
 fn onMouseDown(self: *App, x: f32, y: f32) void {
+    if (palette_mod.onMouseDown(self, x, y)) return;
     self.endRename(true); // 点到编辑框外面 = 提交（资源管理器的行为）
     self.mouse_x = x;
     self.mouse_y = y;
@@ -1885,6 +1890,15 @@ fn editProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) call
                 _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.cancel), 0);
                 return 0;
             },
+            win32.VK_UP, win32.VK_DOWN, win32.VK_PRIOR, win32.VK_NEXT => if (self.edit_kind == .palette) {
+                palette_mod.move(self, switch (wp) {
+                    win32.VK_UP => -1,
+                    win32.VK_DOWN => 1,
+                    win32.VK_PRIOR => -8,
+                    else => 8,
+                });
+                return 0;
+            },
             else => {},
         },
         win32.WM_CHAR => if (wp == '\r' or wp == 0x1B) return 0, // 不要“叮”一声
@@ -1923,6 +1937,7 @@ fn endEdit(self: *App, how: EditEnd) void {
         },
         .address => if (how == .enter) addressbar.commit(self, buf[0..got]),
         .search => searchbox.onEditEnd(self, buf[0..got], how == .cancel),
+        .palette => palette_mod.onEditEnd(self, how == .enter),
     }
     self.invalidate();
 }
@@ -2176,6 +2191,137 @@ fn recycleSelection(self: *App) void {
     if (self.search.active) searchbox.rerun(self) else self.reloadSilent();
 }
 
+/// 命令面板里选中的命令。
+pub fn runCommand(self: *App, cmd: palette_mod.Cmd) void {
+    self.runCommandOrErr(cmd) catch |e| self.report(e);
+}
+
+fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
+    switch (cmd) {
+        .new_folder => self.newFolder(),
+        .new_tab => tabs_mod.openCurrent(self),
+        .close_tab => tabs_mod.close(self, self.tabs.active),
+        .refresh => try self.refresh(),
+        .select_all => self.selectAll(),
+        .copy => self.invokeOnSelection("copy"),
+        .cut => self.invokeOnSelection("cut"),
+        .paste => self.pasteHere(),
+        .copy_path => self.copyPath(),
+        .rename => self.beginRename(),
+        .recycle => self.recycleSelection(),
+        .delete_permanently => self.deletePermanently(),
+        .properties => self.invokeOnSelection("properties"),
+        .undo => undo_mod.undo(self),
+        .redo => undo_mod.redo(self),
+        .back => try self.goBack(),
+        .forward => try self.goForward(),
+        .up => try self.goUp(),
+        .address => addressbar.beginEdit(self),
+        .search => searchbox.beginEdit(self),
+        .split => split_mod.toggle(self),
+        .preview => preview_mod.toggle(self),
+        .view_details => grid.setView(self, .details),
+        .view_medium => grid.setView(self, .medium),
+        .view_large => grid.setView(self, .large),
+        .view_xlarge => grid.setView(self, .xlarge),
+        .recycle_bin => try self.navigate(binview.path, .push),
+        .empty_bin => {
+            if (!binview.active(self)) try self.navigate(binview.path, .push);
+            binview.empty(self);
+        },
+        .terminal => self.openTerminal(),
+        .new_window => self.newWindow(),
+    }
+}
+
+/// 复制路径（Ctrl+Shift+C，资源管理器的“复制路径”）：选中项的完整路径加引号，一行一个；没选中时复制当前文件夹。
+fn copyPath(self: *App) void {
+    var text: std.ArrayList(u16) = .empty;
+    defer text.deinit(self.gpa);
+    const buf = self.gpa.create([core.path.max_len + 1]u16) catch return;
+    defer self.gpa.destroy(buf);
+    var count: usize = 0;
+    var it = self.selected.iterator(.{});
+    while (it.next()) |idx| {
+        const p: []const u16 = if (binview.active(self)) self.list.name(@intCast(idx)) else (self.fullPathZ(buf, @intCast(idx)) orelse continue);
+        if (count > 0) text.appendSlice(self.gpa, L("\r\n")) catch return;
+        text.append(self.gpa, '"') catch return;
+        text.appendSlice(self.gpa, p) catch return;
+        text.append(self.gpa, '"') catch return;
+        count += 1;
+    }
+    if (count == 0) {
+        if (self.path.items.len == 0 or binview.active(self)) return;
+        text.append(self.gpa, '"') catch return;
+        text.appendSlice(self.gpa, self.path.items) catch return;
+        text.append(self.gpa, '"') catch return;
+    }
+    text.append(self.gpa, 0) catch return;
+    const bytes = text.items.len * 2;
+    const mem = win32.GlobalAlloc(win32.GMEM_MOVEABLE, bytes) orelse return;
+    const dst: [*]u16 = @ptrCast(@alignCast(win32.GlobalLock(mem) orelse {
+        _ = win32.GlobalFree(mem);
+        return;
+    }));
+    @memcpy(dst[0..text.items.len], text.items);
+    _ = win32.GlobalUnlock(mem);
+    if (!win32.OpenClipboard(self.hwnd).toBool()) {
+        _ = win32.GlobalFree(mem);
+        return self.setNotice("剪贴板被别的程序占用，没能复制路径", .{}, true);
+    }
+    _ = win32.EmptyClipboard();
+    if (win32.SetClipboardData(win32.CF_UNICODETEXT, mem) == null) _ = win32.GlobalFree(mem);
+    _ = win32.CloseClipboard();
+    self.setNotice("已复制 {d} 个路径", .{@max(count, 1)}, false);
+}
+
+/// 在当前文件夹打开终端：优先 Windows Terminal（wt.exe -d），没有就开 PowerShell。
+fn openTerminal(self: *App) void {
+    if (self.path.items.len == 0 or binview.active(self) or self.path.items.len > core.path.max_len) return;
+    var dir: [core.path.max_len + 1]u16 = undefined;
+    @memcpy(dir[0..self.path.items.len], self.path.items);
+    dir[self.path.items.len] = 0;
+    const d = dir[0..self.path.items.len :0];
+    var args: [core.path.max_len + 8]u16 = undefined;
+    const pre = L("-d \"");
+    @memcpy(args[0..pre.len], pre);
+    @memcpy(args[pre.len..][0..d.len], d);
+    // 以 \ 结尾的盘符根目录：引号前的反斜杠会被当成转义，多补一个
+    var n = pre.len + d.len;
+    if (d[d.len - 1] == '\\') {
+        args[n] = '\\';
+        n += 1;
+    }
+    args[n] = '"';
+    args[n + 1] = 0;
+    const ok = @intFromPtr(win32.ShellExecuteW(self.hwnd, null, L("wt.exe"), args[0 .. n + 1 :0], d, win32.SW_SHOWNORMAL)) > 32;
+    if (!ok and @intFromPtr(win32.ShellExecuteW(self.hwnd, null, L("powershell.exe"), null, d, win32.SW_SHOWNORMAL)) <= 32)
+        self.setNotice("没能打开终端", .{}, true);
+}
+
+/// 新窗口（Ctrl+N）：再开一个 zfe，打开当前文件夹。
+fn newWindow(self: *App) void {
+    var exe: [core.path.max_len + 1]u16 = undefined;
+    const n = win32.GetModuleFileNameW(null, &exe, exe.len);
+    if (n == 0 or n >= exe.len) return;
+    exe[n] = 0;
+    var args: [core.path.max_len + 3]u16 = undefined;
+    var a: usize = 0;
+    if (self.path.items.len > 0 and !binview.active(self) and self.path.items.len < core.path.max_len) {
+        args[0] = '"';
+        @memcpy(args[1..][0..self.path.items.len], self.path.items);
+        a = 1 + self.path.items.len;
+        if (self.path.items[self.path.items.len - 1] == '\\') {
+            args[a] = '\\';
+            a += 1;
+        }
+        args[a] = '"';
+        a += 1;
+    }
+    args[a] = 0;
+    _ = win32.ShellExecuteW(self.hwnd, null, exe[0..n :0], if (a > 0) args[0..a :0] else null, null, win32.SW_SHOWNORMAL);
+}
+
 /// 用户在回收站属性里勾了“显示删除确认对话框”时，和资源管理器一样先问一句。
 fn confirmRecycle(self: *App, paths: []const [:0]const u16) bool {
     var msg: [600:0]u16 = undefined;
@@ -2341,8 +2487,11 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         win32.WM_COMMAND => {
             // 搜索框内容变了（EN_CHANGE）
-            if (win32.hiword(@as(isize, @bitCast(wp))) == win32.EN_CHANGE and self.edit != null and self.edit_kind == .search and lp == @as(isize, @bitCast(@intFromPtr(self.edit.?))))
-                searchbox.onChange(self);
+            if (win32.hiword(@as(isize, @bitCast(wp))) == win32.EN_CHANGE and self.edit != null and lp == @as(isize, @bitCast(@intFromPtr(self.edit.?)))) switch (self.edit_kind) {
+                .search => searchbox.onChange(self),
+                .palette => palette_mod.onChange(self),
+                else => {},
+            };
             return 0;
         },
         WM_DIR_CHANGED => {
@@ -2669,6 +2818,7 @@ fn paint(self: *App) void {
     split_mod.paint(self, p);
     preview_mod.paint(self, p);
     self.paintStatus(p);
+    palette_mod.paint(self, p);
 
     const hr = rt.endDraw();
     if (self.bench) |b| self.benchAfterPaint(b);

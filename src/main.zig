@@ -80,4 +80,5 @@ test {
     _ = @import("platform/win/fastcopy.zig");
     _ = @import("platform/win/shell.zig");
     _ = @import("ui/App.zig");
+    _ = @import("ui/palette.zig");
 }

@@ -58,7 +58,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、拖放、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、拖放、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -288,6 +288,32 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait('^z')
           WaitFor { -not (Test-Path (Join-Path $ud.FullName '新建文件夹')) } 'Ctrl+Z 撤销新建文件夹'
           if (-not $p.HasExited) { "✓ 撤销 / 重做" } else { throw "zfe 退出了" }
+
+          # 命令面板：Ctrl+Shift+P，拼音首字母 xjwjj（新建文件夹）回车；Ctrl+Shift+C 复制路径
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('hsz')
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-palette"
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('xjwjj')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          WaitFor { Test-Path (Join-Path $ud.FullName '新建文件夹') } '命令面板输入 xjwjj 回车新建了文件夹'
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^z')
+          WaitFor { -not (Test-Path (Join-Path $ud.FullName '新建文件夹')) } '撤销命令面板新建的文件夹'
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('b')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          $want = '"' + (Join-Path $ud.FullName 'b.txt') + '"'
+          WaitFor { (Get-Clipboard -Raw) -eq $want } "Ctrl+Shift+C 复制路径 $want"
+          if (-not $p.HasExited) { "✓ 命令面板、复制路径" } else { throw "zfe 退出了" }
 
           # 拖放：用真实鼠标输入把 z.txt 那一行拖到 a-box 文件夹那一行上，松开后文件应被移进文件夹
           #（拖出走 SHDoDragDrop，放下走我们注册的放置目标 → a-box 的 Shell 放置目标，同盘默认移动）

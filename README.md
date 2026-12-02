@@ -35,7 +35,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   重命名和批量重命名、新建文件夹、撤销 / 重做（删到回收站的能还原）、
   拖放（拖到别的程序或文件夹，从别处拖进来；放到文件夹行上就放进那个文件夹）、
   Shell 右键菜单、属性；目录变化自动刷新
-- **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级
+- **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级、新窗口
+- **命令面板**（Ctrl+Shift+P）：所有命令都能搜，拼音首字母也行（`xjwjj` → 新建文件夹）；复制路径、在终端中打开
 - **删到回收站**：本地 NTFS 盘上自己写 `$I` 记录、把文件改名成 `$R`（和 Shell 在磁盘上做的完全一样，Shell 的回收站视图照常显示、能还原），
   比走 IFileOperation 快（基准第 13 节）；回收站设置成“直接删除”、超过容量、组策略、文件被占用等情况都交回 Shell 按它的规则处理
 - **回收站**：导航栏或地址栏（`shell:RecycleBinFolder`）进入；自己读 `$Recycle.Bin`，显示原位置和删除日期，
@@ -67,6 +68,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 | 重命名 / 新建文件夹 | F2（选中多项时批量重命名成“名字 (1)”“名字 (2)”……）/ Ctrl+Shift+N |
 | 撤销 / 重做 | Ctrl+Z / Ctrl+Y：重命名、新建文件夹、移动、复制、删除到回收站（还原） |
 | 属性 | Alt+Enter |
+| 命令面板 | Ctrl+Shift+P：输入几个字（中文、拼音首字母或英文都行）找到任何命令，回车执行 |
+| 复制路径 / 新窗口 | Ctrl+Shift+C（带引号，一行一个）/ Ctrl+N；命令面板里还有“在终端中打开” |
 | 回收站 | 右键“还原”；Delete 永久删除；右键空白处“清空回收站” |
 | 地址栏 | Ctrl+L / Alt+D / F4 |
 | 搜索 | Ctrl+F / Ctrl+E / F3，Esc 退出搜索 |
@@ -100,6 +103,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
 src/ui/
   App.zig          窗口、输入、绘制
   binview.zig      回收站视图
+  palette.zig      命令面板
   undo.zig         撤销 / 重做
   tabs.zig split.zig grid.zig preview.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig

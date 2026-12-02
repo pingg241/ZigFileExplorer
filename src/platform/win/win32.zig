@@ -565,6 +565,12 @@ pub const FOLDERID_Music: windows.GUID = .{ .Data1 = 0x4bd8d571, .Data2 = 0x6d19
 pub const FOLDERID_Videos: windows.GUID = .{ .Data1 = 0x18989b1d, .Data2 = 0x99b5, .Data3 = 0x455b, .Data4 = .{ 0x84, 0x1c, 0xab, 0x7c, 0x74, 0xe4, 0xdd, 0xfc } };
 pub const WM_MBUTTONUP = 0x0208;
 pub extern "user32" fn EmptyClipboard() callconv(.winapi) BOOL;
+pub extern "user32" fn SetClipboardData(u32, ?windows.HANDLE) callconv(.winapi) ?windows.HANDLE;
+pub extern "kernel32" fn GlobalAlloc(u32, usize) callconv(.winapi) ?windows.HANDLE;
+pub extern "kernel32" fn GlobalFree(windows.HANDLE) callconv(.winapi) ?windows.HANDLE;
+pub extern "kernel32" fn GetModuleFileNameW(?HMODULE, [*]u16, u32) callconv(.winapi) u32;
+pub const CF_UNICODETEXT = 13; // winuser.h
+pub const GMEM_MOVEABLE = 0x0002; // winbase.h
 pub extern "kernel32" fn GetVolumePathNameW([*:0]const u16, [*]u16, u32) callconv(.winapi) BOOL;
 
 // ---- 系统图标（shellapi.h / commoncontrols.h / wingdi.h / winuser.h）

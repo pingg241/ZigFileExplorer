@@ -1,0 +1,252 @@
+//! 命令面板（Ctrl+Shift+P）：输入几个字找到任何命令并执行，不用记快捷键、不用翻菜单。
+//!
+//! 匹配和搜索框同一套规则（core.search.Matcher）：不分大小写、多个词都要出现、汉字命令也能用
+//! 拼音或拼音首字母找（`xjwjj` → 新建文件夹），每条命令另有英文别名（`new folder`）。
+//! ↑ ↓ 选择，Enter 执行，Esc 或点到外面关闭；也可以直接点某一行。
+
+const std = @import("std");
+const core = @import("core");
+const win32 = @import("../platform/win/win32.zig");
+const d2d = @import("../platform/win/d2d.zig");
+const App = @import("App.zig");
+
+const L = std.unicode.utf8ToUtf16LeStringLiteral;
+
+pub const Cmd = enum {
+    new_folder,
+    new_tab,
+    close_tab,
+    refresh,
+    select_all,
+    copy,
+    cut,
+    paste,
+    copy_path,
+    rename,
+    recycle,
+    delete_permanently,
+    properties,
+    undo,
+    redo,
+    back,
+    forward,
+    up,
+    address,
+    search,
+    split,
+    preview,
+    view_details,
+    view_medium,
+    view_large,
+    view_xlarge,
+    recycle_bin,
+    empty_bin,
+    terminal,
+    new_window,
+};
+
+const Info = struct { label: []const u16, keys: []const u16, alias: []const u16 };
+
+/// 每条命令的名字、快捷键和英文别名（编译期生成 UTF-16）。
+pub fn info(c: Cmd) Info {
+    @setEvalBranchQuota(20_000);
+    return switch (c) {
+        .new_folder => .{ .label = L("新建文件夹"), .keys = L("Ctrl+Shift+N"), .alias = L("new folder mkdir") },
+        .new_tab => .{ .label = L("新建标签页"), .keys = L("Ctrl+T"), .alias = L("new tab") },
+        .close_tab => .{ .label = L("关闭标签页"), .keys = L("Ctrl+W"), .alias = L("close tab") },
+        .refresh => .{ .label = L("刷新"), .keys = L("F5"), .alias = L("refresh reload") },
+        .select_all => .{ .label = L("全选"), .keys = L("Ctrl+A"), .alias = L("select all") },
+        .copy => .{ .label = L("复制"), .keys = L("Ctrl+C"), .alias = L("copy") },
+        .cut => .{ .label = L("剪切"), .keys = L("Ctrl+X"), .alias = L("cut") },
+        .paste => .{ .label = L("粘贴"), .keys = L("Ctrl+V"), .alias = L("paste") },
+        .copy_path => .{ .label = L("复制路径"), .keys = L("Ctrl+Shift+C"), .alias = L("copy as path") },
+        .rename => .{ .label = L("重命名"), .keys = L("F2"), .alias = L("rename") },
+        .recycle => .{ .label = L("删除到回收站"), .keys = L("Delete"), .alias = L("delete recycle") },
+        .delete_permanently => .{ .label = L("永久删除"), .keys = L("Shift+Delete"), .alias = L("delete permanently") },
+        .properties => .{ .label = L("属性"), .keys = L("Alt+Enter"), .alias = L("properties") },
+        .undo => .{ .label = L("撤销"), .keys = L("Ctrl+Z"), .alias = L("undo") },
+        .redo => .{ .label = L("重做"), .keys = L("Ctrl+Y"), .alias = L("redo") },
+        .back => .{ .label = L("后退"), .keys = L("Alt+←"), .alias = L("back") },
+        .forward => .{ .label = L("前进"), .keys = L("Alt+→"), .alias = L("forward") },
+        .up => .{ .label = L("上一级"), .keys = L("Alt+↑"), .alias = L("up parent") },
+        .address => .{ .label = L("编辑地址"), .keys = L("Ctrl+L"), .alias = L("address go to path") },
+        .search => .{ .label = L("搜索"), .keys = L("Ctrl+F"), .alias = L("search find") },
+        .split => .{ .label = L("双栏开关"), .keys = L("Ctrl+\\"), .alias = L("split dual pane") },
+        .preview => .{ .label = L("预览窗格开关"), .keys = L("Alt+P"), .alias = L("preview pane") },
+        .view_details => .{ .label = L("视图：详细信息"), .keys = L("Ctrl+Shift+6"), .alias = L("view details") },
+        .view_medium => .{ .label = L("视图：中等图标"), .keys = L("Ctrl+Shift+3"), .alias = L("view medium icons") },
+        .view_large => .{ .label = L("视图：大图标"), .keys = L("Ctrl+Shift+2"), .alias = L("view large icons") },
+        .view_xlarge => .{ .label = L("视图：超大图标"), .keys = L("Ctrl+Shift+1"), .alias = L("view extra large icons") },
+        .recycle_bin => .{ .label = L("打开回收站"), .keys = L(""), .alias = L("recycle bin trash") },
+        .empty_bin => .{ .label = L("清空回收站"), .keys = L(""), .alias = L("empty recycle bin trash") },
+        .terminal => .{ .label = L("在终端中打开"), .keys = L(""), .alias = L("open in terminal powershell cmd") },
+        .new_window => .{ .label = L("新建窗口"), .keys = L("Ctrl+N"), .alias = L("new window") },
+    };
+}
+
+const all = std.enums.values(Cmd);
+
+pub const State = struct {
+    open: bool = false,
+    shown: [all.len]Cmd = undefined,
+    n: usize = 0,
+    sel: usize = 0,
+};
+
+/// 按输入过滤（空输入列出全部）。
+pub fn filter(st: *State, gpa: std.mem.Allocator, query: []const u16) void {
+    st.n = 0;
+    st.sel = 0;
+    var m = (core.search.Matcher.init(gpa, query) catch null) orelse {
+        for (all) |c| {
+            st.shown[st.n] = c;
+            st.n += 1;
+        }
+        return;
+    };
+    defer m.deinit(gpa);
+    for (all) |c| {
+        const i = info(c);
+        if (m.matches(i.label) or m.matches(i.alias)) {
+            st.shown[st.n] = c;
+            st.n += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 几何
+
+const row_h: f32 = 32;
+const max_rows = 10;
+const box_h: f32 = 34;
+const margin: f32 = 8;
+
+fn panel(self: *const App) d2d.RectF {
+    const w = @min(560, self.width - 32);
+    const left = (self.width - w) / 2;
+    const rows: f32 = @floatFromInt(@max(1, @min(self.palette.n, max_rows)));
+    return .{ .left = left, .top = 44, .right = left + w, .bottom = 44 + margin + box_h + margin + rows * row_h + margin };
+}
+
+fn editRect(self: *const App) d2d.RectF {
+    const r = panel(self);
+    return .{ .left = r.left + margin + 6, .top = r.top + margin + 7, .right = r.right - margin - 6, .bottom = r.top + margin + box_h - 7 };
+}
+
+fn firstRowTop(self: *const App) f32 {
+    return panel(self).top + margin + box_h + margin;
+}
+
+/// 列表滚动：选中项总在可见范围内
+fn scrollStart(st: *const State) usize {
+    return if (st.sel >= max_rows) st.sel + 1 - max_rows else 0;
+}
+
+// ---------------------------------------------------------------- 开关
+
+pub fn openPalette(self: *App) void {
+    self.endRename(true);
+    filter(&self.palette, self.gpa, &.{});
+    self.palette.open = true;
+    const edit = self.createEdit(&.{}, editRect(self), 200, false) orelse {
+        self.palette.open = false;
+        return;
+    };
+    _ = edit;
+    self.edit_kind = .palette;
+    self.invalidate();
+}
+
+pub fn onChange(self: *App) void {
+    const edit = self.edit orelse return;
+    var buf: [256]u16 = undefined;
+    const n: usize = @intCast(@max(0, win32.GetWindowTextW(edit, &buf, buf.len)));
+    filter(&self.palette, self.gpa, buf[0..n]);
+    // 面板高度跟着条数变，编辑框位置不变（顶部对齐）
+    self.invalidate();
+}
+
+pub fn move(self: *App, delta: i32) void {
+    const st = &self.palette;
+    if (st.n == 0) return;
+    const n: i64 = @intCast(st.n);
+    st.sel = @intCast(@mod(@as(i64, @intCast(st.sel)) + delta, n));
+    self.invalidate();
+}
+
+/// 编辑框结束时调用：Enter 执行选中的命令。
+pub fn onEditEnd(self: *App, enter: bool) void {
+    const st = &self.palette;
+    st.open = false;
+    self.invalidate();
+    if (enter and st.n > 0) self.runCommand(st.shown[st.sel]);
+}
+
+/// 面板开着时的鼠标按下。点在某一行上就执行它；返回 true 表示已经处理。
+pub fn onMouseDown(self: *App, x: f32, y: f32) bool {
+    const st = &self.palette;
+    if (!st.open) return false;
+    const r = panel(self);
+    const top = firstRowTop(self);
+    if (x >= r.left and x < r.right and y >= top) {
+        const i: usize = @intFromFloat((y - top) / row_h);
+        const idx = scrollStart(st) + i;
+        if (i < max_rows and idx < st.n) {
+            st.sel = idx;
+            self.endRename(false); // 关面板（不执行）
+            self.runCommand(st.shown[idx]);
+            return true;
+        }
+    }
+    if (x >= r.left and x < r.right and y >= r.top and y < r.bottom) return true; // 点在面板空白处：不关
+    return false;
+}
+
+// ---------------------------------------------------------------- 绘制
+
+pub fn paint(self: *App, p: App.Painter) void {
+    const st = &self.palette;
+    if (!st.open) return;
+    const pal = self.pal;
+    const r = panel(self);
+    // 阴影：往外几圈半透明
+    var k: f32 = 1;
+    while (k <= 6) : (k += 1) {
+        const a: f32 = if (pal.dark) 0.10 else 0.035;
+        p.fillRound(.{ .left = r.left - k, .top = r.top - k + 2, .right = r.right + k, .bottom = r.bottom + k + 2 }, 8 + k, .{ .r = 0, .g = 0, .b = 0, .a = a });
+    }
+    p.fillRound(r, 8, pal.toolbar);
+    p.strokeRound(App.insetRect(r, 0.5), 8, pal.line, 1);
+    const box: d2d.RectF = .{ .left = r.left + margin, .top = r.top + margin, .right = r.right - margin, .bottom = r.top + margin + box_h };
+    p.fillRound(box, 4, pal.field);
+    p.strokeRound(App.insetRect(box, 0.5), 4, pal.accent, 1);
+    const top = firstRowTop(self);
+    if (st.n == 0) {
+        p.text(L("没有匹配的命令"), self.gfx.text, .{ .left = r.left + 20, .top = top, .right = r.right - 20, .bottom = top + row_h }, pal.text3);
+        return;
+    }
+    const start = scrollStart(st);
+    const end = @min(st.n, start + max_rows);
+    for (start..end, 0..) |idx, i| {
+        const y = top + @as(f32, @floatFromInt(i)) * row_h;
+        const row: d2d.RectF = .{ .left = r.left + margin, .top = y, .right = r.right - margin, .bottom = y + row_h };
+        if (idx == st.sel) p.fillRound(row, 4, pal.sel);
+        const c = info(st.shown[idx]);
+        p.text(c.label, self.gfx.text, .{ .left = row.left + 12, .top = y, .right = row.right - 140, .bottom = y + row_h }, pal.text);
+        if (c.keys.len > 0) p.text(c.keys, self.gfx.text_right, .{ .left = row.right - 150, .top = y, .right = row.right - 12, .bottom = y + row_h }, pal.text3);
+    }
+}
+
+test "filter: 拼音首字母、英文别名、多个词" {
+    const gpa = std.testing.allocator;
+    var st: State = .{};
+    filter(&st, gpa, L("xjwjj"));
+    try std.testing.expectEqual(@as(usize, 1), st.n);
+    try std.testing.expectEqual(Cmd.new_folder, st.shown[0]);
+    filter(&st, gpa, L("new tab"));
+    try std.testing.expectEqual(Cmd.new_tab, st.shown[0]);
+    filter(&st, gpa, L("回收站"));
+    try std.testing.expect(st.n >= 3);
+    filter(&st, gpa, &.{});
+    try std.testing.expectEqual(all.len, st.n);
+}
