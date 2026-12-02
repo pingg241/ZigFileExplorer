@@ -3392,25 +3392,52 @@ fn newWindow(self: *App) void {
 
 /// 新窗口打开 `path`（空 = 此电脑）。
 pub fn newWindowAt(self: *App, path: []const u16) void {
+    self.newWindowPos(path, null);
+}
+
+/// 同上；`pos`（屏幕像素）非空时新窗口的左上角放在那里：CreateProcessW 带 STARTF_USEPOSITION，
+/// 新进程第一次用 CW_USEDEFAULT 建重叠窗口时系统用这个位置（STARTUPINFOW 文档里 dwX / dwY 的说明）。
+pub fn newWindowPos(self: *App, path: []const u16, pos: ?win32.POINT) void {
     var exe: [core.path.max_len + 1]u16 = undefined;
     const n = win32.GetModuleFileNameW(null, &exe, exe.len);
     if (n == 0 or n >= exe.len) return;
     exe[n] = 0;
-    var args: [core.path.max_len + 3]u16 = undefined;
+    // 命令行：“exe” “路径”（路径以 \ 结尾时多一个 \，免得把后面的引号转义掉）
+    var cmd: [2 * core.path.max_len + 8]u16 = undefined;
     var a: usize = 0;
+    cmd[a] = '"';
+    a += 1;
+    @memcpy(cmd[a..][0..n], exe[0..n]);
+    a += n;
+    cmd[a] = '"';
+    a += 1;
     if (path.len > 0 and path.len < core.path.max_len) {
-        args[0] = '"';
-        @memcpy(args[1..][0..path.len], path);
-        a = 1 + path.len;
+        cmd[a] = ' ';
+        cmd[a + 1] = '"';
+        a += 2;
+        @memcpy(cmd[a..][0..path.len], path);
+        a += path.len;
         if (path[path.len - 1] == '\\') {
-            args[a] = '\\';
+            cmd[a] = '\\';
             a += 1;
         }
-        args[a] = '"';
+        cmd[a] = '"';
         a += 1;
     }
-    args[a] = 0;
-    _ = win32.ShellExecuteW(self.hwnd, null, exe[0..n :0], if (a > 0) args[0..a :0] else null, null, win32.SW_SHOWNORMAL);
+    cmd[a] = 0;
+    var si: std.os.windows.STARTUPINFOW = std.mem.zeroes(std.os.windows.STARTUPINFOW);
+    si.cb = @sizeOf(std.os.windows.STARTUPINFOW);
+    if (pos) |pt| {
+        si.dwFlags = win32.STARTF_USEPOSITION;
+        si.dwX = @bitCast(pt.x);
+        si.dwY = @bitCast(pt.y);
+    }
+    var pi: win32.PROCESS_INFORMATION = undefined;
+    if (!win32.CreateProcessW(exe[0..n :0], cmd[0..a :0], null, null, .FALSE, 0, null, null, &si, &pi).toBool()) {
+        return self.setNotice("没能开新窗口（{t}）", .{std.os.windows.GetLastError()}, true);
+    }
+    std.os.windows.CloseHandle(pi.hThread);
+    std.os.windows.CloseHandle(pi.hProcess);
 }
 
 /// 用户在回收站属性里勾了“显示删除确认对话框”时，和资源管理器一样先问一句。

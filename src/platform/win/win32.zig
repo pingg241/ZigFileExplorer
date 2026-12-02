@@ -219,6 +219,11 @@ pub extern "shell32" fn ShellExecuteW(
     nShowCmd: i32,
 ) callconv(.winapi) ?HINSTANCE;
 
+pub const PROCESS_INFORMATION = extern struct { hProcess: windows.HANDLE, hThread: windows.HANDLE, dwProcessId: u32, dwThreadId: u32 };
+pub extern "kernel32" fn CreateProcessW(?[*:0]const u16, [*:0]u16, ?*anyopaque, ?*anyopaque, BOOL, u32, ?*anyopaque, ?[*:0]const u16, *windows.STARTUPINFOW, *PROCESS_INFORMATION) callconv(.winapi) BOOL;
+/// processthreadsapi.h：STARTUPINFO 的 dwX、dwY 有效（新进程第一次用 CW_USEDEFAULT 建重叠窗口时用这个位置）
+pub const STARTF_USEPOSITION: u32 = 0x00000004;
+
 // ---- ole32
 pub extern "ole32" fn CoInitializeEx(?*anyopaque, u32) callconv(.winapi) HRESULT;
 

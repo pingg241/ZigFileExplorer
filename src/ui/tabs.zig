@@ -340,7 +340,10 @@ pub fn dropOut(self: *App, y: f32) bool {
     if (!tearing(self, y)) return false;
     const p = self.gpa.dupe(u16, tabPath(self, i)) catch return false;
     defer self.gpa.free(p);
-    self.newWindowAt(p);
+    // 新窗口的标题栏放在松开的地方（左上角往左上挪一点，鼠标大致落在标签栏上）
+    var pt: win32.POINT = .{ .x = @intFromFloat((self.mouse_x - 60) * self.dpi / 96), .y = @intFromFloat((y - 16) * self.dpi / 96) };
+    _ = win32.ClientToScreen(self.hwnd, &pt);
+    self.newWindowPos(p, pt);
     close(self, i);
     return true;
 }
