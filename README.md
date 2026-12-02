@@ -67,6 +67,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 | 刷新 | F5 / Ctrl+R |
 | 排序 | 点列标题，再点一次反向 |
 | 全选 / 复制 / 剪切 / 粘贴 | Ctrl+A / C / X / V |
+| 框选 | 在空白处按住左键拖出矩形；按住 Ctrl 反选、Shift 并入；拖到上下边缘外自动滚动 |
 | 删除 / 永久删除 | Delete / Shift+Delete |
 | 重命名 / 新建文件夹 | F2（选中多项时批量重命名成“名字 (1)”“名字 (2)”……）/ Ctrl+Shift+N |
 | 撤销 / 重做 | Ctrl+Z / Ctrl+Y：重命名、新建文件夹、移动、复制、删除到回收站（还原） |
@@ -116,6 +117,7 @@ src/ui/
   zipview.zig      压缩包视图
   settings.zig     显示设置（隐藏项、扩展名，与资源管理器共用）和主题
   undo.zig         撤销 / 重做
+  marquee.zig      框选
   tabs.zig split.zig grid.zig preview.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig
 ```

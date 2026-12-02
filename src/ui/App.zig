@@ -38,6 +38,7 @@ const recycle = @import("../platform/win/recycle.zig");
 const dragdrop = @import("../platform/win/dragdrop.zig");
 const binview = @import("binview.zig");
 const zipview = @import("zipview.zig");
+const marquee = @import("marquee.zig");
 const settings_mod = @import("settings.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 
@@ -56,6 +57,7 @@ pub const toolbar_h: f32 = 48;
 pub const chrome_h: f32 = tabs_h + toolbar_h;
 const header_h: f32 = 32;
 const row_h: f32 = 28;
+pub const row_height = row_h;
 pub const status_h: f32 = 28;
 const pad: f32 = 12;
 const icon_slot: f32 = 28;
@@ -242,6 +244,8 @@ pressed: ?Button = null,
 drag_grab: ?f32 = null,
 /// 在行上按下左键：移动超过系统拖动阈值就开始拖出（DIP）
 drag_arm: ?struct { x: f32, y: f32 } = null,
+/// 框选（在列表空白处按住拖动）
+band: marquee.State = .{},
 /// 按下的是已选中的行（不带 Ctrl/Shift）：可能要拖动整组，松开时才改成只选它（资源管理器的行为）
 click_pending: ?u32 = null,
 /// 正在把自己的选中项拖出去（拖回自己身上时不能放到这些项和当前文件夹里）
@@ -1087,6 +1091,7 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
     }
     self.mouse_x = x;
     self.mouse_y = y;
+    if (marquee.active(self)) return marquee.move(self, x, y);
     if (self.drag_grab) |grab| {
         self.dragThumbTo(y - grab);
         return;
@@ -1176,7 +1181,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
                 _ = win32.SetCapture(self.hwnd);
             }
         },
-        .list_blank => if (!keyDown(win32.VK_CONTROL)) self.clearSelection(),
+        .list_blank => marquee.begin(self, x, y, keyDown(win32.VK_CONTROL), keyDown(win32.VK_SHIFT)),
         .scrollbar => {
             const t = self.thumbRect(true).?;
             if (y >= t.top and y < t.bottom) {
@@ -1223,6 +1228,7 @@ fn onRightDown(self: *App, x: f32, y: f32) void {
 
 fn onMouseUp(self: *App, x: f32, y: f32) void {
     self.drag_arm = null;
+    marquee.end(self);
     if (self.click_pending) |row| {
         self.click_pending = null;
         if (row < self.rowCount()) self.clickRow(row, false, false);
@@ -2680,6 +2686,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_CAPTURECHANGED => {
+            marquee.end(self);
             self.pressed = null;
             self.drag_grab = null;
             self.invalidate();
@@ -2700,6 +2707,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             if (wp == timer_refresh) {
                 _ = win32.KillTimer(hwnd, timer_refresh);
                 self.refreshSilent();
+            } else if (wp == marquee.timer_scroll) {
+                marquee.onTimer(self);
             } else if (wp == preview_mod.timer_preview) {
                 preview_mod.onTimer(self);
             } else if (wp == split_mod.timer_refresh_other) {
@@ -2836,6 +2845,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.stopWatcher();
             split_mod.shutdown(self);
             self.search.deinit(self.gpa);
+            self.band.deinit(self.gpa);
             self.icons.deinit();
             self.icons_big.deinit();
             self.preview.deinit(self.gpa);
@@ -3063,6 +3073,7 @@ fn paint(self: *App) void {
     navpane.paint(self, p, hit);
     self.paintHeader(p, hit);
     self.paintRows(p, hit);
+    marquee.paint(self, p);
     self.paintScrollbar(p, hit);
     split_mod.paint(self, p);
     preview_mod.paint(self, p);

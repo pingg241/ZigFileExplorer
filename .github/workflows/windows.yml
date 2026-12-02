@@ -77,7 +77,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、框选、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -463,6 +463,33 @@ jobs:
           WaitFor { (Test-Path (Join-Path $dd.FullName 'a-box\z.txt')) -and -not (Test-Path (Join-Path $dd.FullName 'z.txt')) } '鼠标把 z.txt 拖进 a-box 文件夹（移动）'
           Start-Sleep -Milliseconds 500
           Snap "e2e-dropped"
+
+          # 框选：在 5 个文件下面的空白处按下，往上拖到第 2 行，松开后应选中第 2 ~ 5 行这 4 个
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          $bandDir = New-Item -ItemType Directory -Force (Join-Path $root 'band')
+          foreach ($i in 1..5) { Set-Content -Path (Join-Path $bandDir.FullName "b$i.txt") -Value "$i" }
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($bandDir.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 1000
+          $yBlank = [int]($origin.Y + (118 + 28 * 5 + 60) * $scale)
+          $yRow2 = [int]($origin.Y + (118 + 28 + 14) * $scale)
+          MoveTo $x $yBlank
+          [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+          Start-Sleep -Milliseconds 100
+          for ($i = 1; $i -le 10; $i++) { MoveTo ($x + $i * 8) ([int]($yBlank - ($yBlank - $yRow2) * $i / 10)) }
+          Start-Sleep -Milliseconds 300
+          Snap "e2e-marquee"
+          [Zfe.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+          Start-Sleep -Milliseconds 300
+          Set-Clipboard -Value 'none'
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          Start-Sleep -Milliseconds 600
+          $sel = @((Get-Clipboard -Raw).Trim() -split "`r`n" | ForEach-Object { Split-Path -Leaf $_.Trim('"') })
+          "框选选中：$($sel -join ' ')"
+          $want = 2..5 | ForEach-Object { "b$_.txt" }
+          if ((Compare-Object $sel $want) -ne $null) { Snap "e2e-fail"; throw "框选结果不对" }
+          if (-not $p.HasExited) { "✓ 鼠标框选（从空白处拖出矩形选中碰到的行）" } else { throw "zfe 退出了" }
 
           # 回收站视图：删两个文件到回收站 → 地址栏输入 shell:RecycleBinFolder → 右键“还原”一个、Delete 永久删除另一个
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
