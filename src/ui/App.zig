@@ -29,6 +29,7 @@ const navpane = @import("navpane.zig");
 const tabs_mod = @import("tabs.zig");
 const icons_mod = @import("icons.zig");
 const searchbox = @import("searchbox.zig");
+const split_mod = @import("split.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -52,7 +53,7 @@ const col_date_w: f32 = 160;
 const col_size_w: f32 = 110;
 /// 右侧为滚动条保留的宽度（滚动条本身只有 3~7 DIP，悬停时变粗）。
 const scroll_area_w: f32 = 14;
-const btn_size: f32 = 32;
+pub const btn_size: f32 = 32;
 const btn_gap: f32 = 4;
 const btn_x0: f32 = 8;
 const btn_y: f32 = tabs_h + (toolbar_h - btn_size) / 2;
@@ -110,6 +111,10 @@ pub const Hit = union(enum) {
     /// 搜索框 / 它的清除按钮
     search_box,
     search_clear,
+    /// 双栏：工具栏开关 / 两栏之间的分隔条 / 另一栏的任何地方（点一下先切过去）
+    split_toggle,
+    pane_split,
+    pane_other,
     header: Column,
     row: u32,
     scrollbar,
@@ -128,7 +133,8 @@ pub const Status = union(enum) {
 gpa: Allocator,
 hwnd: win32.HWND = undefined,
 gfx: Gfx = undefined,
-loader: loader_mod.Loader = undefined,
+/// 当前栏的后台扫描（指针：双栏时和另一栏交换，扫描线程持有的地址不变）
+loader: *loader_mod.Loader = undefined,
 /// 系统图标缓存（后台线程取图标）
 icons: icons_mod.Cache = .{ .gpa = undefined },
 pal: *const theme.Palette = &theme.light,
@@ -179,6 +185,8 @@ nav: navpane.Pane = .{},
 tabs: tabs_mod.Tabs = .{},
 /// 搜索框（见 searchbox.zig）
 search: searchbox.State = .{},
+/// 双栏（见 split.zig）
+split: split_mod.Split = .{},
 /// 正在后台进行的永久删除。
 del_job: ?*DeleteJob = null,
 /// `--bench startup`：第一帧和第一次完整列出文件夹后记录时间并退出
@@ -248,7 +256,8 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     ) orelse return error.CreateWindowFailed;
 
     theme.applyToWindow(self.hwnd, self.pal); // 在显示之前设置，避免标题栏先白后黑
-    self.loader = .{ .gpa = gpa, .hwnd = self.hwnd };
+    self.loader = try gpa.create(loader_mod.Loader);
+    self.loader.* = .{ .gpa = gpa, .hwnd = self.hwnd };
     self.dpi = @floatFromInt(win32.GetDpiForWindow(self.hwnd));
     if (self.dpi == 0) self.dpi = 96;
     self.icons.init(gpa, self.hwnd);
@@ -279,12 +288,16 @@ fn fitToWorkArea(self: *App) void {
 
 /// push：普通前进（记历史）；no_history：后退/前进/刷新；
 /// silent：同一目录静默重扫（目录变化、删除、重命名之后），不清空列表、保留选中和滚动位置。
+var watch_tag_counter: usize = 0;
+
 const HistoryMode = enum { push, no_history, silent };
 
 pub fn navigate(self: *App, target: []const u16, mode: HistoryMode) !void {
-    if (mode != .silent) searchbox.reset(self);
-    if (mode != .silent) {
+    if (mode != .silent and !self.split.other_in) {
+        searchbox.reset(self);
         self.endRename(false);
+    }
+    if (mode != .silent) {
         self.notice.clearRetainingCapacity();
         self.clearKeep();
     }
@@ -317,7 +330,9 @@ pub fn navigate(self: *App, target: []const u16, mode: HistoryMode) !void {
 pub fn stopWatcher(self: *App) void {
     if (self.watcher) |w| w.destroy();
     self.watcher = null;
-    self.watch_tag +%= 1;
+    // 全局递增：双栏时两栏的监视标记不会撞上
+    watch_tag_counter +%= 1;
+    self.watch_tag = watch_tag_counter;
 }
 
 pub fn restartWatcher(self: *App) void {
@@ -552,7 +567,7 @@ fn findRow(self: *const App, want: []const u16) ?u32 {
 fn applyAfterLoad(self: *App) void {
     defer {
         self.select_after_load.clearRetainingCapacity();
-        const rename = self.rename_after_load;
+        const rename = self.rename_after_load and !self.split.other_in;
         self.clearKeep();
         if (rename) self.beginRename();
     }
@@ -640,12 +655,16 @@ fn listHeight(self: *const App) f32 {
 }
 
 fn contentRight(self: *const App) f32 {
-    return self.width - scroll_area_w;
+    return self.paneRight() - scroll_area_w;
 }
 
-/// 文件列表区域的左边（导航窗格的右边）。
+/// 文件列表区域的左边（导航窗格的右边；双栏时是这一栏的左边）。
 fn listLeft(self: *const App) f32 {
-    return self.nav.width;
+    return split_mod.bounds(self).l;
+}
+
+fn paneRight(self: *const App) f32 {
+    return split_mod.bounds(self).r;
 }
 
 fn nameRight(self: *const App) f32 {
@@ -654,7 +673,7 @@ fn nameRight(self: *const App) f32 {
 
 pub fn addressRect(self: *const App) d2d.RectF {
     const left = Button.refresh.rect().right + 8;
-    return .{ .left = left, .top = btn_y, .right = @max(left + 40, self.searchRect().left - 8), .bottom = btn_y + btn_size };
+    return .{ .left = left, .top = btn_y, .right = @max(left + 40, split_mod.buttonRect(self).left - 6), .bottom = btn_y + btn_size };
 }
 
 /// 工具栏最右边的搜索框。
@@ -702,7 +721,7 @@ fn thumbRect(self: *const App, wide: bool) ?d2d.RectF {
     const frac = if (ms > 0) self.scroll / ms else 0;
     const top = listTop() + inset + (track_h - thumb_h) * frac;
     const w: f32 = if (wide) 7 else 3;
-    const right = self.width - inset;
+    const right = self.paneRight() - inset;
     return .{ .left = right - w, .top = top, .right = right, .bottom = top + thumb_h };
 }
 
@@ -717,12 +736,15 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
         const a = self.addressRect();
         if (x >= a.left and x < a.right and y >= a.top and y < a.bottom) return addressbar.hitTest(self, x);
         if (searchbox.hitTest(self, x, y)) |h| return h;
+        const sb = split_mod.buttonRect(self);
+        if (x >= sb.left and x < sb.right and y >= sb.top and y < sb.bottom) return .split_toggle;
         return .none;
     }
     if (y < self.height - status_h) {
         const nw = self.nav.width;
         if (x >= nw - navpane.grip and x < nw + navpane.grip) return .splitter;
         if (x < nw) return navpane.hitTest(self, x, y);
+        if (split_mod.hitTest(self, x)) |h| return h;
     }
     if (y < listTop()) {
         const nr = self.nameRight();
@@ -740,7 +762,7 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
     return .none;
 }
 
-fn currentHit(self: *const App) Hit {
+pub fn currentHit(self: *const App) Hit {
     return if (self.mouse_in) self.hitTest(self.mouse_x, self.mouse_y) else .none;
 }
 
@@ -865,6 +887,8 @@ fn onKey(self: *App, vk: usize) !void {
         '1'...'8' => return tabs_mod.activate(self, vk - '1'),
         '9' => return tabs_mod.activate(self, tabs_mod.count(self) - 1),
         'N' => if (shift) return self.newFolder(),
+        'R' => return self.refresh(),
+        win32.VK_OEM_5 => return split_mod.toggle(self), // Ctrl+\
         ' ' => if (self.focus) |row| {
             self.selected.toggle(self.rowIdx(row));
             self.anchor = row;
@@ -891,6 +915,7 @@ fn onKey(self: *App, vk: usize) !void {
         win32.VK_RETURN => try self.openSelected(),
         win32.VK_BACK => try self.goUp(),
         win32.VK_F5 => try self.refresh(),
+        win32.VK_TAB => split_mod.focusOther(self),
         else => {},
     }
 }
@@ -935,6 +960,10 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
         self.dragThumbTo(y - grab);
         return;
     }
+    if (self.split.drag != null) {
+        split_mod.dragTo(self, x);
+        return;
+    }
     if (self.nav.drag) |grab| {
         // 文件列表至少留 320 DIP
         const max = @max(navpane.min_w, @min(navpane.max_w, self.width - 320));
@@ -971,7 +1000,11 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
     self.endRename(true); // 点到编辑框外面 = 提交（资源管理器的行为）
     self.mouse_x = x;
     self.mouse_y = y;
-    const hit = self.hitTest(x, y);
+    var hit = self.hitTest(x, y);
+    if (hit == .pane_other) {
+        split_mod.focusOther(self);
+        hit = self.hitTest(x, y);
+    }
     switch (hit) {
         .button => |b| {
             if (!self.buttonEnabled(b)) return;
@@ -1007,13 +1040,16 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
         .nav_blank => {},
         .tab, .tab_close, .tab_new => tabs_mod.onMouseDown(self, hit),
         .search_box, .search_clear => searchbox.onMouseDown(self, hit),
-        .none => {},
+        .split_toggle => split_mod.toggle(self),
+        .pane_split => split_mod.startDrag(self, x),
+        .pane_other, .none => {},
     }
     self.invalidate();
 }
 
 /// 右键按下：点在未选中的行上就只选它（和资源管理器一致），点在空白处清空选择。
 fn onRightDown(self: *App, x: f32, y: f32) void {
+    if (self.hitTest(x, y) == .pane_other) split_mod.focusOther(self);
     switch (self.hitTest(x, y)) {
         .row => |row| if (!self.selected.isSet(self.rowIdx(row))) self.selectOnly(row) else {
             self.focus = row;
@@ -1029,6 +1065,7 @@ fn onMouseUp(self: *App, x: f32, y: f32) void {
         self.pressed = null;
         self.drag_grab = null;
         self.nav.drag = null;
+        self.split.drag = null;
         _ = win32.ReleaseCapture();
         self.invalidate();
     }
@@ -1045,7 +1082,11 @@ fn onWheel(self: *App, delta: i16) void {
     if (self.mouse_in and self.mouse_x < self.nav.width and self.mouse_y > chrome_h) {
         return navpane.onWheel(self, @as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA * @as(f32, @floatFromInt(lines)));
     }
-    self.scroll_target -= @as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA * @as(f32, @floatFromInt(lines)) * row_h;
+    const dy = -@as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA * @as(f32, @floatFromInt(lines)) * row_h;
+    if (self.mouse_in and self.mouse_y > chrome_h and self.hitTest(self.mouse_x, self.mouse_y) == .pane_other) {
+        return split_mod.wheelOther(self, dy);
+    }
+    self.scroll_target += dy;
     self.clampScroll();
     self.startScrollAnimation();
 }
@@ -1828,6 +1869,9 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             if (wp == timer_refresh) {
                 _ = win32.KillTimer(hwnd, timer_refresh);
                 self.refreshSilent();
+            } else if (wp == split_mod.timer_refresh_other) {
+                _ = win32.KillTimer(hwnd, split_mod.timer_refresh_other);
+                split_mod.refreshOther(self);
             } else if (wp == timer_progress or wp == searchbox.timer_progress) {
                 self.invalidate();
             } else if (wp == searchbox.timer_debounce) {
@@ -1851,7 +1895,11 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         WM_DIR_CHANGED => {
             // 旧目录的通知直接丢弃；连续的通知只会不断推迟同一个定时器
-            if (wp == self.watch_tag) _ = win32.SetTimer(hwnd, timer_refresh, refresh_debounce_ms, null);
+            if (wp == self.watch_tag) {
+                _ = win32.SetTimer(hwnd, timer_refresh, refresh_debounce_ms, null);
+            } else if (split_mod.ownsWatchTag(self, wp)) {
+                _ = win32.SetTimer(hwnd, split_mod.timer_refresh_other, refresh_debounce_ms, null);
+            }
             return 0;
         },
         WM_DELETE_DONE => {
@@ -1883,6 +1931,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_MBUTTONUP => {
+            if (self.hitTest(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp))) == .pane_other) split_mod.focusOther(self);
             const hit = self.hitTest(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
             switch (hit) {
                 .tab, .tab_close => |i| tabs_mod.close(self, i),
@@ -1918,11 +1967,11 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         loader_mod.WM_SCAN_DONE => {
-            self.onScanDone(@ptrFromInt(@as(usize, @bitCast(lp))));
+            split_mod.onScanDone(self, @ptrFromInt(@as(usize, @bitCast(lp))), onScanDone);
             return 0;
         },
         win32.WM_SETCURSOR => {
-            if (win32.loword(lp) == win32.HTCLIENT and (self.nav.drag != null or self.currentHit() == .splitter)) {
+            if (win32.loword(lp) == win32.HTCLIENT and (self.nav.drag != null or self.split.drag != null or self.currentHit() == .splitter or self.currentHit() == .pane_split)) {
                 _ = win32.SetCursor(win32.LoadCursorW(null, win32.IDC_SIZEWE));
                 return 1;
             }
@@ -1933,6 +1982,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         win32.WM_DESTROY => {
             self.stopWatcher();
+            split_mod.shutdown(self);
             self.search.deinit(self.gpa);
             self.icons.deinit();
             win32.PostQuitMessage(0);
@@ -2123,6 +2173,7 @@ fn paint(self: *App) void {
     self.paintHeader(p, hit);
     self.paintRows(p, hit);
     self.paintScrollbar(p, hit);
+    split_mod.paint(self, p);
     self.paintStatus(p);
 
     const hr = rt.endDraw();
@@ -2183,11 +2234,12 @@ fn paintToolbar(self: *App, p: Painter, hit: Hit) void {
 
     addressbar.paint(self, p, hit);
     searchbox.paint(self, p, hit);
+    split_mod.paintButton(self, p, hit);
 
     p.hline(0, self.width, chrome_h - 0.5, pal.line);
 }
 
-fn paintHeader(self: *App, p: Painter, hit: Hit) void {
+pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
     const pal = self.pal;
     const top = chrome_h;
     const bottom = top + header_h;
@@ -2225,10 +2277,10 @@ fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         p.vline(split - pad - 0.5, top + 8, bottom - 8, pal.line);
         p.text(L("所在文件夹"), self.gfx.text, .{ .left = split, .top = top, .right = nr - pad, .bottom = bottom }, pal.text2);
     }
-    p.hline(lx, self.width, bottom - 0.5, pal.line);
+    p.hline(lx, self.paneRight(), bottom - 0.5, pal.line);
 }
 
-fn paintRows(self: *App, p: Painter, hit: Hit) void {
+pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
     const pal = self.pal;
     const top = listTop();
     const view_h = self.listHeight();
@@ -2237,7 +2289,8 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
     const n = self.rowCount();
     const lx = self.listLeft();
 
-    p.rt.pushClip(.{ .left = lx, .top = top, .right = self.width, .bottom = top + view_h });
+    const pr = self.paneRight();
+    p.rt.pushClip(.{ .left = lx, .top = top, .right = pr, .bottom = top + view_h });
     defer p.rt.popClip();
 
     if (n == 0) {
@@ -2249,7 +2302,7 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
             .ok => L("此文件夹为空"),
             .idle => null,
         };
-        if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = self.width, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
+        if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = pr, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
         return;
     }
 
@@ -2332,7 +2385,7 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
     }
 }
 
-fn paintScrollbar(self: *App, p: Painter, hit: Hit) void {
+pub fn paintScrollbar(self: *App, p: Painter, hit: Hit) void {
     const active = hit == .scrollbar or self.drag_grab != null;
     const t = self.thumbRect(active) orelse return;
     const pal = self.pal;

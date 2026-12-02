@@ -13,6 +13,8 @@ const ntdll = std.os.windows.ntdll;
 pub const WM_SCAN_DONE = win32.WM_APP + 1;
 
 pub const Result = struct {
+    /// 发起扫描的那个 Loader（双栏时两栏各有一个，结果据此送回对应的栏）
+    owner: *const Loader,
     gen: u32,
     /// 被扫描的 Win32 路径（拥有内存）。
     path: []u16,
@@ -41,7 +43,7 @@ pub const Loader = struct {
         const gen = self.generation.fetchAdd(1, .monotonic) + 1;
         const r = try self.gpa.create(Result);
         errdefer self.gpa.destroy(r);
-        r.* = .{ .gen = gen, .path = try self.gpa.dupe(u16, path), .sort_key = key, .sort_dir = dir };
+        r.* = .{ .owner = self, .gen = gen, .path = try self.gpa.dupe(u16, path), .sort_key = key, .sort_dir = dir };
         errdefer self.gpa.free(r.path);
         const thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, run, .{ self, r });
         thread.detach();

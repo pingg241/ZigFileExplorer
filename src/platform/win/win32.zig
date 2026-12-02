@@ -127,6 +127,7 @@ pub const XBUTTON2 = 0x0002;
 
 pub const VK_BACK = 0x08;
 pub const VK_TAB = 0x09;
+pub const VK_OEM_5 = 0xDC; // 美式键盘的 \ |
 pub const VK_RETURN = 0x0D;
 pub const VK_CONTROL = 0x11;
 pub const VK_MENU = 0x12;

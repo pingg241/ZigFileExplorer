@@ -40,7 +40,7 @@ pub const State = struct {
     scroll_target: f32 = 0,
     status: App.Status = .idle,
 
-    fn deinit(s: *State, gpa: std.mem.Allocator) void {
+    pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
         s.path.deinit(gpa);
         for (s.back.items) |p| gpa.free(p);
         s.back.deinit(gpa);
@@ -55,7 +55,7 @@ pub const State = struct {
 };
 
 /// 把 App 的当前标签页字段和 `s` 交换。
-fn swap(self: *App, s: *State) void {
+pub fn swap(self: *App, s: *State) void {
     const info = @typeInfo(State).@"struct";
     inline for (info.field_names, info.field_types) |name, T| {
         std.mem.swap(T, &@field(self, name), &@field(s, name));

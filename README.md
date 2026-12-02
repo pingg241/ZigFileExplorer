@@ -28,14 +28,19 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 在 Linux/macOS 上 `zig build` 也直接产出 Windows 可执行文件，不需要 MSVC 或 Windows SDK。
 最低系统要求：Windows 10 1703（用到每显示器 DPI 感知 v2）。
 
-## 目前能做什么（第一个里程碑）
+## 目前能做什么
 
-- 原生 NT API 枚举目录（后台线程、可中途取消），状态栏显示本次读取用时
-- Direct2D + DirectWrite 绘制的虚拟列表：只画可见行，长文件名省略号截断，彩色 emoji 文件名
-- 自然排序（`file2` 在 `file10` 前面），按名称 / 修改日期 / 大小排序，文件夹始终在前
-- “此电脑”驱动器列表；双击或回车打开（文件交给系统文件关联）
-- Windows 11 风格外观：跟随系统深色/浅色、标题栏与工具栏同色、圆角悬停与选中、细滚动条（可拖动）、平滑滚动；
-  CI 每次都会在真实 Windows 上截一张浅色和一张深色的图（Actions 运行页的 screenshots 附件）
+- **打开文件夹**：原生 NT API 枚举（后台线程、可中途取消），详细信息视图，按名称 / 修改日期 / 大小自然排序，文件夹在前
+- **文件操作**：多选、复制 / 剪切 / 粘贴（并行复制、同盘移动）、永久删除（并行 + POSIX 删除语义）、重命名、新建文件夹、
+  Shell 右键菜单、属性；目录变化自动刷新
+- **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级
+- **双栏**：两栏各自独立、都实时刷新，在一栏复制、切到另一栏粘贴
+- **搜索**：当前文件夹里递归搜文件名（多线程，不依赖索引），支持多个词、通配符、引号
+- **系统图标**：后台按扩展名缓存
+- Windows 11 风格外观：跟随系统深色 / 浅色、圆角悬停与选中、细滚动条、平滑滚动；
+  CI 每次都在真实 Windows 上跑端到端测试并截图（Actions 运行页的 screenshots 附件）
+
+和系统 API、资源管理器、[Arke](https://github.com/Koimsurai/Arke) 的实测对比见 CI 的“基准对比”步骤输出。
 
 | 操作 | 按键 |
 |---|---|
@@ -43,27 +48,34 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 | 打开 | Enter / 双击 |
 | 上一级 | Backspace / Alt+↑ |
 | 后退 / 前进 | Alt+← / Alt+→，鼠标侧键，工具栏按钮 |
-| 刷新 | F5 |
+| 刷新 | F5 / Ctrl+R |
 | 排序 | 点列标题，再点一次反向 |
+| 全选 / 复制 / 剪切 / 粘贴 | Ctrl+A / C / X / V |
+| 删除 / 永久删除 | Delete / Shift+Delete |
+| 重命名 / 新建文件夹 | F2 / Ctrl+Shift+N |
+| 属性 | Alt+Enter |
+| 地址栏 | Ctrl+L / Alt+D / F4 |
+| 搜索 | Ctrl+F / Ctrl+E / F3，Esc 退出搜索 |
+| 标签页 | Ctrl+T 新建，Ctrl+W 关闭，Ctrl+Tab 切换，中键在新标签页打开文件夹 |
+| 双栏 | Ctrl+\ 或工具栏按钮开关，Tab 或点击切换当前栏 |
 
 ## 目录结构
 
 ```
 build.zig / build.zig.zon / .zigversion   构建与版本锁定
 src/main.zig                               入口
+src/bench.zig                              和系统 API 的对比基准（zig build bench）
 src/core/        与平台无关的核心（可在 Linux 上测试）
   entries.zig      按列存储的目录条目 + comptime 特化的排序
   natural.zig      UTF-16 自然排序比较
-  dirinfo.zig      解析 NtQueryDirectoryFile 返回的缓冲区
-  path.zig         Win32 路径 ⇄ NT 路径
-  format.zig       大小 / 日期格式化（只为可见行生成，不分配内存）
-  filetype.zig     按扩展名分类（编译期 StaticStringMap），给图标着色
+  search.zig       文件名匹配（多词、通配符、大小写折叠）
+  dirinfo.zig path.zig format.zig filetype.zig
 src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文件核对过）
   dirscan.zig      NtOpenFile + NtQueryDirectoryFile
-  com.zig          comptime 的 COM vtable 调用
-  d2d.zig dwrite.zig win32.zig
+  fastdelete.zig fastcopy.zig search.zig watcher.zig shell.zig
+  com.zig d2d.zig dwrite.zig win32.zig nt.zig
 src/ui/
   App.zig          窗口、输入、绘制
-  theme.zig        浅色 / 深色配色和 DWM 标题栏设置
-  loader.zig       后台扫描线程
+  tabs.zig split.zig navpane.zig address.zig searchbox.zig icons.zig
+  theme.zig loader.zig
 ```
