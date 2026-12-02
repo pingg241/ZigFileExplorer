@@ -1,0 +1,345 @@
+//! 左侧导航窗格，布局和 Windows 11 资源管理器一样：
+//!   桌面 / 下载 / 文档 / 图片 / 音乐 / 视频（已知文件夹，SHGetKnownFolderPath）
+//!   ──────
+//!   此电脑 → 各个驱动器 → 文件夹树（点箭头展开，展开时才扫描那一级）
+//!
+//! 树按“可见顺序”存成一个扁平数组（深度 + 是否展开），展开就是在后面插入子节点，
+//! 收起就是删掉后面深度更大的节点，绘制和命中测试都只是数组下标运算。
+//! 子文件夹用和文件列表相同的 NtQueryDirectoryFile 扫描，跳过隐藏和系统文件夹（资源管理器的默认）。
+//! 右边缘可以拖动调整宽度。
+
+const std = @import("std");
+const core = @import("core");
+const win32 = @import("../platform/win/win32.zig");
+const d2d = @import("../platform/win/d2d.zig");
+const dirscan = @import("../platform/win/dirscan.zig");
+const App = @import("App.zig");
+
+const L = std.unicode.utf8ToUtf16LeStringLiteral;
+const Allocator = std.mem.Allocator;
+
+pub const row_h: f32 = 28;
+const indent: f32 = 14;
+const toggle_w: f32 = 18;
+pub const min_w: f32 = 140;
+pub const max_w: f32 = 520;
+pub const default_w: f32 = 230;
+/// 拖动调整宽度的热区（右边缘两侧各几 DIP）
+pub const grip: f32 = 4;
+
+pub const Kind = enum { known, separator, computer, drive, folder };
+
+pub const Node = struct {
+    kind: Kind,
+    depth: u8,
+    expanded: bool = false,
+    /// null = 还没展开过，不知道有没有子文件夹（先画箭头，和资源管理器一样）
+    has_children: ?bool = null,
+    /// 规范化 Win32 路径；“此电脑”是空串
+    path: []u16,
+    label: []u16,
+};
+
+pub const Pane = struct {
+    nodes: std.ArrayList(Node) = .empty,
+    scroll: f32 = 0,
+    width: f32 = default_w,
+    /// 正在拖动右边缘：鼠标相对边缘的偏移
+    drag: ?f32 = null,
+
+    pub fn deinit(pane: *Pane, gpa: Allocator) void {
+        for (pane.nodes.items) |n| freeNode(gpa, n);
+        pane.nodes.deinit(gpa);
+    }
+
+    /// 建立初始的树：已知文件夹、分隔线、此电脑（展开，列出驱动器）。
+    pub fn init(pane: *Pane, gpa: Allocator) !void {
+        const known = [_]struct { id: *const std.os.windows.GUID, label: []const u16 }{
+            .{ .id = &win32.FOLDERID_Desktop, .label = L("桌面") },
+            .{ .id = &win32.FOLDERID_Downloads, .label = L("下载") },
+            .{ .id = &win32.FOLDERID_Documents, .label = L("文档") },
+            .{ .id = &win32.FOLDERID_Pictures, .label = L("图片") },
+            .{ .id = &win32.FOLDERID_Music, .label = L("音乐") },
+            .{ .id = &win32.FOLDERID_Videos, .label = L("视频") },
+        };
+        for (known) |k| {
+            var raw: ?[*:0]u16 = null;
+            if (win32.SHGetKnownFolderPath(k.id, 0, null, &raw) < 0) continue;
+            defer win32.CoTaskMemFree(raw);
+            const p = std.mem.span(raw orelse continue);
+            if (core.path.kind(p) == null) continue;
+            try pane.add(gpa, pane.nodes.items.len, .known, 0, p, k.label);
+        }
+        try pane.add(gpa, pane.nodes.items.len, .separator, 0, &.{}, &.{});
+        try pane.add(gpa, pane.nodes.items.len, .computer, 0, &.{}, L("此电脑"));
+        try pane.expand(gpa, pane.nodes.items.len - 1);
+    }
+
+    fn add(pane: *Pane, gpa: Allocator, at: usize, kind: Kind, depth: u8, path: []const u16, label: []const u16) !void {
+        const p = try gpa.dupe(u16, path);
+        errdefer gpa.free(p);
+        const l = try gpa.dupe(u16, label);
+        errdefer gpa.free(l);
+        try pane.nodes.insert(gpa, at, .{ .kind = kind, .depth = depth, .path = p, .label = l });
+    }
+
+    fn freeNode(gpa: Allocator, n: Node) void {
+        gpa.free(n.path);
+        gpa.free(n.label);
+    }
+
+    pub fn toggle(pane: *Pane, gpa: Allocator, i: usize) void {
+        if (pane.nodes.items[i].expanded) pane.collapse(gpa, i) else pane.expand(gpa, i) catch {};
+    }
+
+    pub fn collapse(pane: *Pane, gpa: Allocator, i: usize) void {
+        const node = &pane.nodes.items[i];
+        node.expanded = false;
+        var end = i + 1;
+        while (end < pane.nodes.items.len and pane.nodes.items[end].depth > node.depth) : (end += 1) {
+            freeNode(gpa, pane.nodes.items[end]);
+        }
+        pane.nodes.replaceRangeAssumeCapacity(i + 1, end - (i + 1), &.{});
+    }
+
+    /// 展开第 i 个节点：列出它下面的子文件夹（“此电脑”列出驱动器），插在它后面。
+    pub fn expand(pane: *Pane, gpa: Allocator, i: usize) !void {
+        const node = pane.nodes.items[i];
+        if (node.expanded or node.kind == .separator) return;
+        const depth = node.depth + 1;
+        var at = i + 1;
+        if (node.kind == .computer) {
+            const mask = win32.GetLogicalDrives();
+            for (0..26) |l| {
+                if (mask & (@as(u32, 1) << @intCast(l)) == 0) continue;
+                const root = [_]u16{ 'A' + @as(u16, @intCast(l)), ':', '\\' };
+                var lbuf: [80]u16 = undefined;
+                try pane.add(gpa, at, .drive, depth, &root, driveLabel(&lbuf, root[0]));
+                at += 1;
+            }
+        } else {
+            var list: core.entries.List = .{};
+            defer list.deinit(gpa);
+            const nt_buf = try gpa.alloc(u16, core.path.max_len + 8);
+            defer gpa.free(nt_buf);
+            const nt = try core.path.toNt(nt_buf, node.path);
+            const buf = try gpa.alignedAlloc(u8, .@"8", dirscan.buffer_size);
+            defer gpa.free(buf);
+            var never: std.atomic.Value(u32) = .init(0);
+            dirscan.scan(gpa, nt, &list, buf[0..dirscan.buffer_size], .{ .current = &never, .mine = 0 }) catch {
+                pane.nodes.items[i].has_children = false;
+                return;
+            };
+            try list.sort(gpa, .name, .asc);
+            const attrs = list.items.items(.attrs);
+            const out = try gpa.alloc(u16, core.path.max_len);
+            defer gpa.free(out);
+            for (list.order.items) |idx| {
+                const a = attrs[idx];
+                if (!a.DIRECTORY or a.HIDDEN or a.SYSTEM) continue;
+                const name = list.name(idx);
+                const child = core.path.join(out, node.path, name) catch continue;
+                try pane.add(gpa, at, .folder, depth, child, name);
+                at += 1;
+            }
+        }
+        pane.nodes.items[i].expanded = true;
+        pane.nodes.items[i].has_children = at > i + 1;
+    }
+
+    /// 和当前路径相同的节点（高亮用）。优先找树里的，找不到再用上面的已知文件夹。
+    pub fn current(pane: *const Pane, path: []const u16) ?usize {
+        var fallback: ?usize = null;
+        for (pane.nodes.items, 0..) |n, i| {
+            if (n.kind == .separator) continue;
+            if (n.path.len != path.len or !eqlIgnoreCase(n.path, path)) continue;
+            if (n.kind == .known) {
+                if (fallback == null) fallback = i;
+                continue;
+            }
+            return i;
+        }
+        return fallback;
+    }
+
+    pub fn contentHeight(pane: *const Pane) f32 {
+        var h: f32 = 0;
+        for (pane.nodes.items) |n| h += nodeHeight(n);
+        return h + 8;
+    }
+};
+
+fn nodeHeight(n: Node) f32 {
+    return if (n.kind == .separator) 13 else row_h;
+}
+
+fn eqlIgnoreCase(a: []const u16, b: []const u16) bool {
+    for (a, b) |x, y| {
+        const lx = if (x >= 'A' and x <= 'Z') x + 32 else x;
+        const ly = if (y >= 'A' and y <= 'Z') y + 32 else y;
+        if (lx != ly) return false;
+    }
+    return true;
+}
+
+/// “本地磁盘 (C:)” / “卷标 (D:)” / “E:”。只对本机硬盘和可移动盘读卷标：
+/// 网络盘和光驱读卷标可能要等很久（断开的网络驱动器会卡住 UI）。
+fn driveLabel(buf: *[80]u16, letter: u16) []const u16 {
+    const root = [_:0]u16{ letter, ':', '\\' };
+    const t = win32.GetDriveTypeW(&root);
+    var name: [64]u16 = undefined;
+    var n: usize = 0;
+    if (t == win32.DRIVE_FIXED or t == win32.DRIVE_REMOVABLE) {
+        if (win32.GetVolumeInformationW(&root, &name, name.len, null, null, null, null, 0).toBool()) {
+            n = std.mem.indexOfScalar(u16, &name, 0) orelse 0;
+        }
+    }
+    const base: []const u16 = if (n > 0) name[0..n] else switch (t) {
+        win32.DRIVE_FIXED => L("本地磁盘"),
+        win32.DRIVE_REMOVABLE => L("U 盘"),
+        win32.DRIVE_REMOTE => L("网络驱动器"),
+        win32.DRIVE_CDROM => L("光驱"),
+        else => L("驱动器"),
+    };
+    var w: usize = 0;
+    for (base) |c| {
+        if (w >= 70) break;
+        buf[w] = c;
+        w += 1;
+    }
+    for ([_]u16{ ' ', '(', letter, ':', ')' }) |c| {
+        buf[w] = c;
+        w += 1;
+    }
+    return buf[0..w];
+}
+
+// ---------------------------------------------------------------- 几何、命中、绘制
+
+pub fn top() f32 {
+    return App.toolbar_h;
+}
+
+pub fn bottom(self: *const App) f32 {
+    return self.height - App.status_h;
+}
+
+fn maxScroll(self: *const App) f32 {
+    return @max(0, self.nav.contentHeight() - (bottom(self) - top()));
+}
+
+pub fn clampScroll(self: *App) void {
+    self.nav.scroll = std.math.clamp(self.nav.scroll, 0, maxScroll(self));
+}
+
+/// 节点 i 的纵向位置（窗口坐标）。
+fn nodeTop(self: *const App, i: usize) f32 {
+    var y = top() + 4 - self.nav.scroll;
+    for (self.nav.nodes.items[0..i]) |n| y += nodeHeight(n);
+    return y;
+}
+
+/// 导航窗格里的命中测试（x < 窗格宽度，y 在窗格的纵向范围内）。
+pub fn hitTest(self: *const App, x: f32, y: f32) App.Hit {
+    var ny = top() + 4 - self.nav.scroll;
+    for (self.nav.nodes.items, 0..) |n, i| {
+        const h = nodeHeight(n);
+        if (y >= ny and y < ny + h) {
+            if (n.kind == .separator) return .nav_blank;
+            const tx = 6 + @as(f32, @floatFromInt(n.depth)) * indent;
+            if (canExpand(n) and x >= tx and x < tx + toggle_w) return .{ .nav_toggle = @intCast(i) };
+            return .{ .nav_row = @intCast(i) };
+        }
+        ny += h;
+    }
+    return .nav_blank;
+}
+
+fn canExpand(n: Node) bool {
+    return n.kind != .separator and (n.has_children orelse true);
+}
+
+pub fn onMouseDown(self: *App, hit: App.Hit) void {
+    switch (hit) {
+        .nav_toggle => |i| {
+            self.nav.toggle(self.gpa, i);
+            clampScroll(self);
+        },
+        .nav_row => |i| {
+            const n = self.nav.nodes.items[i];
+            if (self.path.items.len == n.path.len and eqlIgnoreCase(self.path.items, n.path)) return;
+            // 先复制：节点数组之后可能变化
+            const target = self.gpa.dupe(u16, n.path) catch return;
+            defer self.gpa.free(target);
+            self.navigate(target, .push) catch |e| self.report(e);
+        },
+        else => {},
+    }
+    self.invalidate();
+}
+
+/// 双击节点文字：展开或收起（和资源管理器一样）。
+pub fn onDoubleClick(self: *App, hit: App.Hit) void {
+    if (hit == .nav_row and canExpand(self.nav.nodes.items[hit.nav_row])) {
+        self.nav.toggle(self.gpa, hit.nav_row);
+        clampScroll(self);
+        self.invalidate();
+    }
+}
+
+pub fn onWheel(self: *App, lines_delta: f32) void {
+    self.nav.scroll -= lines_delta * row_h;
+    clampScroll(self);
+    self.invalidate();
+}
+
+pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
+    const pal = self.pal;
+    const w = self.nav.width;
+    const t = top();
+    const b = bottom(self);
+    p.fill(.{ .left = 0, .top = t, .right = w, .bottom = b }, pal.toolbar);
+    p.vline(w - 0.5, t, b, pal.line);
+    p.rt.pushClip(.{ .left = 0, .top = t, .right = w - 1, .bottom = b });
+    defer p.rt.popClip();
+
+    const cur = self.nav.current(self.path.items);
+    var y = t + 4 - self.nav.scroll;
+    for (self.nav.nodes.items, 0..) |n, i| {
+        const h = nodeHeight(n);
+        defer y += h;
+        if (y + h < t or y > b) continue;
+        if (n.kind == .separator) {
+            p.hline(12, w - 12, y + h / 2, pal.line);
+            continue;
+        }
+        const row: d2d.RectF = .{ .left = 4, .top = y + 1, .right = w - 5, .bottom = y + h - 1 };
+        const is_cur = cur == i;
+        const hovered = (hit == .nav_row and hit.nav_row == i) or (hit == .nav_toggle and hit.nav_toggle == i);
+        if (is_cur) {
+            p.fillRound(row, App.corner, if (hovered) pal.sel_hover else pal.sel);
+        } else if (hovered) {
+            p.fillRound(row, App.corner, pal.hover);
+        }
+
+        const x0 = 6 + @as(f32, @floatFromInt(n.depth)) * indent;
+        if (canExpand(n)) {
+            const tr: d2d.RectF = .{ .left = x0, .top = y, .right = x0 + toggle_w, .bottom = y + h };
+            if (hit == .nav_toggle and hit.nav_toggle == i) p.fillRound(App.insetRect(tr, 3), App.corner, pal.press);
+            if (self.gfx.chevron) |f| {
+                // ChevronRight E76C / ChevronDown E70D（Segoe Fluent Icons / MDL2 Assets）
+                const g = [1]u16{if (n.expanded) 0xE70D else 0xE76C};
+                p.text(&g, f, tr, pal.text2);
+            } else {
+                p.text(if (n.expanded) L("▾") else L("▸"), self.gfx.text, tr, pal.text2);
+            }
+        }
+        const ix = x0 + toggle_w + 2;
+        const cy = y + h / 2;
+        switch (n.kind) {
+            .drive, .computer => App.drawDriveIcon(p, pal, ix, cy),
+            else => App.drawFolderIcon(p, pal, ix, cy),
+        }
+        p.text(n.label, self.gfx.text, .{ .left = ix + 24, .top = y, .right = w - 10, .bottom = y + h }, pal.text);
+    }
+}

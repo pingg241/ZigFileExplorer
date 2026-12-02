@@ -25,6 +25,7 @@ const fastcopy = @import("../platform/win/fastcopy.zig");
 const watcher_mod = @import("../platform/win/watcher.zig");
 const benchmode = @import("../benchmode.zig");
 const addressbar = @import("address.zig");
+const navpane = @import("navpane.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -34,10 +35,10 @@ const ntdll = std.os.windows.ntdll;
 const App = @This();
 
 // ---- 布局（DIP，1/96 英寸）
-const toolbar_h: f32 = 48;
+pub const toolbar_h: f32 = 48;
 const header_h: f32 = 32;
 const row_h: f32 = 28;
-const status_h: f32 = 28;
+pub const status_h: f32 = 28;
 const pad: f32 = 12;
 const icon_slot: f32 = 28;
 const col_date_w: f32 = 160;
@@ -90,6 +91,11 @@ pub const Hit = union(enum) {
     crumb: u16,
     crumb_chev: u16,
     crumb_overflow,
+    /// 导航窗格：节点 / 节点前的展开箭头 / 空白处 / 右边缘（拖动调整宽度）
+    nav_row: u32,
+    nav_toggle: u32,
+    nav_blank,
+    splitter,
     header: Column,
     row: u32,
     scrollbar,
@@ -151,6 +157,8 @@ edit_kind: EditKind = .rename,
 crumbs: std.ArrayList(addressbar.Crumb) = .empty,
 /// 正在显示子文件夹菜单的那一段（菜单弹出期间保持高亮）
 menu_crumb: ?u16 = null,
+/// 左侧导航窗格（见 navpane.zig）
+nav: navpane.Pane = .{},
 /// 正在后台进行的永久删除。
 del_job: ?*DeleteJob = null,
 /// `--bench startup`：第一帧和第一次完整列出文件夹后记录时间并退出
@@ -189,6 +197,7 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.* = .{ .gpa = gpa, .pal = theme.current() };
     self.gfx = try Gfx.init();
     errdefer self.gfx.deinit();
+    try self.nav.init(gpa);
 
     const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null) orelse return error.NoModule);
     const class_name = L("ZigFileExplorer");
@@ -593,8 +602,13 @@ fn contentRight(self: *const App) f32 {
     return self.width - scroll_area_w;
 }
 
+/// 文件列表区域的左边（导航窗格的右边）。
+fn listLeft(self: *const App) f32 {
+    return self.nav.width;
+}
+
 fn nameRight(self: *const App) f32 {
-    return @max(pad + icon_slot + 40, self.contentRight() - col_size_w - col_date_w);
+    return @max(self.listLeft() + pad + icon_slot + 40, self.contentRight() - col_size_w - col_date_w);
 }
 
 pub fn addressRect(self: *const App) d2d.RectF {
@@ -654,6 +668,11 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
         const a = self.addressRect();
         if (x >= a.left and x < a.right and y >= a.top and y < a.bottom) return addressbar.hitTest(self, x);
         return .none;
+    }
+    if (y < self.height - status_h) {
+        const nw = self.nav.width;
+        if (x >= nw - navpane.grip and x < nw + navpane.grip) return .splitter;
+        if (x < nw) return navpane.hitTest(self, x, y);
     }
     if (y < listTop()) {
         const nr = self.nameRight();
@@ -858,6 +877,13 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
         self.dragThumbTo(y - grab);
         return;
     }
+    if (self.nav.drag) |grab| {
+        // 文件列表至少留 320 DIP
+        const max = @max(navpane.min_w, @min(navpane.max_w, self.width - 320));
+        self.nav.width = std.math.clamp(x - grab, navpane.min_w, max);
+        self.invalidate();
+        return;
+    }
     // 只有悬停目标变化时才重绘，鼠标在同一行里移动不产生任何绘制
     const hit = self.hitTest(x, y);
     if (!std.meta.eql(hit, self.last_hit)) {
@@ -915,6 +941,12 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
             }
         },
         .address, .crumb, .crumb_chev, .crumb_overflow => addressbar.onMouseDown(self, hit),
+        .nav_row, .nav_toggle => navpane.onMouseDown(self, hit),
+        .splitter => {
+            self.nav.drag = x - self.nav.width;
+            _ = win32.SetCapture(self.hwnd);
+        },
+        .nav_blank => {},
         .none => {},
     }
     self.invalidate();
@@ -936,6 +968,7 @@ fn onMouseUp(self: *App, x: f32, y: f32) void {
     defer {
         self.pressed = null;
         self.drag_grab = null;
+        self.nav.drag = null;
         _ = win32.ReleaseCapture();
         self.invalidate();
     }
@@ -949,6 +982,9 @@ fn onWheel(self: *App, delta: i16) void {
     self.endRename(true); // 编辑框不跟着滚动，和资源管理器一样先提交
     var lines: u32 = 3;
     _ = win32.SystemParametersInfoW(win32.SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    if (self.mouse_in and self.mouse_x < self.nav.width and self.mouse_y > toolbar_h) {
+        return navpane.onWheel(self, @as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA * @as(f32, @floatFromInt(lines)));
+    }
     self.scroll_target -= @as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA * @as(f32, @floatFromInt(lines)) * row_h;
     self.clampScroll();
     self.startScrollAnimation();
@@ -1448,7 +1484,7 @@ fn beginRename(self: *App) void {
     self.edit_name.clearRetainingCapacity();
     self.edit_name.appendSlice(self.gpa, name) catch return;
     const y = listTop() + @as(f32, @floatFromInt(row)) * row_h - self.scroll;
-    const r: d2d.RectF = .{ .left = pad + icon_slot - 6, .top = y + 2, .right = self.nameRight() - 8, .bottom = y + row_h - 2 };
+    const r: d2d.RectF = .{ .left = self.listLeft() + pad + icon_slot - 6, .top = y + 2, .right = self.nameRight() - 8, .bottom = y + row_h - 2 };
     const edit = self.createEdit(name, r, 255, true) orelse return;
     self.edit_kind = .rename;
     // 文件默认只选中主名，不选扩展名（资源管理器的习惯）
@@ -1607,6 +1643,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             if (self.gfx.rt) |rt| rt.resize(.{ .width = w_px, .height = h_px }) catch self.gfx.discardTarget();
             if (self.edit_kind == .address) self.endRename(false); // 输入框不跟着窗口变宽，放弃输入
             self.clampScroll();
+            navpane.clampScroll(self);
             self.invalidate();
             return 0;
         },
@@ -1701,6 +1738,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
                 },
                 // 双击按钮 = 连按两次（快速后退两级）
                 .button => |b| self.pressButton(b) catch |e| self.report(e),
+                .nav_row => navpane.onDoubleClick(self, hit),
+                .nav_toggle => navpane.onMouseDown(self, hit),
                 else => {},
             }
             return 0;
@@ -1729,6 +1768,12 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         loader_mod.WM_SCAN_DONE => {
             self.onScanDone(@ptrFromInt(@as(usize, @bitCast(lp))));
             return 0;
+        },
+        win32.WM_SETCURSOR => {
+            if (win32.loword(lp) == win32.HTCLIENT and (self.nav.drag != null or self.currentHit() == .splitter)) {
+                _ = win32.SetCursor(win32.LoadCursorW(null, win32.IDC_SIZEWE));
+                return 1;
+            }
         },
         win32.WM_DESTROY => {
             self.stopWatcher();
@@ -1912,6 +1957,7 @@ fn paint(self: *App) void {
     rt.clear(pal.content);
 
     self.paintToolbar(p, hit);
+    navpane.paint(self, p, hit);
     self.paintHeader(p, hit);
     self.paintRows(p, hit);
     self.paintScrollbar(p, hit);
@@ -1984,15 +2030,16 @@ fn paintHeader(self: *App, p: Painter, hit: Hit) void {
     const bottom = top + header_h;
     const nr = self.nameRight();
     const cr = self.contentRight();
+    const lx = self.listLeft();
     const cols = [_]struct { c: Column, key: entries.SortKey, left: f32, right: f32, label: []const u16, right_align: bool }{
-        .{ .c = .name, .key = .name, .left = 4, .right = nr, .label = L("名称"), .right_align = false },
+        .{ .c = .name, .key = .name, .left = lx + 4, .right = nr, .label = L("名称"), .right_align = false },
         .{ .c = .modified, .key = .modified, .left = nr, .right = nr + col_date_w, .label = L("修改日期"), .right_align = false },
         .{ .c = .size, .key = .size, .left = nr + col_date_w, .right = cr, .label = L("大小"), .right_align = true },
     };
     for (cols, 0..) |col, i| {
         const cell: d2d.RectF = .{ .left = col.left, .top = top + 2, .right = col.right - 2, .bottom = bottom - 2 };
         if (hit == .header and hit.header == col.c) p.fillRound(cell, corner, pal.hover);
-        const text_l = if (i == 0) pad + icon_slot else col.left + pad;
+        const text_l = if (i == 0) lx + pad + icon_slot else col.left + pad;
         const tr: d2d.RectF = .{ .left = text_l, .top = top, .right = col.right - pad, .bottom = bottom };
         p.text(col.label, if (col.right_align) self.gfx.text_right else self.gfx.text, tr, pal.text2);
         // 排序指示：和 Win11 资源管理器一样，小箭头在列标题顶部居中
@@ -2008,7 +2055,7 @@ fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         // 列分隔线：短竖线，不贯穿整个标题
         if (i > 0) p.vline(col.left - 0.5, top + 8, bottom - 8, pal.line);
     }
-    p.hline(0, self.width, bottom - 0.5, pal.line);
+    p.hline(lx, self.width, bottom - 0.5, pal.line);
 }
 
 fn paintRows(self: *App, p: Painter, hit: Hit) void {
@@ -2018,8 +2065,9 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
     const nr = self.nameRight();
     const cr = self.contentRight();
     const n = self.rowCount();
+    const lx = self.listLeft();
 
-    p.rt.pushClip(.{ .left = 0, .top = top, .right = self.width, .bottom = top + view_h });
+    p.rt.pushClip(.{ .left = lx, .top = top, .right = self.width, .bottom = top + view_h });
     defer p.rt.popClip();
 
     if (n == 0) {
@@ -2029,7 +2077,7 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
             .ok => L("此文件夹为空"),
             .idle => null,
         };
-        if (msg) |m| p.text(m, self.gfx.hint, .{ .left = 0, .top = top, .right = self.width, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
+        if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = self.width, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
         return;
     }
 
@@ -2054,14 +2102,14 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
         const hovered = hit == .row and hit.row == row;
 
         // ---- 背景：圆角高亮，选中时左侧一条强调色竖条（Win11 列表样式）；窗口失焦时变灰
-        const bg: d2d.RectF = .{ .left = 4, .top = y + 1, .right = cr - 2, .bottom = y + row_h - 1 };
+        const bg: d2d.RectF = .{ .left = lx + 4, .top = y + 1, .right = cr - 2, .bottom = y + row_h - 1 };
         if (selected) {
             const c = if (!self.focused) pal.sel_inactive else if (hovered) pal.sel_hover else pal.sel;
             p.fillRound(bg, corner, c);
             // 强调色竖条只画在焦点行上：多选时不至于满屏竖条
             if (self.focused and is_focus) {
                 const my = y + row_h / 2;
-                p.fillRound(.{ .left = 4, .top = my - 8, .right = 7, .bottom = my + 8 }, 1.5, pal.accent);
+                p.fillRound(.{ .left = lx + 4, .top = my - 8, .right = lx + 7, .bottom = my + 8 }, 1.5, pal.accent);
             }
         } else if (hovered) {
             p.fillRound(bg, corner, pal.hover);
@@ -2070,7 +2118,7 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
         if (is_focus and !selected and self.focused) p.strokeRound(insetRect(bg, 0.5), corner, pal.text3, 1);
 
         // ---- 图标：矢量绘制，不调用 SHGetFileInfo / 系统图像列表（见 ARCHITECTURE.md）
-        const ix = pad;
+        const ix = lx + pad;
         const iy = y + row_h / 2;
         if (drives_view) {
             drawDriveIcon(p, pal, ix, iy);
@@ -2089,7 +2137,7 @@ fn paintRows(self: *App, p: Painter, hit: Hit) void {
 
         // ---- 文字
         const text_color = if (a.HIDDEN) pal.text3 else pal.text;
-        p.text(name, self.gfx.text, .{ .left = pad + icon_slot, .top = y, .right = nr - 8, .bottom = y + row_h }, text_color);
+        p.text(name, self.gfx.text, .{ .left = lx + pad + icon_slot, .top = y, .right = nr - 8, .bottom = y + row_h }, text_color);
         if (mtimes[idx] != 0) {
             if (localDateTime(mtimes[idx])) |dt| {
                 p.text(core.format.dateTime(&tbuf, dt), self.gfx.text, .{ .left = nr + pad, .top = y, .right = nr + col_date_w - 8, .bottom = y + row_h }, pal.text2);
@@ -2127,7 +2175,7 @@ pub fn insetRect(r: d2d.RectF, d: f32) d2d.RectF {
 }
 
 /// 文件夹：后片 + 标签 + 前片两色，接近 Win11 的文件夹造型。16×14 DIP。
-fn drawFolderIcon(p: Painter, pal: *const theme.Palette, x: f32, cy: f32) void {
+pub fn drawFolderIcon(p: Painter, pal: *const theme.Palette, x: f32, cy: f32) void {
     p.fillRound(.{ .left = x, .top = cy - 7, .right = x + 7, .bottom = cy - 3 }, 1.5, pal.folder_back);
     p.fillRound(.{ .left = x, .top = cy - 5, .right = x + 16, .bottom = cy + 6 }, 1.5, pal.folder_back);
     p.fillRound(.{ .left = x, .top = cy - 3, .right = x + 16, .bottom = cy + 6 }, 1.5, pal.folder);
@@ -2142,7 +2190,7 @@ fn drawFileIcon(p: Painter, pal: *const theme.Palette, x: f32, cy: f32, band: ?d
 }
 
 /// 驱动器：圆角机身 + 一条指示灯。
-fn drawDriveIcon(p: Painter, pal: *const theme.Palette, x: f32, cy: f32) void {
+pub fn drawDriveIcon(p: Painter, pal: *const theme.Palette, x: f32, cy: f32) void {
     p.fillRound(.{ .left = x, .top = cy - 4, .right = x + 16, .bottom = cy + 5 }, 2, pal.drive);
     p.fillRound(.{ .left = x + 3, .top = cy + 0.5, .right = x + 8, .bottom = cy + 2 }, 0.75, pal.accent);
 }

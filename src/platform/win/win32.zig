@@ -495,3 +495,29 @@ pub const SHACF_FILESYSTEM = 0x00000001;
 pub extern "shlwapi" fn SHAutoComplete(HWND, u32) callconv(.winapi) i32;
 pub const MF_CHECKED = 0x0008;
 pub const FILE_ATTRIBUTE_DIRECTORY = 0x10;
+
+// ---- 导航窗格
+pub const IDC_SIZEWE: usize = 32644;
+pub const DRIVE_REMOVABLE = 2;
+pub const DRIVE_FIXED = 3;
+pub const DRIVE_REMOTE = 4;
+pub const DRIVE_CDROM = 5;
+pub extern "kernel32" fn GetDriveTypeW([*:0]const u16) callconv(.winapi) u32;
+pub extern "kernel32" fn GetVolumeInformationW(
+    root: [*:0]const u16,
+    name: ?[*]u16,
+    name_len: u32,
+    serial: ?*u32,
+    max_component: ?*u32,
+    fs_flags: ?*u32,
+    fs_name: ?[*]u16,
+    fs_name_len: u32,
+) callconv(.winapi) BOOL;
+pub extern "shell32" fn SHGetKnownFolderPath(*const windows.GUID, u32, ?windows.HANDLE, *?[*:0]u16) callconv(.winapi) HRESULT;
+/// knownfolders.h
+pub const FOLDERID_Desktop: windows.GUID = .{ .Data1 = 0xb4bfcc3a, .Data2 = 0xdb2c, .Data3 = 0x424c, .Data4 = .{ 0xb0, 0x29, 0x7f, 0xe9, 0x9a, 0x87, 0xc6, 0x41 } };
+pub const FOLDERID_Downloads: windows.GUID = .{ .Data1 = 0x374de290, .Data2 = 0x123f, .Data3 = 0x4565, .Data4 = .{ 0x91, 0x64, 0x39, 0xc4, 0x92, 0x5e, 0x46, 0x7b } };
+pub const FOLDERID_Documents: windows.GUID = .{ .Data1 = 0xfdd39ad0, .Data2 = 0x238f, .Data3 = 0x46af, .Data4 = .{ 0xad, 0xb4, 0x6c, 0x85, 0x48, 0x03, 0x69, 0xc7 } };
+pub const FOLDERID_Pictures: windows.GUID = .{ .Data1 = 0x33e28130, .Data2 = 0x4e1e, .Data3 = 0x4676, .Data4 = .{ 0x83, 0x5a, 0x98, 0x39, 0x5c, 0x3b, 0xc3, 0xbb } };
+pub const FOLDERID_Music: windows.GUID = .{ .Data1 = 0x4bd8d571, .Data2 = 0x6d19, .Data3 = 0x48d3, .Data4 = .{ 0xbe, 0x97, 0x42, 0x22, 0x20, 0x08, 0x0e, 0x43 } };
+pub const FOLDERID_Videos: windows.GUID = .{ .Data1 = 0x18989b1d, .Data2 = 0x99b5, .Data3 = 0x455b, .Data4 = .{ 0x84, 0x1c, 0xab, 0x7c, 0x74, 0xe4, 0xdd, 0xfc } };
