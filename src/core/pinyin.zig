@@ -41,6 +41,28 @@ fn primaryIndex(c: u16) ?usize {
     return null;
 }
 
+/// 每个汉字所有读音的首字母（bit 0 = A … bit 25 = Z），bit 31 = 除了主读音还有别的读音。
+/// 编译期从表里算好（约 104 KiB）：匹配时绝大多数字连首字母都对不上，查这张表就能跳过，不用找读音。
+const masks: [n_primary]u32 = blk: {
+    @setEvalBranchQuota(10_000_000);
+    var m: [n_primary]u32 = @splat(0);
+    for (0..n_primary) |i| {
+        const id = std.mem.readInt(u16, data[primary_off + i * 2 ..][0..2], .little);
+        if (id != 0) m[i] = letterBit(syllable(id)[0]);
+    }
+    for (0..n_extras) |e| {
+        const cp = std.mem.readInt(u16, data[extras_off + e * 4 ..][0..2], .little);
+        const id = std.mem.readInt(u16, data[extras_off + e * 4 + 2 ..][0..2], .little);
+        const i = primaryIndex(cp).?;
+        m[i] |= letterBit(syllable(id)[0]) | (1 << 31);
+    }
+    break :blk m;
+};
+
+fn letterBit(c: u8) u32 {
+    return @as(u32, 1) << @intCast(c - 'A');
+}
+
 pub fn isHan(c: u16) bool {
     return primaryIndex(c) != null;
 }
@@ -48,10 +70,15 @@ pub fn isHan(c: u16) bool {
 /// `c` 的所有读音（音节编号），不是汉字或表里没有返回空。
 pub fn readings(c: u16, out: *[8]u16) []const u16 {
     const pi = primaryIndex(c) orelse return out[0..0];
+    return readingsAt(pi, c, out);
+}
+
+fn readingsAt(pi: usize, c: u16, out: *[8]u16) []const u16 {
     const first = std.mem.readInt(u16, data[primary_off + pi * 2 ..][0..2], .little);
     if (first == 0) return out[0..0];
     out[0] = first;
     var n: usize = 1;
+    if (masks[pi] & (1 << 31) == 0) return out[0..1];
     // 其余读音：按码位排好序，二分找到第一条
     var lo: usize = 0;
     var hi: usize = n_extras;
@@ -85,7 +112,23 @@ pub fn contains(name: []align(1) const u16, q: []const u16) bool {
     var rbuf: [8]u16 = undefined;
     for (name) |ch| {
         const c = search.fold(ch);
-        const rs = readings(ch, &rbuf);
+        // 先用首字母表筛：每个活着的位置要么字面对上，要么下一个查询字母是这个字某个读音的首字母
+        const pi = primaryIndex(ch);
+        const m: u32 = if (pi) |i| masks[i] else 0;
+        var live = false;
+        var probe = states;
+        while (probe != 0) : (probe &= probe - 1) {
+            const qc = q[@ctz(probe)];
+            if (qc == c or (qc >= 'A' and qc <= 'Z' and m & letterBit(@intCast(qc)) != 0)) {
+                live = true;
+                break;
+            }
+        }
+        if (!live) {
+            states = 1;
+            continue;
+        }
+        const rs = if (pi) |i| readingsAt(i, ch, &rbuf) else rbuf[0..0];
         var next: u64 = 1; // 下一个字也可以是开头
         var bits = states;
         while (bits != 0) : (bits &= bits - 1) {
