@@ -1,0 +1,185 @@
+//! 图标视图（中等 / 大 / 超大图标），和资源管理器的 Ctrl+Shift+3 / 2 / 1 对应。
+//!
+//! 同一份条目列表，只是排成网格：每格一个图标或缩略图，下面最多两行文件名。
+//! 图标和缩略图来自第二个 icons.Cache（像素尺寸跟着视图走）：
+//!   * 有缩略图处理程序的类型（图片、视频、PDF……）用 IShellItemImageFactory 只取缩略图；
+//!     同一扩展名接连几个都取不到（比如 .txt）就不再为它取，直接画图标；
+//!   * 其余用系统超大 / 巨型图标（按扩展名缓存，和详细信息视图一样）。
+//! 都还没取到时先画小号的矢量占位。
+
+const std = @import("std");
+const core = @import("core");
+const d2d = @import("../platform/win/d2d.zig");
+const App = @import("App.zig");
+const theme = @import("theme.zig");
+
+pub const View = enum(u8) {
+    details,
+    medium,
+    large,
+    xlarge,
+
+    pub fn label(v: View) []const u8 {
+        return switch (v) {
+            .details => "详细信息",
+            .medium => "中等图标",
+            .large => "大图标",
+            .xlarge => "超大图标",
+        };
+    }
+};
+
+pub const Cell = struct { w: f32, h: f32, icon: f32 };
+
+const top_pad: f32 = 6;
+const text_gap: f32 = 4;
+const text_h: f32 = 34;
+const side: f32 = 12;
+
+pub fn cell(v: View) Cell {
+    const icon: f32, const w: f32 = switch (v) {
+        .details, .medium => .{ 48, 100 },
+        .large => .{ 96, 136 },
+        .xlarge => .{ 256, 284 },
+    };
+    return .{ .w = w, .h = top_pad + icon + text_gap + text_h + 6, .icon = icon };
+}
+
+pub fn isGrid(self: *const App) bool {
+    return self.view != .details;
+}
+
+fn left(self: *const App) f32 {
+    return self.listLeft() + side;
+}
+
+pub fn cols(self: *const App) u32 {
+    const c = cell(self.view);
+    const usable = self.contentRight() - left(self) - 4;
+    return @max(1, @as(u32, @intFromFloat(@max(0, @floor(usable / c.w)))));
+}
+
+/// 第 `row`（显示顺序）个格子的位置（已减去滚动）。
+pub fn cellRect(self: *const App, row: u32) d2d.RectF {
+    const c = cell(self.view);
+    const n = cols(self);
+    const x = left(self) + @as(f32, @floatFromInt(row % n)) * c.w;
+    const y = self.listTop() + @as(f32, @floatFromInt(row / n)) * c.h - self.scroll;
+    return .{ .left = x, .top = y, .right = x + c.w, .bottom = y + c.h };
+}
+
+/// 文件名那一块（重命名编辑框放在这里）。
+pub fn nameRect(self: *const App, row: u32) d2d.RectF {
+    const r = cellRect(self, row);
+    const c = cell(self.view);
+    const t = r.top + top_pad + c.icon + text_gap;
+    return .{ .left = r.left + 4, .top = t, .right = r.right - 4, .bottom = t + 22 };
+}
+
+pub fn hit(self: *const App, x: f32, y: f32) App.Hit {
+    const c = cell(self.view);
+    const n = cols(self);
+    const lx = x - left(self);
+    if (lx < 0) return .list_blank;
+    const col: u32 = @intFromFloat(@floor(lx / c.w));
+    if (col >= n) return .list_blank;
+    const line: u32 = @intFromFloat(@max(0, @floor((y - self.listTop() + self.scroll) / c.h)));
+    const row = line * n + col;
+    if (row >= self.list.order.items.len) return .list_blank;
+    // 格子之间的空白不算（和资源管理器一样，点空白处取消选择）
+    const r = cellRect(self, row);
+    if (x < r.left + 2 or x > r.right - 2 or y < r.top + 2 or y > r.bottom - 2) return .list_blank;
+    return .{ .row = row };
+}
+
+pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
+    const pal = self.pal;
+    const c = cell(self.view);
+    const n = cols(self);
+    const total: u32 = @intCast(self.list.order.items.len);
+    const first_line: u32 = @intFromFloat(@max(0, @floor(self.scroll / c.h)));
+    const lines: u32 = @intFromFloat(@ceil(self.listHeight() / c.h) + 1);
+    const first = first_line * n;
+    const last = @min(total, (first_line + lines) * n);
+    const attrs = self.list.items.items(.attrs);
+    const drives_view = self.path.items.len == 0;
+    var ebuf: [core.filetype.icon_ext_max]u16 = undefined;
+    const scale = self.dpi / 96.0;
+
+    var row = first;
+    while (row < last) : (row += 1) {
+        const idx = self.list.order.items[row];
+        const r = cellRect(self, row);
+        const a = attrs[idx];
+        const name = self.list.baseName(idx);
+        const selected = self.selected.isSet(idx);
+        const is_focus = self.focus == row;
+        const hovered = h == .row and h.row == row;
+
+        const bg = App.insetRect(r, 2);
+        if (selected) {
+            p.fillRound(bg, App.corner, if (!self.focused) pal.sel_inactive else if (hovered) pal.sel_hover else pal.sel);
+        } else if (hovered) {
+            p.fillRound(bg, App.corner, pal.hover);
+        }
+        if (is_focus and !selected and self.focused) p.strokeRound(App.insetRect(bg, 0.5), App.corner, pal.text3, 1);
+
+        // ---- 缩略图 / 图标
+        const ix = r.left + (c.w - c.icon) / 2;
+        const iy = r.top + top_pad;
+        const opacity: f32 = if (a.HIDDEN) 0.5 else 1;
+        var drawn = false;
+        if (!drives_view and !a.DIRECTORY and self.icons_big.thumbWorth(name)) {
+            const folder = self.list.folder(idx);
+            var dir_buf: [core.path.max_len]u16 = undefined;
+            if (dirOf(&dir_buf, self.path.items, folder)) |dir| {
+                drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, .{ .kind = .thumb, .id = name, .dir = dir }, ix, iy, opacity);
+            }
+        }
+        if (!drawn) drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, self.iconAsk(self.list.name(idx), name, a, drives_view, &ebuf), ix, iy, opacity);
+        if (!drawn) {
+            // 还没取到：在图标框中央画小号矢量占位
+            const cx = ix + c.icon / 2 - 8;
+            const cy = iy + c.icon / 2;
+            if (drives_view) App.drawDriveIcon(p, pal, cx, cy) else if (a.DIRECTORY) App.drawFolderIcon(p, pal, cx, cy) else App.drawFileIcon(p, pal, cx, cy, theme.kindColor(core.filetype.classify(name)));
+        }
+
+        // ---- 文件名：居中，最多两行，放不下末尾省略号
+        const t = iy + c.icon + text_gap;
+        p.text(name, self.gfx.grid_text, .{ .left = r.left + 4, .top = t, .right = r.right - 4, .bottom = t + text_h }, if (a.HIDDEN) pal.text3 else pal.text);
+    }
+}
+
+/// 条目所在的文件夹：当前文件夹，搜索结果再加上相对路径里的文件夹部分。
+fn dirOf(buf: []u16, base: []const u16, sub: []const u16) ?[]const u16 {
+    if (sub.len == 0) return base;
+    const sep: usize = if (base.len > 0 and base[base.len - 1] == '\\') 0 else 1;
+    const len = base.len + sep + sub.len;
+    if (len > buf.len) return null;
+    @memcpy(buf[0..base.len], base);
+    if (sep == 1) buf[base.len] = '\\';
+    @memcpy(buf[base.len + sep ..][0..sub.len], sub);
+    return buf[0..len];
+}
+
+/// 视图切换后：图标缓存换尺寸。
+pub fn onViewChanged(self: *App) void {
+    if (isGrid(self)) self.icons_big.setSize(cell(self.view).icon, self.dpi / 96.0);
+    self.ensureVisible();
+    self.invalidate();
+}
+
+pub fn setView(self: *App, v: View) void {
+    if (self.view == v) return;
+    self.endRename(true);
+    // 保持焦点项可见，滚动位置按新布局重算
+    self.view = v;
+    onViewChanged(self);
+}
+
+/// Ctrl+滚轮：详细信息 ↔ 中 ↔ 大 ↔ 超大。
+pub fn zoom(self: *App, bigger: bool) void {
+    const i: i32 = @backingInt(self.view);
+    const next = std.math.clamp(i + @as(i32, if (bigger) 1 else -1), 0, @backingInt(View.xlarge));
+    setView(self, std.enums.fromInt(View, next).?);
+}

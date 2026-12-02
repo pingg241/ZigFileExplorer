@@ -93,6 +93,6 @@ zfe 列表继续自绘（性能和外观都由自己掌控），但**系统已�
 2. **超大目录流式显示**：扫描线程每批结果先投递，界面边扫边显示。
 3. **全盘索引 / 秒搜**：NTFS 上用 `FSCTL_ENUM_USN_DATA` 遍历 MFT 建索引，`FSCTL_READ_USN_JOURNAL` 增量更新
    （需要管理员权限，需另行确认权限方案）。
-4. **图标**：已完成（后台按扩展名缓存）。下一步：缩略图（`IShellItemImageFactory`，同样放后台）、大图标视图。
+4. **图标与缩略图**：已完成。图标后台按扩展名缓存；图标视图的缩略图用 `IShellItemImageFactory::GetImage`（只取缩略图，同一扩展名接连 3 次取不到就改画按扩展名缓存的系统大图标），后台线程取、按字节数设上限。和每个文件都调用 GetImage 的对比见基准第 9 节。
 5. 地址栏编辑、多选、复制/移动/删除（文件操作考虑复用 `IFileOperation` 以获得系统一致的冲突处理和撤销）。
 6. 帧延迟：`HwndRenderTarget` 换成 DXGI flip-model 交换链 + `ID2D1DeviceContext`（待测量后决定）。

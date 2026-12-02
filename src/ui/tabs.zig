@@ -29,6 +29,7 @@ pub const State = struct {
     list: core.entries.List = .{},
     sort_key: core.entries.SortKey = .name,
     sort_dir: core.entries.Direction = .asc,
+    view: @import("grid.zig").View = .details,
     focus: ?u32 = null,
     anchor: ?u32 = null,
     selected: std.DynamicBitSetUnmanaged = .{},

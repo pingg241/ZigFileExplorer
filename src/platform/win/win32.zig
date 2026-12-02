@@ -584,3 +584,15 @@ pub extern "kernel32" fn GetLongPathNameW([*:0]const u16, [*]u16, u32) callconv(
 pub const WM_COMMAND = 0x0111;
 pub const EN_CHANGE = 0x0300;
 pub const VK_F3 = 0x72;
+/// wingdi.h 的 BITMAP（GetObjectW 填写）
+pub const BITMAP = extern struct {
+    bmType: i32 = 0,
+    bmWidth: i32 = 0,
+    bmHeight: i32 = 0,
+    bmWidthBytes: i32 = 0,
+    bmPlanes: u16 = 0,
+    bmBitsPixel: u16 = 0,
+    bmBits: ?*anyopaque = null,
+};
+pub extern "gdi32" fn GetObjectW(HGDIOBJ, i32, ?*anyopaque) callconv(.winapi) i32;
+pub extern "gdi32" fn GetDIBits(HDC, HBITMAP, u32, u32, ?*anyopaque, *BITMAPINFO, u32) callconv(.winapi) i32;

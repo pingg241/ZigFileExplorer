@@ -21,6 +21,7 @@ const core = @import("core");
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const com = @import("../platform/win/com.zig");
+const shell = @import("../platform/win/shell.zig");
 
 pub const WM_ICONS = win32.WM_APP + 6;
 
@@ -36,6 +37,8 @@ pub const Kind = enum(u8) {
     drive = 'v',
     /// Shell 解析名（例如“此电脑”的 ::{CLSID}），原样交给 SHGetFileInfo
     shell = 's',
+    /// 缩略图（IShellItemImageFactory，只要缩略图、不要图标）：id 是文件名，dir 是所在文件夹
+    thumb = 't',
 };
 
 pub const Ask = struct {
@@ -49,6 +52,12 @@ pub const Ask = struct {
 /// 序号表或像素表超过这个数就整体清空重来（每个像素图 16×16 时 1 KiB，32×32 时 4 KiB）。
 const max_images = 4096;
 const max_file_keys = 8192;
+/// 缩略图像素的总预算：超过就丢掉全部缩略图，用到时再取（256 px 的缩略图每张 256 KiB）
+const max_thumb_bytes = 192 * 1024 * 1024;
+/// 缩略图没有系统图像列表序号：从这里开始编号，和图标序号分开
+const thumb_base: i32 = 0x4000_0000;
+/// 同一扩展名连续这么多个文件都取不到缩略图（且从没取到过）就不再为它取
+const thumb_give_up = 3;
 
 pub const Request = struct {
     gen: u32,
@@ -59,6 +68,8 @@ pub const Request = struct {
     attrs: u32,
     use_attrs: bool,
     px: u32,
+    thumb: bool = false,
+    ext_hash: u64 = 0,
 };
 
 pub const Image = struct {
@@ -74,6 +85,8 @@ pub const Result = struct {
     index: i32,
     /// 这个序号第一次取到时才带像素
     image: ?Image,
+    thumb: bool = false,
+    ext_hash: u64 = 0,
 };
 
 /// 两个线程共享的部分（锁保护）。UI 线程关闭时把所有权交给工作线程，由它释放。
@@ -95,6 +108,8 @@ const Slot = union(enum) {
     index: i32,
 };
 
+const ThumbStat = struct { fails: u8 = 0, ok: bool = false };
+
 const Img = struct {
     w: u32,
     h: u32,
@@ -106,8 +121,13 @@ pub const Cache = struct {
     gpa: std.mem.Allocator,
     shared: ?*Shared = null,
     gen: u32 = 1,
-    /// 需要的图标像素尺寸（16 DIP × 缩放比例）
+    /// 画多大（DIP）：列表里 16，图标视图里 48 / 96 / 256
+    dip: f32 = 16,
+    /// 需要的图标像素尺寸（dip × 缩放比例）
     px: u32 = 16,
+    thumb_bytes: usize = 0,
+    /// 按扩展名记录缩略图取不取得到（键是小写扩展名的哈希）
+    thumb_stats: std.AutoHashMapUnmanaged(u64, ThumbStat) = .empty,
     keys: std.StringHashMapUnmanaged(Slot) = .empty,
     images: std.AutoHashMapUnmanaged(i32, Img) = .empty,
     file_keys: u32 = 0,
@@ -140,6 +160,7 @@ pub const Cache = struct {
         c.clear();
         c.keys.deinit(c.gpa);
         c.images.deinit(c.gpa);
+        c.thumb_stats.deinit(c.gpa);
         c.scratch.deinit(c.gpa);
     }
 
@@ -154,19 +175,33 @@ pub const Cache = struct {
         }
         c.images.clearRetainingCapacity();
         c.file_keys = 0;
+        c.thumb_bytes = 0;
         c.gen +%= 1;
     }
 
     /// DPI 变了：图标尺寸跟着变，全部重取。
     pub fn setScale(c: *Cache, scale: f32) void {
-        const px: u32 = @intFromFloat(@round(16 * scale));
+        c.setSize(c.dip, scale);
+    }
+
+    /// 换图标大小（DIP）和缩放比例；像素尺寸变了就全部重取。
+    pub fn setSize(c: *Cache, dip: f32, scale: f32) void {
+        c.dip = dip;
+        const px: u32 = @intFromFloat(@round(dip * scale));
         if (px == c.px) return;
         c.clear();
         c.px = px;
     }
 
-    /// 在 (x, cy) 处画一个 16 DIP 的图标；还没有就排队去取并返回 false（调用方画占位）。
-    pub fn draw(c: *Cache, rt: *d2d.HwndRenderTarget, target_gen: u32, scale: f32, ask: Ask, x: f32, cy: f32, opacity: f32) bool {
+    /// 这个文件名的扩展名值得取缩略图吗（同类文件接连取不到就不再试）。
+    pub fn thumbWorth(c: *const Cache, name: []const u16) bool {
+        const st = c.thumb_stats.get(extHash(name)) orelse return true;
+        return st.ok or st.fails < thumb_give_up;
+    }
+
+    /// 在左上角 (x, top) 的 dip×dip 方框里画图标（缩略图保持比例、水平居中、底边对齐）；
+    /// 还没有就排队去取并返回 false（调用方画占位）。
+    pub fn draw(c: *Cache, rt: *d2d.HwndRenderTarget, target_gen: u32, scale: f32, ask: Ask, x: f32, top_: f32, opacity: f32) bool {
         if (c.shared == null) return false;
         if (target_gen != c.target_gen) {
             c.releaseBitmaps();
@@ -187,11 +222,17 @@ pub const Cache = struct {
                 .pixelFormat = .{ .format = d2d.DXGI_FORMAT_B8G8R8A8_UNORM, .alphaMode = d2d.ALPHA_MODE_PREMULTIPLIED },
             }) catch return false;
         }
+        // 按像素原样大小画；放不下就等比缩小
+        var w = @as(f32, @floatFromInt(img.w)) / scale;
+        var h = @as(f32, @floatFromInt(img.h)) / scale;
+        const fit = @min(1, @min(c.dip / w, c.dip / h));
+        w *= fit;
+        h *= fit;
         // 对齐到设备像素：图标像素和屏幕像素一一对应时最清楚
-        const left = @round(x * scale) / scale;
-        const top = @round((cy - 8) * scale) / scale;
-        const exact = img.w == c.px;
-        rt.drawBitmap(img.bmp.?, .{ .left = left, .top = top, .right = left + 16, .bottom = top + 16 }, opacity, if (exact) d2d.BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR else d2d.BITMAP_INTERPOLATION_MODE_LINEAR);
+        const left = @round((x + (c.dip - w) / 2) * scale) / scale;
+        const top = @round((top_ + c.dip - h) * scale) / scale;
+        const exact = fit == 1 and @abs(w * scale - @as(f32, @floatFromInt(img.w))) < 0.01;
+        rt.drawBitmap(img.bmp.?, .{ .left = left, .top = top, .right = left + w, .bottom = top + h }, opacity, if (exact) d2d.BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR else d2d.BITMAP_INTERPOLATION_MODE_LINEAR);
         return true;
     }
 
@@ -207,7 +248,7 @@ pub const Cache = struct {
     fn makeKey(c: *Cache, ask: Ask) ![]const u8 {
         c.scratch.clearRetainingCapacity();
         try c.scratch.append(c.gpa, @intFromEnum(ask.kind));
-        if (ask.kind == .file) {
+        if (ask.kind == .file or ask.kind == .thumb) {
             try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(ask.dir));
             try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(&[_]u16{0}));
         }
@@ -217,7 +258,7 @@ pub const Cache = struct {
 
     fn request(c: *Cache, ask: Ask, key: []const u8) void {
         const sh = c.shared orelse return;
-        if (ask.kind == .file and c.file_keys >= max_file_keys) c.dropFileKeys();
+        if ((ask.kind == .file or ask.kind == .thumb) and c.file_keys >= max_file_keys) c.dropFileKeys();
         // 先把要分配的都分配好，失败时什么都不留下
         const map_key = c.gpa.dupe(u8, key) catch return;
         const req_key = c.gpa.dupe(u8, key) catch {
@@ -235,7 +276,7 @@ pub const Cache = struct {
             c.gpa.free(path);
             return;
         };
-        if (ask.kind == .file) c.file_keys += 1;
+        if (ask.kind == .file or ask.kind == .thumb) c.file_keys += 1;
         const req: Request = .{
             .gen = c.gen,
             .key = req_key,
@@ -244,10 +285,12 @@ pub const Cache = struct {
                 .ext => win32.FILE_ATTRIBUTE_NORMAL,
                 .folder => win32.FILE_ATTRIBUTE_DIRECTORY,
                 .file => ask.attrs,
-                .drive, .shell => 0,
+                .drive, .shell, .thumb => 0,
             },
             .use_attrs = ask.kind == .ext or ask.kind == .folder,
             .px = c.px,
+            .thumb = ask.kind == .thumb,
+            .ext_hash = if (ask.kind == .thumb) extHash(ask.id) else 0,
         };
         win32.AcquireSRWLockExclusive(&sh.lock);
         const ok = if (sh.queue.append(c.gpa, req)) true else |_| false;
@@ -267,7 +310,8 @@ pub const Cache = struct {
         defer doomed.deinit(c.gpa);
         var it = c.keys.iterator();
         while (it.next()) |e| {
-            if (e.key_ptr.*[0] == @intFromEnum(Kind.file) and e.value_ptr.* != .pending)
+            const k = e.key_ptr.*[0];
+            if ((k == @intFromEnum(Kind.file) or k == @intFromEnum(Kind.thumb)) and e.value_ptr.* != .pending)
                 doomed.append(c.gpa, e.key_ptr.*) catch break;
         }
         for (doomed.items) |k| {
@@ -275,6 +319,32 @@ pub const Cache = struct {
             c.gpa.free(k);
         }
         c.file_keys -|= @intCast(doomed.items.len);
+    }
+
+    /// 缩略图超出预算：全部丢掉（键和像素），用到时再取。
+    fn dropThumbs(c: *Cache) void {
+        var doomed: std.ArrayList([]const u8) = .empty;
+        defer doomed.deinit(c.gpa);
+        var it = c.keys.iterator();
+        while (it.next()) |e| {
+            if (e.key_ptr.*[0] == @intFromEnum(Kind.thumb) and e.value_ptr.* != .pending)
+                doomed.append(c.gpa, e.key_ptr.*) catch break;
+        }
+        for (doomed.items) |k| {
+            _ = c.keys.remove(k);
+            c.gpa.free(k);
+        }
+        c.file_keys -|= @intCast(doomed.items.len);
+        var idx: std.ArrayList(i32) = .empty;
+        defer idx.deinit(c.gpa);
+        var ii = c.images.iterator();
+        while (ii.next()) |e| if (e.key_ptr.* >= thumb_base) idx.append(c.gpa, e.key_ptr.*) catch break;
+        for (idx.items) |i| {
+            const img = c.images.fetchRemove(i).?.value;
+            if (img.bmp) |b| b.release();
+            c.gpa.free(img.pixels);
+        }
+        c.thumb_bytes = 0;
     }
 
     /// 收取工作线程的结果（WM_ICONS）。返回是否有新图标（需要重画）。
@@ -293,6 +363,17 @@ pub const Cache = struct {
             if (r.gen != c.gen) {
                 if (r.image) |img| c.gpa.free(img.pixels);
                 continue;
+            }
+            if (r.thumb) {
+                const gop = c.thumb_stats.getOrPut(c.gpa, r.ext_hash) catch null;
+                if (gop) |g| {
+                    if (!g.found_existing) g.value_ptr.* = .{};
+                    if (r.index >= 0) g.value_ptr.ok = true else g.value_ptr.fails +|= 1;
+                }
+                if (r.image) |img| {
+                    if (c.thumb_bytes + img.pixels.len > max_thumb_bytes) c.dropThumbs();
+                    c.thumb_bytes += img.pixels.len;
+                }
             }
             if (r.image) |img| {
                 if (c.images.count() >= max_images) {
@@ -320,6 +401,17 @@ pub const Cache = struct {
     }
 };
 
+/// 小写扩展名的哈希（没有扩展名时是空串的哈希）。
+pub fn extHash(name: []const u16) u64 {
+    var h = std.hash.Wyhash.init(0);
+    const ext = core.entries.extension(name);
+    for (ext) |ch| {
+        const lc: u16 = if (ch >= 'A' and ch <= 'Z') ch + 32 else ch;
+        h.update(std.mem.asBytes(&lc));
+    }
+    return h.final();
+}
+
 pub fn requestPath(gpa: std.mem.Allocator, ask: Ask) ![:0]u16 {
     const L = std.unicode.utf8ToUtf16LeStringLiteral;
     return switch (ask.kind) {
@@ -328,7 +420,7 @@ pub fn requestPath(gpa: std.mem.Allocator, ask: Ask) ![:0]u16 {
         .folder => std.mem.concatWithSentinel(gpa, u16, &.{L("folder")}, 0),
         .drive => std.mem.concatWithSentinel(gpa, u16, &.{ ask.id, L("\\") }, 0),
         .shell => std.mem.concatWithSentinel(gpa, u16, &.{ask.id}, 0),
-        .file => blk: {
+        .file, .thumb => blk: {
             const sep: []const u16 = if (ask.dir.len > 0 and ask.dir[ask.dir.len - 1] == '\\') &.{} else L("\\");
             break :blk std.mem.concatWithSentinel(gpa, u16, &.{ ask.dir, sep, ask.id }, 0);
         },
@@ -366,6 +458,7 @@ pub const Worker = struct {
     old: ?win32.HGDIOBJ = null,
     bits: ?[*]u8 = null,
     dib_size: [2]i32 = .{ 0, 0 },
+    thumb_seq: u32 = 0,
 
     pub fn deinit(w: *Worker) void {
         w.dropDib();
@@ -390,7 +483,7 @@ pub const Worker = struct {
         if (w.list) |l| com.release(l);
         w.list = null;
         w.list_px = px;
-        const candidates = [_]i32{ win32.SHIL_SMALL, win32.SHIL_LARGE, win32.SHIL_EXTRALARGE };
+        const candidates = [_]i32{ win32.SHIL_SMALL, win32.SHIL_LARGE, win32.SHIL_EXTRALARGE, win32.SHIL_JUMBO };
         for (candidates) |which| {
             var out: ?*anyopaque = null;
             if (win32.SHGetImageList(which, &win32.IID_IImageList, &out) < 0) continue;
@@ -399,7 +492,7 @@ pub const Worker = struct {
                 com.release(l);
                 continue;
             };
-            if (sz[0] >= px or which == win32.SHIL_EXTRALARGE) {
+            if (sz[0] >= px or which == win32.SHIL_JUMBO) {
                 w.list = l;
                 w.size = sz;
                 return;
@@ -462,8 +555,57 @@ pub const Worker = struct {
         return .{ .w = @intCast(w.size[0]), .h = @intCast(w.size[1]), .pixels = out };
     }
 
+    /// 缩略图：IShellItemImageFactory 只要缩略图（没有缩略图处理程序的类型直接失败，调用方改画图标）。
+    fn thumb(w: *Worker, req: Request) Result {
+        var res: Result = .{ .gen = req.gen, .key = req.key, .index = -1, .image = null, .thumb = true, .ext_hash = req.ext_hash };
+        const hbmp = shell.getImage(req.path.ptr, @intCast(req.px), shell.SIIGBF_THUMBNAILONLY) orelse return res;
+        defer _ = win32.DeleteObject(@ptrCast(hbmp));
+        res.image = w.bitmapPixels(hbmp) orelse return res;
+        w.thumb_seq +%= 1;
+        res.index = thumb_base + @as(i32, @intCast(w.thumb_seq & 0x3FFF_FFFF));
+        return res;
+    }
+
+    /// HBITMAP → 自上而下的预乘 BGRA。GetImage 给的 alpha 是不是预乘的文档没写，这里按内容判断：
+    /// 有颜色分量大于 alpha 的像素就一定不是预乘的，替它乘上；alpha 全为 0 说明根本没有 alpha，当作不透明。
+    fn bitmapPixels(w: *Worker, hbmp: win32.HBITMAP) ?Image {
+        var bm: win32.BITMAP = .{};
+        if (win32.GetObjectW(@ptrCast(hbmp), @sizeOf(win32.BITMAP), &bm) == 0) return null;
+        const bw = bm.bmWidth;
+        const bh: i32 = @intCast(@abs(bm.bmHeight));
+        if (bw <= 0 or bh <= 0 or bw > 4096 or bh > 4096) return null;
+        if (w.dc == null) w.dc = win32.CreateCompatibleDC(null);
+        const dc = w.dc orelse return null;
+        const n: usize = @intCast(bw * bh * 4);
+        const out = w.gpa.alloc(u8, n) catch return null;
+        var bmi: win32.BITMAPINFO = .{ .bmiHeader = .{ .biWidth = bw, .biHeight = -bh } };
+        if (win32.GetDIBits(dc, hbmp, 0, @intCast(bh), out.ptr, &bmi, win32.DIB_RGB_COLORS) == 0) {
+            w.gpa.free(out);
+            return null;
+        }
+        var any_alpha = false;
+        var straight = false;
+        var i: usize = 0;
+        while (i < n) : (i += 4) {
+            const a = out[i + 3];
+            if (a != 0) any_alpha = true;
+            if (out[i] > a or out[i + 1] > a or out[i + 2] > a) straight = true;
+        }
+        i = 0;
+        if (!any_alpha) {
+            while (i < n) : (i += 4) out[i + 3] = 255;
+        } else if (straight) {
+            while (i < n) : (i += 4) {
+                const a: u16 = out[i + 3];
+                inline for (0..3) |k| out[i + k] = @intCast((@as(u16, out[i + k]) * a + 127) / 255);
+            }
+        }
+        return .{ .w = @intCast(bw), .h = @intCast(bh), .pixels = out };
+    }
+
     pub fn handle(w: *Worker, req: Request) Result {
         defer w.gpa.free(req.path);
+        if (req.thumb) return w.thumb(req);
         var res: Result = .{ .gen = req.gen, .key = req.key, .index = -1, .image = null };
         if (req.gen != w.have_gen) {
             w.have.clearRetainingCapacity();

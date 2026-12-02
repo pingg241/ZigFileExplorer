@@ -353,3 +353,23 @@ comptime {
         std.debug.assert(@sizeOf(CMINVOKECOMMANDINFOEX) == 104);
     }
 }
+
+/// IShellItemImageFactory（shobjidl_core.h）。GetImage 是槽位 3，SIZE 按值传递。
+pub const IID_IShellItemImageFactory = guid("bcc18b79-ba16-442f-80c4-8a59c30c463b");
+pub const SIZE = extern struct { cx: i32, cy: i32 };
+pub const SIIGBF_RESIZETOFIT = 0x0;
+pub const SIIGBF_BIGGERSIZEOK = 0x1;
+pub const SIIGBF_ICONONLY = 0x4;
+pub const SIIGBF_THUMBNAILONLY = 0x8;
+pub const SIIGBF_INCACHEONLY = 0x10;
+
+/// 取文件的缩略图（或图标）。返回的 HBITMAP 由调用方 DeleteObject。
+pub fn getImage(path: [*:0]const u16, px: i32, flags: u32) ?win32.HBITMAP {
+    var obj: ?*anyopaque = null;
+    if (SHCreateItemFromParsingName(path, null, &IID_IShellItemImageFactory, &obj) < 0) return null;
+    const fac = obj orelse return null;
+    defer com.release(fac);
+    var hbmp: ?win32.HBITMAP = null;
+    const hr = com.call(fn (*anyopaque, SIZE, u32, *?win32.HBITMAP) callconv(.winapi) com.HRESULT, fac, 3, .{ SIZE{ .cx = px, .cy = px }, flags, &hbmp });
+    return if (hr < 0) null else hbmp;
+}

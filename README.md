@@ -36,6 +36,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 - **导航**：面包屑地址栏（可输入路径）、左侧导航树、标签页、后退 / 前进 / 上一级
 - **双栏**：两栏各自独立、都实时刷新，在一栏复制、切到另一栏粘贴
 - **搜索**：当前文件夹里递归搜文件名（多线程，不依赖索引），支持多个词、通配符、引号
+- **视图**：详细信息 / 中等图标 / 大图标 / 超大图标；图片、视频等在图标视图里显示缩略图（后台线程取，
+  只取屏幕上看得见的，按扩展名记住哪些类型没有缩略图，不再白取）
 - **系统图标**：后台按扩展名缓存
 - Windows 11 风格外观：跟随系统深色 / 浅色、圆角悬停与选中、细滚动条、平滑滚动；
   CI 每次都在真实 Windows 上跑端到端测试并截图（Actions 运行页的 screenshots 附件）
@@ -58,6 +60,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 | 搜索 | Ctrl+F / Ctrl+E / F3，Esc 退出搜索 |
 | 标签页 | Ctrl+T 新建，Ctrl+W 关闭，Ctrl+Tab 切换，中键在新标签页打开文件夹 |
 | 双栏 | Ctrl+\ 或工具栏按钮开关，Tab 或点击切换当前栏 |
+| 视图 | Ctrl+Shift+1 超大图标，Ctrl+Shift+2 大图标，Ctrl+Shift+3 中等图标，Ctrl+Shift+6 详细信息，Ctrl+滚轮缩放 |
 
 ## 目录结构
 
@@ -76,6 +79,6 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
   com.zig d2d.zig dwrite.zig win32.zig nt.zig
 src/ui/
   App.zig          窗口、输入、绘制
-  tabs.zig split.zig navpane.zig address.zig searchbox.zig icons.zig
+  tabs.zig split.zig grid.zig navpane.zig address.zig searchbox.zig icons.zig
   theme.zig loader.zig
 ```

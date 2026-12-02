@@ -77,6 +77,7 @@ pub fn main(init: std.process.Init) !void {
     try benchMove(gpa, base_z, scale);
     try benchIcons(gpa, scale);
     try benchSearch(gpa);
+    try benchThumbs(gpa, base_z, scale);
 }
 
 fn windowsBuild() u32 {
@@ -1320,5 +1321,168 @@ fn benchSearch(gpa: std.mem.Allocator) !void {
             try out.flush();
         }
     }
-    try out.print("\n两轮取好的一轮（目录缓存已热）。资源管理器在没有索引的位置搜索时走 Shell 命名空间，比这里最慢的一行还要慢；有索引的位置它查 Windows Search 数据库，zfe 计划用 MFT/USN 建自己的索引（第 4 阶段）。\n", .{});
+    try out.print("\n两轮取好的一轮（目录缓存已热）。资源管理器的搜索在有索引的位置查 Windows Search 数据库，没有索引时逐个文件夹枚举 Shell 命名空间（单个文件夹的枚举对比见第 1 节）；zfe 计划用 MFT/USN 建自己的索引（第 4 阶段）。\n", .{});
+}
+
+// ============================================================================ 9. 图标视图的缩略图
+
+/// 写一张 256×192 的 24 位 BMP（Windows 自带 BMP 缩略图处理程序）。
+fn writeBmp(parent: nt.HANDLE, name: []const u16, seed: usize) !void {
+    const w = 256;
+    const h = 192;
+    const stride = w * 3;
+    const size = 54 + stride * h;
+    var buf: [size]u8 = undefined;
+    @memset(buf[0..54], 0);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    std.mem.writeInt(u32, buf[2..6], size, .little);
+    std.mem.writeInt(u32, buf[10..14], 54, .little);
+    std.mem.writeInt(u32, buf[14..18], 40, .little);
+    std.mem.writeInt(i32, buf[18..22], w, .little);
+    std.mem.writeInt(i32, buf[22..26], h, .little);
+    std.mem.writeInt(u16, buf[26..28], 1, .little);
+    std.mem.writeInt(u16, buf[28..30], 24, .little);
+    for (0..h) |y| for (0..w) |x| {
+        const o = 54 + y * stride + x * 3;
+        buf[o] = @truncate(x +% seed * 37);
+        buf[o + 1] = @truncate(y +% seed * 11);
+        buf[o + 2] = @truncate((x ^ y) +% seed);
+    };
+    const hf = switch (nt.open(parent, name, .{ .SPECIFIC = .{ .FILE = .{ .WRITE_DATA = true } } }, .CREATE, .{ .non_dir = true }, .{ .NORMAL = true })) {
+        .ok => |hh| hh,
+        .err => return error.CreateFailed,
+    };
+    defer nt.close(hf);
+    var written: u32 = 0;
+    _ = win32.WriteFile(hf, &buf, buf.len, &written, null);
+}
+
+const ThumbFn = *const fn (gpa: std.mem.Allocator, files: []const IconFile, px: u32) anyerror!usize;
+
+/// zfe（grid.zig + icons.zig 的做法）：只取缩略图（THUMBNAILONLY），同一扩展名接连 3 个取不到就不再试，
+/// 改用按扩展名缓存的系统大图标。和界面里的后台线程走同一段代码，包括转成预乘像素。
+fn thumbsZfe(gpa: std.mem.Allocator, files: []const IconFile, px: u32) !usize {
+    var w: icons.Worker = .{ .gpa = gpa };
+    defer w.deinit();
+    const Stat = struct { fails: u8 = 0, ok: bool = false };
+    var stats: std.AutoHashMapUnmanaged(u64, Stat) = .empty;
+    defer stats.deinit(gpa);
+    var ext_seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = ext_seen.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        ext_seen.deinit(gpa);
+    }
+    var calls: usize = 0;
+    var ebuf: [core.filetype.icon_ext_max]u16 = undefined;
+    for (files) |f| {
+        const dir = f.path[0 .. f.path.len - f.name.len - 1];
+        const eh = icons.extHash(f.name);
+        const st = (try stats.getOrPut(gpa, eh));
+        if (!st.found_existing) st.value_ptr.* = .{};
+        if (st.value_ptr.ok or st.value_ptr.fails < 3) {
+            calls += 1;
+            var req = try iconReq(gpa, "t", .{ .kind = .thumb, .id = f.name, .dir = dir }, false, 0);
+            req.px = px;
+            req.thumb = true;
+            req.ext_hash = eh;
+            const r = w.handle(req);
+            defer freeResult(gpa, r);
+            if (r.index >= 0) {
+                st.value_ptr.ok = true;
+                continue;
+            }
+            st.value_ptr.fails +|= 1;
+        }
+        // 没有缩略图：按扩展名的系统大图标，每个扩展名只取一次
+        const ext = switch (core.filetype.iconKey(&ebuf, f.name)) {
+            .ext => |e| e,
+            .per_file => f.name,
+        };
+        const key = std.mem.sliceAsBytes(ext);
+        if (ext_seen.contains(key)) continue;
+        try ext_seen.put(gpa, try gpa.dupe(u8, key), {});
+        calls += 1;
+        var req = try iconReq(gpa, key, .{ .kind = .ext, .id = ext }, true, win32.FILE_ATTRIBUTE_NORMAL);
+        req.px = px;
+        freeResult(gpa, w.handle(req));
+    }
+    return calls;
+}
+
+/// 资源管理器大图标视图的做法：每个文件 IShellItemImageFactory::GetImage（有缩略图给缩略图，没有给图标）。
+/// 只取到 HBITMAP 为止，没转像素。
+fn thumbsPerFile(gpa: std.mem.Allocator, files: []const IconFile, px: u32) !usize {
+    _ = gpa;
+    for (files) |f| {
+        if (shell.getImage(f.path.ptr, @intCast(px), shell.SIIGBF_RESIZETOFIT)) |b| _ = win32.DeleteObject(@ptrCast(b));
+    }
+    return files.len;
+}
+
+fn benchThumbs(gpa: std.mem.Allocator, base: [:0]const u16, scale: u32) !void {
+    var dir: PathBuf = .{};
+    _ = dir.set(base);
+    dir.push(L("thumbs"));
+    const n_img: usize = 150 * scale;
+    const n_other: usize = 850 * scale;
+    {
+        var ntb: [4200]u16 = undefined;
+        const h = try ntCreateDir(null, toNt(&ntb, dir.slice()));
+        defer nt.close(h);
+        var nb: [32]u16 = undefined;
+        for (0..n_img) |k| try writeBmp(h, asciiName(&nb, "photo{d:0>5}.bmp", .{k}), k);
+        const exts = [_][]const u8{ "txt", "log", "dat", "json", "md" };
+        for (0..n_other) |k| {
+            const name = switch (k % exts.len) {
+                inline 0...exts.len - 1 => |i| asciiName(&nb, "doc{d:0>5}." ++ exts[i], .{k}),
+                else => unreachable,
+            };
+            try ntCreateFile(h, name, false);
+        }
+    }
+
+    var list: core.entries.List = .{};
+    defer list.deinit(gpa);
+    try enumNt(gpa, dir.z(), &list);
+    try list.sort(gpa, .name, .asc);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var files: std.ArrayList(IconFile) = .empty;
+    for (list.order.items) |i| {
+        const name = list.name(i);
+        const path = try std.mem.concatWithSentinel(arena, u16, &.{ dir.slice(), L("\\"), name }, 0);
+        try files.append(arena, .{ .path = path, .name = path[path.len - name.len ..], .attrs = win32.FILE_ATTRIBUTE_NORMAL });
+    }
+    // 打乱顺序：图片和文本交错（真实文件夹里扩展名是混着的）
+    var prng: std.Random.DefaultPrng = .init(42);
+    prng.random().shuffle(IconFile, files.items);
+
+    const px: u32 = 96;
+    // 先整体取一遍：让系统缩略图缓存（thumbcache）里都有，下面比的是“缓存已热”的情况
+    _ = thumbsPerFile(gpa, files.items, px) catch {};
+
+    const methods = [_]struct { label: []const u8, f: ThumbFn }{
+        .{ .label = "**只取缩略图，取不到的扩展名改用按扩展名缓存的图标（zfe 采用）**", .f = thumbsZfe },
+        .{ .label = "每个文件 IShellItemImageFactory::GetImage（资源管理器大图标视图）", .f = thumbsPerFile },
+    };
+    try out.print("\n### 9. 大图标视图取一整个文件夹的缩略图（{d} 张 BMP + {d} 个文本类文件，96 px）\n\n", .{ n_img, n_other });
+    try out.print("| 做法 | 总耗时 | 每个文件 | Shell 调用次数 | 相对 zfe |\n|---|---:|---:|---:|---:|\n", .{});
+    try out.flush();
+    var zfe_ms: f64 = 0;
+    for (methods, 0..) |m, mi| {
+        var best: f64 = std.math.inf(f64);
+        var calls: usize = 0;
+        for (0..2) |_| {
+            const t0 = qpc();
+            calls = try m.f(gpa, files.items, px);
+            best = @min(best, msSince(t0));
+        }
+        if (mi == 0) zfe_ms = best;
+        try out.print("| {s} | {d:.1} ms | {d:.1} µs | {d} | {d:.2}× |\n", .{ m.label, best, best * 1000 / @as(f64, @floatFromInt(files.items.len)), calls, best / zfe_ms });
+        try out.flush();
+    }
+    try out.print("\n系统缩略图缓存已热，两轮取好的一轮。zfe 的数字包含把位图转成 Direct2D 用的预乘像素；对照组只取到 HBITMAP。界面里只为屏幕上看得见的格子取，这里是整个文件夹。\n", .{});
 }

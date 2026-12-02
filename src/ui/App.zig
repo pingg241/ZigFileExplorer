@@ -30,6 +30,7 @@ const tabs_mod = @import("tabs.zig");
 const icons_mod = @import("icons.zig");
 const searchbox = @import("searchbox.zig");
 const split_mod = @import("split.zig");
+const grid = @import("grid.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -137,6 +138,8 @@ gfx: Gfx = undefined,
 loader: *loader_mod.Loader = undefined,
 /// 系统图标缓存（后台线程取图标）
 icons: icons_mod.Cache = .{ .gpa = undefined },
+/// 图标视图用的大图标和缩略图（独立的缓存和后台线程，尺寸跟着视图变）
+icons_big: icons_mod.Cache = .{ .gpa = undefined },
 pal: *const theme.Palette = &theme.light,
 
 /// 当前目录（规范化 Win32 路径）。空 = “此电脑”（驱动器列表）。
@@ -147,6 +150,8 @@ forward: std.ArrayList([]u16) = .empty,
 list: entries.List = .{},
 sort_key: entries.SortKey = .name,
 sort_dir: entries.Direction = .asc,
+/// 详细信息 / 中等 / 大 / 超大图标（见 grid.zig）
+view: grid.View = .details,
 /// 键盘焦点所在的“显示行”。
 focus: ?u32 = null,
 /// Shift 范围选择的起点（显示行）。
@@ -262,6 +267,8 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     if (self.dpi == 0) self.dpi = 96;
     self.icons.init(gpa, self.hwnd);
     self.icons.setScale(self.dpi / 96.0);
+    self.icons_big.init(gpa, self.hwnd);
+    self.icons_big.setSize(grid.cell(.medium).icon, self.dpi / 96.0);
     self.fitToWorkArea();
     self.syncClientSize();
     try self.navigate(start_path, .no_history);
@@ -646,20 +653,36 @@ fn rowCount(self: *const App) u32 {
     return @intCast(self.list.order.items.len);
 }
 
-fn listTop() f32 {
-    return chrome_h + header_h;
+pub fn listTop(self: *const App) f32 {
+    // 图标视图没有列标题（和资源管理器一样）
+    return if (self.view == .details) chrome_h + header_h else chrome_h;
 }
 
-fn listHeight(self: *const App) f32 {
-    return @max(0, self.height - listTop() - status_h);
+/// 一“行”有多高：详细信息视图是一行，图标视图是一排格子。
+fn lineH(self: *const App) f32 {
+    return if (self.view == .details) row_h else grid.cell(self.view).h;
 }
 
-fn contentRight(self: *const App) f32 {
+fn lineCount(self: *const App) u32 {
+    if (self.view == .details) return self.rowCount();
+    const n = grid.cols(self);
+    return (self.rowCount() + n - 1) / n;
+}
+
+fn lineOf(self: *const App, row: u32) u32 {
+    return if (self.view == .details) row else row / grid.cols(self);
+}
+
+pub fn listHeight(self: *const App) f32 {
+    return @max(0, self.height - self.listTop() - status_h);
+}
+
+pub fn contentRight(self: *const App) f32 {
     return self.paneRight() - scroll_area_w;
 }
 
 /// 文件列表区域的左边（导航窗格的右边；双栏时是这一栏的左边）。
-fn listLeft(self: *const App) f32 {
+pub fn listLeft(self: *const App) f32 {
     return split_mod.bounds(self).l;
 }
 
@@ -684,7 +707,7 @@ pub fn searchRect(self: *const App) d2d.RectF {
 }
 
 fn maxScroll(self: *const App) f32 {
-    return @max(0, @as(f32, @floatFromInt(self.rowCount())) * row_h - self.listHeight());
+    return @max(0, @as(f32, @floatFromInt(self.lineCount())) * self.lineH() - self.listHeight());
 }
 
 fn clampScroll(self: *App) void {
@@ -700,26 +723,27 @@ pub fn jumpTo(self: *App, y: f32) void {
     self.clampScroll();
 }
 
-fn ensureVisible(self: *App) void {
+pub fn ensureVisible(self: *App) void {
     const row = self.focus orelse return self.clampScroll();
-    const y = @as(f32, @floatFromInt(row)) * row_h;
+    const lh = self.lineH();
+    const y = @as(f32, @floatFromInt(self.lineOf(row))) * lh;
     var t = self.scroll_target;
     if (y < t) t = y;
-    if (y + row_h > t + self.listHeight()) t = y + row_h - self.listHeight();
+    if (y + lh > t + self.listHeight()) t = y + lh - self.listHeight();
     self.jumpTo(t);
 }
 
 /// 滚动条滑块的位置；内容不超过一屏时返回 null。
 fn thumbRect(self: *const App, wide: bool) ?d2d.RectF {
     const view_h = self.listHeight();
-    const content_h = @as(f32, @floatFromInt(self.rowCount())) * row_h;
+    const content_h = @as(f32, @floatFromInt(self.lineCount())) * self.lineH();
     if (content_h <= view_h or view_h <= 0) return null;
     const inset: f32 = 3;
     const track_h = view_h - 2 * inset;
     const thumb_h = @max(32, track_h * view_h / content_h);
     const ms = self.maxScroll();
     const frac = if (ms > 0) self.scroll / ms else 0;
-    const top = listTop() + inset + (track_h - thumb_h) * frac;
+    const top = self.listTop() + inset + (track_h - thumb_h) * frac;
     const w: f32 = if (wide) 7 else 3;
     const right = self.paneRight() - inset;
     return .{ .left = right - w, .top = top, .right = right, .bottom = top + thumb_h };
@@ -746,16 +770,17 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
         if (x < nw) return navpane.hitTest(self, x, y);
         if (split_mod.hitTest(self, x)) |h| return h;
     }
-    if (y < listTop()) {
+    if (y < self.listTop()) {
         const nr = self.nameRight();
         if (x >= self.contentRight()) return .none;
         if (x >= nr + col_date_w) return .{ .header = .size };
         if (x >= nr) return .{ .header = .modified };
         return .{ .header = .name };
     }
-    if (y < listTop() + self.listHeight()) {
+    if (y < self.listTop() + self.listHeight()) {
         if (x >= self.contentRight() and self.thumbRect(false) != null) return .scrollbar;
-        const row_f = (y - listTop() + self.scroll) / row_h;
+        if (self.view != .details) return grid.hit(self, x, y);
+        const row_f = (y - self.listTop() + self.scroll) / row_h;
         const row: u32 = @intFromFloat(@max(0, row_f));
         return if (row < self.rowCount()) .{ .row = row } else .list_blank;
     }
@@ -833,7 +858,8 @@ fn moveSel(self: *App, delta: i64) void {
 }
 
 fn pageRows(self: *const App) i64 {
-    return @max(1, @as(i64, @intFromFloat(self.listHeight() / row_h)) - 1);
+    const lines = @max(1, @as(i64, @intFromFloat(self.listHeight() / self.lineH())) - 1);
+    return if (self.view == .details) lines else lines * grid.cols(self);
 }
 
 /// 输入法外的“按键查找”：快速连续输入的字符组成前缀，跳到第一个匹配的条目。
@@ -874,6 +900,14 @@ fn startsWithIgnoreCase(s: []const u16, prefix: []const u16) bool {
 fn onKey(self: *App, vk: usize) !void {
     const ctrl = keyDown(win32.VK_CONTROL);
     const shift = keyDown(win32.VK_SHIFT);
+    // Ctrl+Shift+1 / 2 / 3 / 6：超大 / 大 / 中等图标 / 详细信息（资源管理器的快捷键）
+    if (ctrl and shift) switch (vk) {
+        '1' => return grid.setView(self, .xlarge),
+        '2' => return grid.setView(self, .large),
+        '3' => return grid.setView(self, .medium),
+        '6' => return grid.setView(self, .details),
+        else => {},
+    };
     if (ctrl) switch (vk) {
         'A' => return self.selectAll(),
         'C' => return self.invokeOnSelection("copy"),
@@ -906,8 +940,10 @@ fn onKey(self: *App, vk: usize) !void {
             self.clearSelection();
             self.invalidate();
         },
-        win32.VK_UP => self.moveSel(-1),
-        win32.VK_DOWN => self.moveSel(1),
+        win32.VK_UP => self.moveSel(if (self.view == .details) -1 else -@as(i64, grid.cols(self))),
+        win32.VK_DOWN => self.moveSel(if (self.view == .details) 1 else grid.cols(self)),
+        win32.VK_LEFT => if (self.view != .details) self.moveSel(-1),
+        win32.VK_RIGHT => if (self.view != .details) self.moveSel(1),
         win32.VK_PRIOR => self.moveSel(-self.pageRows()),
         win32.VK_NEXT => self.moveSel(self.pageRows()),
         win32.VK_HOME => self.moveSel(std.math.minInt(i32)),
@@ -991,7 +1027,7 @@ fn dragThumbTo(self: *App, thumb_top: f32) void {
     const track_h = self.listHeight() - 2 * inset;
     const range = track_h - (t.bottom - t.top);
     if (range <= 0) return;
-    const frac = std.math.clamp((thumb_top - listTop() - inset) / range, 0, 1);
+    const frac = std.math.clamp((thumb_top - self.listTop() - inset) / range, 0, 1);
     self.jumpTo(frac * self.maxScroll());
     self.invalidate();
 }
@@ -1025,7 +1061,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
                 _ = win32.SetCapture(self.hwnd);
             } else {
                 // 点轨道空白处：翻一页（和系统滚动条一致）
-                const page = self.listHeight() - row_h;
+                const page = self.listHeight() - self.lineH();
                 self.scroll_target += if (y < t.top) -page else page;
                 self.clampScroll();
                 self.startScrollAnimation();
@@ -1082,7 +1118,13 @@ fn onWheel(self: *App, delta: i16) void {
     if (self.mouse_in and self.mouse_x < self.nav.width and self.mouse_y > chrome_h) {
         return navpane.onWheel(self, @as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA * @as(f32, @floatFromInt(lines)));
     }
-    const dy = -@as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA * @as(f32, @floatFromInt(lines)) * row_h;
+    const notches = @as(f32, @floatFromInt(delta)) / win32.WHEEL_DELTA;
+    if (keyDown(win32.VK_CONTROL) and self.mouse_y > chrome_h) {
+        // Ctrl+滚轮：换视图大小（资源管理器的做法）
+        return grid.zoom(self, notches > 0);
+    }
+    // 图标视图一格一排地滚
+    const dy = -notches * (if (self.view == .details) @as(f32, @floatFromInt(lines)) * row_h else self.lineH());
     if (self.mouse_in and self.mouse_y > chrome_h and self.hitTest(self.mouse_x, self.mouse_y) == .pane_other) {
         return split_mod.wheelOther(self, dy);
     }
@@ -1477,10 +1519,11 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
 fn onContextMenu(self: *App, lp: win32.LPARAM) void {
     if (lp == -1) {
         // 键盘：菜单出现在焦点行下面
-        var pt: win32.POINT = .{ .x = @intFromFloat(pad + icon_slot), .y = @intFromFloat(listTop() + row_h) };
+        var pt: win32.POINT = .{ .x = @intFromFloat(pad + icon_slot), .y = @intFromFloat(self.listTop() + row_h) };
         if (self.focus) |row| {
-            const y = listTop() + (@as(f32, @floatFromInt(row)) + 1) * row_h - self.scroll;
-            pt.y = @intFromFloat(std.math.clamp(y, listTop(), listTop() + self.listHeight()));
+            const y = if (self.view == .details) self.listTop() + (@as(f32, @floatFromInt(row)) + 1) * row_h - self.scroll else grid.nameRect(self, row).bottom;
+            pt.y = @intFromFloat(std.math.clamp(y, self.listTop(), self.listTop() + self.listHeight()));
+            if (self.view != .details) pt.x = @intFromFloat(grid.nameRect(self, row).left);
         }
         pt.x = @intFromFloat(@as(f32, @floatFromInt(pt.x)) * self.dpi / 96);
         pt.y = @intFromFloat(@as(f32, @floatFromInt(pt.y)) * self.dpi / 96);
@@ -1643,8 +1686,8 @@ fn beginRename(self: *App) void {
     // edit_name 存完整的名字（搜索结果里带文件夹部分），编辑框里只显示最后一段
     self.edit_name.clearRetainingCapacity();
     self.edit_name.appendSlice(self.gpa, full) catch return;
-    const y = listTop() + @as(f32, @floatFromInt(row)) * row_h - self.scroll;
-    const r: d2d.RectF = .{ .left = self.listLeft() + pad + icon_slot - 6, .top = y + 2, .right = self.nameRight() - 8, .bottom = y + row_h - 2 };
+    const y = self.listTop() + @as(f32, @floatFromInt(row)) * row_h - self.scroll;
+    const r: d2d.RectF = if (self.view != .details) grid.nameRect(self, row) else .{ .left = self.listLeft() + pad + icon_slot - 6, .top = y + 2, .right = self.nameRight() - 8, .bottom = y + row_h - 2 };
     const edit = self.createEdit(name, r, 255, true) orelse return;
     self.edit_kind = .rename;
     // 文件默认只选中主名，不选扩展名（资源管理器的习惯）
@@ -1813,6 +1856,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.dpi = @floatFromInt(win32.hiword(@as(isize, @bitCast(wp))));
             if (self.gfx.rt) |rt| rt.setDpi(self.dpi, self.dpi);
             self.icons.setScale(self.dpi / 96.0);
+            self.icons_big.setScale(self.dpi / 96.0);
             const r: *const win32.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
             _ = win32.SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, win32.SWP_NOZORDER | win32.SWP_NOACTIVATE);
             self.syncClientSize();
@@ -1977,7 +2021,9 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             }
         },
         icons_mod.WM_ICONS => {
-            if (self.icons.collect()) self.invalidate();
+            const a = self.icons.collect();
+            const b = self.icons_big.collect();
+            if (a or b) self.invalidate();
             return 0;
         },
         win32.WM_DESTROY => {
@@ -1985,6 +2031,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             split_mod.shutdown(self);
             self.search.deinit(self.gpa);
             self.icons.deinit();
+            self.icons_big.deinit();
             win32.PostQuitMessage(0);
             return 0;
         },
@@ -2006,6 +2053,9 @@ const Gfx = struct {
     address: *dwrite.TextFormat,
     /// 列表中央的提示（空文件夹、出错）
     hint: *dwrite.TextFormat,
+    /// 图标视图的文件名：居中、自动换行（长单词也断开）、超出两行末尾省略号
+    grid_text: *dwrite.TextFormat,
+    grid_ellipsis: *dwrite.InlineObject,
     /// 工具栏图标字形（16 DIP）与排序箭头（8 DIP），居中
     icon: ?*dwrite.TextFormat,
     icon_small: ?*dwrite.TextFormat,
@@ -2059,6 +2109,14 @@ const Gfx = struct {
         try text.setTrimming(trim, ellipsis);
         try address.setTrimming(trim, ellipsis);
 
+        const grid_text = try makeFormat(dw, family, 12, locale, dwrite.TEXT_ALIGNMENT_CENTER);
+        errdefer grid_text.release();
+        try grid_text.setParagraphAlignment(dwrite.PARAGRAPH_ALIGNMENT_NEAR);
+        try grid_text.setWordWrapping(dwrite.WORD_WRAPPING_EMERGENCY_BREAK);
+        const grid_ellipsis = try dw.createEllipsisTrimmingSign(grid_text);
+        errdefer grid_ellipsis.release();
+        try grid_text.setTrimming(trim, grid_ellipsis);
+
         return .{
             .d2d = f,
             .dw = dw,
@@ -2066,6 +2124,8 @@ const Gfx = struct {
             .text_right = text_right,
             .address = address,
             .hint = hint,
+            .grid_text = grid_text,
+            .grid_ellipsis = grid_ellipsis,
             .icon = icon,
             .icon_small = icon_small,
             .chevron = chevron,
@@ -2085,6 +2145,8 @@ const Gfx = struct {
     fn deinit(g: *Gfx) void {
         g.discardTarget();
         g.ellipsis.release();
+        g.grid_ellipsis.release();
+        g.grid_text.release();
         if (g.icon_small) |i| i.release();
         if (g.chevron) |i| i.release();
         if (g.icon) |i| i.release();
@@ -2240,6 +2302,7 @@ fn paintToolbar(self: *App, p: Painter, hit: Hit) void {
 }
 
 pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
+    if (self.view != .details) return;
     const pal = self.pal;
     const top = chrome_h;
     const bottom = top + header_h;
@@ -2282,7 +2345,7 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
 
 pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
     const pal = self.pal;
-    const top = listTop();
+    const top = self.listTop();
     const view_h = self.listHeight();
     const nr = self.nameRight();
     const cr = self.contentRight();
@@ -2305,6 +2368,8 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = pr, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
         return;
     }
+
+    if (self.view != .details) return grid.paint(self, p, hit);
 
     const first: u32 = @intFromFloat(@floor(self.scroll / row_h));
     const visible: u32 = @intFromFloat(@ceil(view_h / row_h) + 1);
@@ -2390,7 +2455,7 @@ pub fn paintScrollbar(self: *App, p: Painter, hit: Hit) void {
     const t = self.thumbRect(active) orelse return;
     const pal = self.pal;
     if (active) {
-        p.fillRound(.{ .left = t.left - 2, .top = listTop() + 1, .right = t.right + 2, .bottom = listTop() + self.listHeight() - 1 }, 4, pal.track);
+        p.fillRound(.{ .left = t.left - 2, .top = self.listTop() + 1, .right = t.right + 2, .bottom = self.listTop() + self.listHeight() - 1 }, 4, pal.track);
     }
     p.fillRound(t, (t.right - t.left) / 2, if (active) pal.thumb_hover else pal.thumb);
 }
@@ -2408,7 +2473,7 @@ fn paintStatus(self: *App, p: Painter) void {
 
 /// 列表里一行该用哪个系统图标。
 /// `name` 是列表里的名字（搜索结果里是相对路径），`base` 是最后一段。
-fn iconAsk(self: *const App, name: []const u16, base: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16) icons_mod.Ask {
+pub fn iconAsk(self: *const App, name: []const u16, base: []const u16, a: core.entries.Attributes, drives_view: bool, ebuf: *[core.filetype.icon_ext_max]u16) icons_mod.Ask {
     if (drives_view) return .{ .kind = .drive, .id = name };
     if (a.DIRECTORY) {
         // 只有带“只读”或“系统”属性的文件夹才可能用 desktop.ini 自定义图标
@@ -2422,7 +2487,7 @@ fn iconAsk(self: *const App, name: []const u16, base: []const u16, a: core.entri
 }
 
 pub fn drawSystemIcon(self: *App, p: Painter, ask: icons_mod.Ask, x: f32, cy: f32, opacity: f32) bool {
-    return self.icons.draw(p.rt, self.gfx.target_gen, self.dpi / 96.0, ask, x, cy, opacity);
+    return self.icons.draw(p.rt, self.gfx.target_gen, self.dpi / 96.0, ask, x, cy - 8, opacity);
 }
 
 pub fn insetRect(r: d2d.RectF, d: f32) d2d.RectF {
@@ -2437,7 +2502,7 @@ pub fn drawFolderIcon(p: Painter, pal: *const theme.Palette, x: f32, cy: f32) vo
 }
 
 /// 文件：带描边的纸张，底部按类型着色。12×15 DIP。
-fn drawFileIcon(p: Painter, pal: *const theme.Palette, x: f32, cy: f32, band: ?d2d.ColorF) void {
+pub fn drawFileIcon(p: Painter, pal: *const theme.Palette, x: f32, cy: f32, band: ?d2d.ColorF) void {
     const r: d2d.RectF = .{ .left = x + 2.5, .top = cy - 7.5, .right = x + 13.5, .bottom = cy + 7.5 };
     p.fillRound(r, 1.5, pal.page);
     if (band) |c| p.fill(.{ .left = r.left + 0.5, .top = cy + 2, .right = r.right - 0.5, .bottom = r.bottom - 0.5 }, c);

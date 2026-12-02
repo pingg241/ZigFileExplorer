@@ -58,7 +58,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、双栏
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、双栏、图标视图
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -244,6 +244,32 @@ jobs:
           Set-Content -Path (Join-Path $sl 'added-while-inactive.txt') -Value 'x'
           Start-Sleep -Milliseconds 1200
           Snap "e2e-split"
+
+          # 图标视图：关掉双栏，进一个放了图片的文件夹，Ctrl+Shift+2 切到大图标（缩略图在后台取）
+          [System.Windows.Forms.SendKeys]::SendWait('^\')
+          Start-Sleep -Milliseconds 500
+          $pics = New-Item -ItemType Directory -Force (Join-Path $root 'pics')
+          $colors = @('SteelBlue', 'Tomato', 'SeaGreen', 'Gold', 'MediumOrchid', 'DarkOrange')
+          for ($i = 0; $i -lt $colors.Count; $i++) {
+            $bmp = New-Object System.Drawing.Bitmap 320, 240
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.Clear([System.Drawing.Color]::FromName($colors[$i]))
+            $g.FillEllipse([System.Drawing.Brushes]::White, 60 + $i * 20, 40, 120, 120)
+            $g.Dispose()
+            $bmp.Save((Join-Path $pics "photo$i.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+          }
+          foreach ($n in 'notes.txt', 'data.json', 'readme.md') { Set-Content -Path (Join-Path $pics $n) -Value 'x' }
+          New-Item -ItemType Directory -Force (Join-Path $pics 'sub') | Out-Null
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($pics.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('^+2')
+          Start-Sleep -Milliseconds 2500
+          Snap "e2e-grid"
+          if ($p.HasExited) { throw "zfe.exe 切到图标视图后退出，代码 $($p.ExitCode)" }
+          "✓ 图标视图"
           if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }
           Stop-Process -Id $p.Id
 
@@ -270,10 +296,19 @@ jobs:
           Shot 'light' 1 'C:\Windows'
           Shot 'dark' 0 'C:\Windows\System32'
           # 同时以 base64 打进日志：在下载不了附件的环境里也能取回截图查看
+          # 转成 JPEG（质量 80）再打：PNG 太大，日志超过上限后面的会被截掉
+          $jpg = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+          $ep = New-Object System.Drawing.Imaging.EncoderParameters 1
+          $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality, [long]80)
           foreach ($f in Get-ChildItem shots\*.png) {
-            "==BEGIN $($f.Name)=="
-            [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) -split '(.{1000})' | Where-Object { $_ }
-            "==END $($f.Name)=="
+            $img = [System.Drawing.Image]::FromFile($f.FullName)
+            $ms = New-Object System.IO.MemoryStream
+            $img.Save($ms, $jpg, $ep)
+            $img.Dispose()
+            $name = [IO.Path]::ChangeExtension($f.Name, '.jpg')
+            "==BEGIN $name=="
+            [Convert]::ToBase64String($ms.ToArray()) -split '(.{1000})' | Where-Object { $_ }
+            "==END $name=="
           }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
