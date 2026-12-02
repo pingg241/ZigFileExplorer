@@ -234,7 +234,23 @@ test "第三方覆盖图标：CI 登记的测试处理程序给名字带 zfe-ov 
         g.* = overlays.indexOf(mgr, path);
         std.debug.print("覆盖序号（管理器 {s}）：{d}，SHGetFileInfo：{d}\n", .{ if (mgr != null) "有" else "没有", g.*, overlays.viaFileInfo(path) });
     }
-    // 诊断：测试处理程序本身能不能创建、有没有被载进来
+    // 诊断：测试处理程序本身能不能创建、有没有被载进来，Shell 调了它哪些方法（DLL 写的日志）
+    std.debug.print("直接创建之前 DLL 已载入：{}\n", .{win32.GetModuleHandleW(L("zfe-overlay-test.dll")) != null});
+    {
+        var lb: [300]u16 = undefined;
+        const n = win32.GetTempPathW(260, &lb);
+        const nm = L("zfe-overlay-log.txt");
+        @memcpy(lb[n..][0..nm.len], nm);
+        lb[n + nm.len] = 0;
+        const h = win32.CreateFileW(lb[0 .. n + nm.len :0], 0x80000000, 7, null, 3, 0x80, null);
+        if (h != std.os.windows.INVALID_HANDLE_VALUE) {
+            defer std.os.windows.CloseHandle(h);
+            var buf: [4096]u8 = undefined;
+            var got_n: u32 = 0;
+            _ = win32.ReadFile(h, &buf, buf.len, &got_n, null);
+            std.debug.print("测试处理程序的日志：\n{s}\n", .{buf[0..got_n]});
+        } else std.debug.print("测试处理程序没写日志（一次都没被调用）\n", .{});
+    }
     var direct: ?*anyopaque = null;
     const hr = win32.CoCreateInstance(&std.os.windows.GUID.parse("{3cc690ea-ed2a-4c8c-b03d-59cb69a89741}"), null, win32.CLSCTX_INPROC_SERVER, &std.os.windows.GUID.parse("{0c6c4200-c589-11d0-999a-00c04fd655e1}"), &direct);
     std.debug.print("直接创建测试处理程序：hr = 0x{x}，DLL 已载入：{}\n", .{ @as(u32, @bitCast(hr)), win32.GetModuleHandleW(L("zfe-overlay-test.dll")) != null });

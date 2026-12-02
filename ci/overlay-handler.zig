@@ -30,6 +30,41 @@ const ISIOI_ICONFILE = 0x1; // shlobj.h
 const ISIOI_ICONINDEX = 0x2;
 
 extern "kernel32" fn GetSystemDirectoryW([*]u16, u32) callconv(.winapi) u32;
+extern "kernel32" fn GetTempPathW(u32, [*]u16) callconv(.winapi) u32;
+extern "kernel32" fn CreateFileW([*:0]const u16, u32, u32, ?*anyopaque, u32, u32, ?*anyopaque) callconv(.winapi) isize;
+extern "kernel32" fn WriteFile(isize, [*]const u8, u32, ?*u32, ?*anyopaque) callconv(.winapi) i32;
+extern "kernel32" fn CloseHandle(isize) callconv(.winapi) i32;
+
+/// 诊断：每次被调用都往 %TEMP%\zfe-overlay-log.txt 追加一行（CI 里打出来看 Shell 到底调了没有）。
+fn log(what: []const u8, path: ?[]const u16) void {
+    var dir: [300]u16 = undefined;
+    const n = GetTempPathW(260, &dir);
+    if (n == 0 or n > 260) return;
+    const name = std.unicode.utf8ToUtf16LeStringLiteral("zfe-overlay-log.txt");
+    @memcpy(dir[n..][0..name.len], name);
+    dir[n + name.len] = 0;
+    const h = CreateFileW(dir[0 .. n + name.len :0], 0x0004, 0x7, null, 4, 0x80, null); // FILE_APPEND_DATA, 全共享, OPEN_ALWAYS
+    if (h == -1) return;
+    defer _ = CloseHandle(h);
+    var line: [600]u8 = undefined;
+    var w: usize = 0;
+    for (what) |c| {
+        line[w] = c;
+        w += 1;
+    }
+    if (path) |p| {
+        line[w] = ' ';
+        w += 1;
+        for (p) |c| {
+            if (w >= line.len - 2) break;
+            line[w] = if (c < 0x80) @intCast(c) else '?';
+            w += 1;
+        }
+    }
+    line[w] = '\r';
+    line[w + 1] = '\n';
+    _ = WriteFile(h, &line, @intCast(w + 2), null, null);
+}
 
 /// 两个对象都是静态的（进程里只有一份），引用计数不用真的计；DllCanUnloadNow 总说不能卸。
 const Factory = extern struct {
@@ -51,6 +86,7 @@ const Factory = extern struct {
     }
     fn createInstance(_: *Factory, outer: ?*anyopaque, riid: *const GUID, ppv: *?*anyopaque) callconv(.winapi) HRESULT {
         ppv.* = null;
+        log("CreateInstance", null);
         if (outer != null) return CLASS_E_NOAGGREGATION;
         return Overlay.qi(&overlay, riid, ppv);
     }
@@ -80,9 +116,11 @@ const Overlay = extern struct {
     }
     fn isMemberOf(_: *Overlay, path: ?[*:0]const u16, _: u32) callconv(.winapi) HRESULT {
         const p = path orelse return S_FALSE;
+        log("IsMemberOf", std.mem.span(p));
         return if (contains(std.mem.span(p), "zfe-ov")) S_OK else S_FALSE;
     }
     fn getOverlayInfo(_: *Overlay, file: ?[*]u16, cch: i32, index: ?*i32, flags: ?*u32) callconv(.winapi) HRESULT {
+        log("GetOverlayInfo", null);
         const f = file orelse return E_POINTER;
         // shell32.dll 的图标（完整路径）；哪一个无所谓，测试只看有没有叠上
         const name = std.unicode.utf8ToUtf16LeStringLiteral("\\shell32.dll");
@@ -96,6 +134,7 @@ const Overlay = extern struct {
         return S_OK;
     }
     fn getPriority(_: *Overlay, pri: ?*i32) callconv(.winapi) HRESULT {
+        log("GetPriority", null);
         if (pri) |x| x.* = 0;
         return S_OK;
     }
