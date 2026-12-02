@@ -46,6 +46,7 @@ const viewmem = @import("viewmem.zig");
 const quickpins = @import("quickpins.zig");
 const settings_mod = @import("settings.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
+const columns_mod = @import("columns.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -66,9 +67,6 @@ pub const row_height = row_h;
 pub const status_h: f32 = 28;
 const pad: f32 = 12;
 const icon_slot: f32 = 28;
-const col_date_w: f32 = 160;
-const col_size_w: f32 = 110;
-const col_type_w: f32 = 140;
 /// 右侧为滚动条保留的宽度（滚动条本身只有 3~7 DIP，悬停时变粗）。
 const scroll_area_w: f32 = 14;
 pub const btn_size: f32 = 32;
@@ -105,8 +103,6 @@ const Button = enum(u2) {
 const glyph_chevron_up: u16 = 0xE70E;
 const glyph_chevron_down: u16 = 0xE70D;
 
-const Column = enum { name, modified, type, size };
-
 /// 鼠标下面是什么。悬停效果和点击都从这里派生。
 pub const Hit = union(enum) {
     none,
@@ -137,7 +133,10 @@ pub const Hit = union(enum) {
     preview_toggle,
     preview_split,
     preview,
-    header: Column,
+    /// 列标题：0 = 名称，i + 1 = 第 i 列（见 columns.zig）
+    header: u8,
+    /// 列标题里第 b 列左边的分隔线（拖动调宽，双击调到合适宽度）
+    header_split: u8,
     row: u32,
     /// 分组时的组标题（第几组）
     group: u32,
@@ -274,6 +273,10 @@ dir_known: std.DynamicBitSetUnmanaged = .{},
 folder_sizes: bool = true,
 /// 分组依据和分好的组（groupview.zig；跟着标签页走）
 group_by: core.groups.Key = .none,
+/// 详细信息视图的列（两栏共用，存在注册表里）
+columns: columns_mod.Set = .default,
+/// 正在拖动列标题的分隔线：第几条、按下时的 x、各列原来的宽度、名称列还能让出多少
+col_drag: ?struct { b: u8, x0: f32, w0: [columns_mod.max]f32, room: f32 } = null,
 groups: std.ArrayList(core.groups.Group) = .empty,
 zip_open_ns: u64 = 0,
 /// 和资源管理器共用的显示设置（隐藏项、扩展名），见 settings.zig
@@ -291,6 +294,7 @@ pub fn create(gpa: Allocator, start_path: []const u16) !*App {
     self.* = .{ .gpa = gpa, .pal = theme.current() };
     self.theme_mode = settings_mod.readTheme();
     self.folder_sizes = settings_mod.readFolderSizes();
+    self.columns = columns_mod.load();
     self.pal = self.wantPalette();
     self.view_opts = settings_mod.readShell();
     entries.setVisibility(self.view_opts.visibility());
@@ -910,8 +914,17 @@ fn paneRight(self: *const App) f32 {
     return split_mod.bounds(self).r;
 }
 
+/// 名称列最窄留多少（图标右边）。
+const name_min_w: f32 = 80;
+
 fn nameRight(self: *const App) f32 {
-    return @max(self.listLeft() + pad + icon_slot + 40, self.contentRight() - col_size_w - col_type_w - col_date_w);
+    return @max(self.listLeft() + pad + icon_slot + name_min_w, self.contentRight() - self.columns.total());
+}
+
+/// 第 `i` 列（不含名称）的左右边。列太多放不下时往右伸出去（被裁掉），名称不再变窄。
+fn colRect(self: *const App, i: usize) struct { left: f32, right: f32 } {
+    const l = self.columns.left(self.nameRight(), i);
+    return .{ .left = l, .right = l + self.columns.cols[i].width };
 }
 
 pub fn addressRect(self: *const App) d2d.RectF {
@@ -996,12 +1009,19 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
         if (split_mod.hitTest(self, x)) |h| return h;
     }
     if (y < self.listTop()) {
-        const nr = self.nameRight();
         if (x >= self.contentRight()) return .none;
-        if (x >= nr + col_date_w + col_type_w) return .{ .header = .size };
-        if (x >= nr + col_date_w) return .{ .header = .type };
-        if (x >= nr) return .{ .header = .modified };
-        return .{ .header = .name };
+        const nr = self.nameRight();
+        if (self.view == .details) {
+            for (0..self.columns.n) |b| {
+                if (@abs(x - self.columns.left(nr, b)) <= 4) return .{ .header_split = @intCast(b) };
+            }
+        }
+        var i = self.columns.n;
+        while (i > 0) {
+            i -= 1;
+            if (x >= self.columns.left(nr, i)) return .{ .header = @intCast(i + 1) };
+        }
+        return .{ .header = 0 };
     }
     if (y < self.listTop() + self.listHeight()) {
         if (x >= self.contentRight() and self.thumbRect(false) != null) return .scrollbar;
@@ -1277,6 +1297,11 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
         split_mod.dragTo(self, x);
         return;
     }
+    if (self.col_drag) |d| {
+        self.columns.dragSplit(d.b, d.w0, x - d.x0, d.room);
+        self.invalidate();
+        return;
+    }
     if (tabs_mod.dragTo(self, x)) return;
     if (self.preview.drag != null) {
         preview_mod.dragTo(self, x);
@@ -1342,12 +1367,12 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
             self.pressed = b;
             _ = win32.SetCapture(self.hwnd);
         },
-        .header => |c| self.setSort(switch (c) {
-            .name => .name,
-            .modified => .modified,
-            .type => .type,
-            .size => .size,
-        }),
+        .header => |c| self.setSort(if (c == 0) .name else columns_mod.sortKey(self.columns.cols[c - 1].kind)),
+        .header_split => |b| {
+            const room = @max(0, self.nameRight() - (self.listLeft() + pad + icon_slot + name_min_w));
+            self.col_drag = .{ .b = b, .x0 = x, .w0 = self.columns.widths(), .room = room };
+            _ = win32.SetCapture(self.hwnd);
+        },
         .row => |row| {
             const ctrl = keyDown(win32.VK_CONTROL);
             const shift = keyDown(win32.VK_SHIFT);
@@ -1420,6 +1445,10 @@ fn onMouseUp(self: *App, x: f32, y: f32) void {
         self.split.drag = null;
         self.preview.drag = null;
         self.tabs.drag = null;
+        if (self.col_drag != null) {
+            self.col_drag = null;
+            columns_mod.save(&self.columns);
+        }
         _ = win32.ReleaseCapture();
         self.invalidate();
     }
@@ -2005,6 +2034,7 @@ fn onContextMenu(self: *App, lp: win32.LPARAM) void {
         .row => self.showContextMenu(pt, true),
         .list_blank => self.showContextMenu(pt, false),
         .tab, .tab_close => |i| tabs_mod.contextMenu(self, i, pt),
+        .header, .header_split => if (self.view == .details) columns_mod.headerMenu(self, pt),
         else => {},
     }
 }
@@ -2596,11 +2626,27 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .sort_modified => self.setSort(.modified),
         .sort_type => self.setSort(.type),
         .sort_size => self.setSort(.size),
+        .sort_created => self.setSort(.created),
+        .sort_accessed => self.setSort(.accessed),
+        .sort_attributes => self.setSort(.attributes),
         .group_none => self.setGroup(.none),
         .group_name => self.setGroup(.name),
         .group_modified => self.setGroup(.modified),
         .group_type => self.setGroup(.type),
         .group_size => self.setGroup(.size),
+        .group_created => self.setGroup(.created),
+        .group_accessed => self.setGroup(.accessed),
+        .choose_columns => {
+            // 菜单出现在列标题下面（和右键列标题一样）
+            var pt: win32.POINT = .{ .x = @intFromFloat(self.nameRight() * self.dpi / 96), .y = @intFromFloat(self.listTop() * self.dpi / 96) };
+            _ = win32.ClientToScreen(self.hwnd, &pt);
+            columns_mod.headerMenu(self, pt);
+        },
+        .fit_columns => {
+            for (0..self.columns.n) |i| self.fitColumn(i);
+            columns_mod.save(&self.columns);
+            self.invalidate();
+        },
         .map_drive => netview.mapDrive(self),
         .disconnect_drive => netview.disconnectDrive(self),
         .toggle_folder_sizes => {
@@ -3015,6 +3061,13 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
                 .button => |b| self.pressButton(b) catch |e| self.report(e),
                 .nav_row => navpane.onDoubleClick(self, hit),
                 .nav_toggle => navpane.onMouseDown(self, hit),
+                // 双击分隔线：左边那一列调到正好放下内容（和资源管理器一样）
+                .header_split => |b| {
+                    self.col_drag = null;
+                    if (b == 0) self.fitName() else self.fitColumn(b - 1);
+                    columns_mod.save(&self.columns);
+                    self.invalidate();
+                },
                 else => {},
             }
             return 0;
@@ -3072,7 +3125,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_SETCURSOR => {
-            if (win32.loword(lp) == win32.HTCLIENT and (self.nav.drag != null or self.split.drag != null or self.preview.drag != null or self.currentHit() == .splitter or self.currentHit() == .pane_split or self.currentHit() == .preview_split)) {
+            if (win32.loword(lp) == win32.HTCLIENT and (self.nav.drag != null or self.split.drag != null or self.preview.drag != null or self.col_drag != null or self.currentHit() == .header_split or self.currentHit() == .splitter or self.currentHit() == .pane_split or self.currentHit() == .preview_split)) {
                 _ = win32.SetCursor(win32.LoadCursorW(null, win32.IDC_SIZEWE));
                 return 1;
             }
@@ -3397,21 +3450,24 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
     const nr = self.nameRight();
     const cr = self.contentRight();
     const lx = self.listLeft();
-    const cols = [_]struct { c: Column, key: entries.SortKey, left: f32, right: f32, label: []const u16, right_align: bool }{
-        .{ .c = .name, .key = .name, .left = lx + 4, .right = nr, .label = L("名称"), .right_align = false },
-        .{ .c = .modified, .key = .modified, .left = nr, .right = nr + col_date_w, .label = if (binview.active(self)) L("删除日期") else L("修改日期"), .right_align = false },
-        .{ .c = .type, .key = .type, .left = nr + col_date_w, .right = nr + col_date_w + col_type_w, .label = L("类型"), .right_align = false },
-        .{ .c = .size, .key = .size, .left = nr + col_date_w + col_type_w, .right = cr, .label = L("大小"), .right_align = true },
-    };
-    for (cols, 0..) |col, i| {
-        const cell: d2d.RectF = .{ .left = col.left, .top = top + 2, .right = col.right - 2, .bottom = bottom - 2 };
-        if (hit == .header and hit.header == col.c) p.fillRound(cell, corner, pal.hover);
-        const text_l = if (i == 0) lx + pad + icon_slot else col.left + pad;
-        const tr: d2d.RectF = .{ .left = text_l, .top = top, .right = col.right - pad, .bottom = bottom };
-        p.text(col.label, if (col.right_align) self.gfx.text_right else self.gfx.text, tr, pal.text2);
+    const recycle_view = binview.active(self);
+    // 0 = 名称，之后是各列
+    for (0..@as(usize, self.columns.n) + 1) |i| {
+        const left = if (i == 0) lx + 4 else self.colRect(i - 1).left;
+        const right = if (i == 0) nr else self.colRect(i - 1).right;
+        if (left >= cr) break;
+        const kind: ?columns_mod.Kind = if (i == 0) null else self.columns.cols[i - 1].kind;
+        const key: entries.SortKey = if (kind) |k| columns_mod.sortKey(k) else .name;
+        const label = if (kind) |k| columns_mod.label(k, recycle_view) else L("名称");
+        const right_align = if (kind) |k| columns_mod.rightAligned(k) else false;
+        const cell: d2d.RectF = .{ .left = left, .top = top + 2, .right = @min(right, cr) - 2, .bottom = bottom - 2 };
+        if (hit == .header and hit.header == i) p.fillRound(cell, corner, pal.hover);
+        const text_l = if (i == 0) lx + pad + icon_slot else left + pad;
+        const tr: d2d.RectF = .{ .left = text_l, .top = top, .right = @min(right, cr) - pad, .bottom = bottom };
+        p.text(label, if (right_align) self.gfx.text_right else self.gfx.text, tr, pal.text2);
         // 排序指示：和 Win11 资源管理器一样，小箭头在列标题顶部居中
-        if (self.sort_key == col.key) {
-            const chev: d2d.RectF = .{ .left = col.left, .top = top, .right = col.right, .bottom = top + 10 };
+        if (self.sort_key == key) {
+            const chev: d2d.RectF = .{ .left = left, .top = top, .right = @min(right, cr), .bottom = top + 10 };
             if (self.gfx.icon_small) |f| {
                 const g = [1]u16{if (self.sort_dir == .asc) glyph_chevron_up else glyph_chevron_down};
                 p.text(&g, f, chev, pal.text2);
@@ -3419,8 +3475,11 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
                 p.text(if (self.sort_dir == .asc) L("▲") else L("▼"), self.gfx.text, chev, pal.text3);
             }
         }
-        // 列分隔线：短竖线，不贯穿整个标题
-        if (i > 0) p.vline(col.left - 0.5, top + 8, bottom - 8, pal.line);
+        // 列分隔线：短竖线，不贯穿整个标题；鼠标在上面（或正在拖）时整条高亮
+        if (i > 0) {
+            const hot = (hit == .header_split and hit.header_split == i - 1) or (self.col_drag != null and self.col_drag.?.b == i - 1);
+            if (hot) p.vline(left - 0.5, top + 4, bottom - 4, pal.accent) else p.vline(left - 0.5, top + 8, bottom - 8, pal.line);
+        }
     }
     if (self.search.active or binview.active(self)) {
         // 搜索结果多一列“所在文件夹”，回收站多一列“原位置”（和行里的分法一致）
@@ -3470,8 +3529,6 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         .cr = cr,
         .lx = lx,
         .attrs = s.items(.attrs),
-        .sizes = s.items(.size),
-        .mtimes = s.items(.mtime),
         .drives_view = self.path.items.len == 0,
     };
     if (groupview.active(self)) return groupview.paint(self, p, hit, &ctx, DetailRows.atPos);
@@ -3492,8 +3549,6 @@ const DetailRows = struct {
     cr: f32,
     lx: f32,
     attrs: []const entries.Attributes,
-    sizes: []const u64,
-    mtimes: []const i64,
     drives_view: bool,
     tbuf: [40]u16 = undefined,
     ebuf: [core.filetype.icon_ext_max]u16 = undefined,
@@ -3511,8 +3566,6 @@ const DetailRows = struct {
         const cr = ctx.cr;
         const lx = ctx.lx;
         const attrs = ctx.attrs;
-        const sizes = ctx.sizes;
-        const mtimes = ctx.mtimes;
         const drives_view = ctx.drives_view;
         const tbuf = &ctx.tbuf;
         const ebuf = &ctx.ebuf;
@@ -3570,23 +3623,79 @@ const DetailRows = struct {
         } else {
             p.text(self.displayName(name, a), self.gfx.text, .{ .left = name_left, .top = y, .right = nr - 8, .bottom = y + row_h }, text_color);
         }
-        if (mtimes[idx] != 0) {
-            if (localDateTime(mtimes[idx])) |dt| {
-                p.text(core.format.dateTime(tbuf, dt), self.gfx.text, .{ .left = nr + pad, .top = y, .right = nr + col_date_w - 8, .bottom = y + row_h }, pal.text2);
-            }
-        }
-        const tl = nr + col_date_w;
-        const type_text = if (drives_view) blk: {
-            const nm = self.list.name(idx);
-            const root: [4:0]u16 = .{ nm[0], ':', '\\', 0 };
-            break :blk typename.driveType(&root);
-        } else self.type_names.get(name, a.DIRECTORY);
-        p.text(type_text, self.gfx.text, .{ .left = tl + pad, .top = y, .right = tl + col_type_w - 8, .bottom = y + row_h }, pal.text2);
-        if (!a.DIRECTORY or self.dirSizeKnown(idx)) {
-            p.text(core.format.sizeColumn(tbuf, sizes[idx]), self.gfx.text_right, .{ .left = tl + col_type_w, .top = y, .right = cr - pad, .bottom = y + row_h }, pal.text2);
+        for (self.columns.slice(), 0..) |col, ci| {
+            const r = self.colRect(ci);
+            if (r.left >= cr) break;
+            const t = self.cellText(col.kind, idx, a, drives_view, tbuf);
+            if (t.len == 0) continue;
+            const right_align = columns_mod.rightAligned(col.kind);
+            const cell: d2d.RectF = .{ .left = r.left + pad, .top = y, .right = @min(r.right, cr) - (if (right_align) pad else 8), .bottom = y + row_h };
+            p.text(t, if (right_align) self.gfx.text_right else self.gfx.text, cell, pal.text2);
         }
     }
 };
+
+/// 第 `idx` 个条目在某一列里显示的文字（画行和“调到合适宽度”共用）。
+fn cellText(self: *App, kind: columns_mod.Kind, idx: u32, a: entries.Attributes, drives_view: bool, buf: *[40]u16) []const u16 {
+    const s = self.list.items.slice();
+    switch (kind) {
+        .modified, .created, .accessed => {
+            const t = switch (kind) {
+                .created => s.items(.ctime)[idx],
+                .accessed => s.items(.atime)[idx],
+                else => s.items(.mtime)[idx],
+            };
+            if (t == 0) return &.{};
+            const dt = localDateTime(t) orelse return &.{};
+            return core.format.dateTime(buf, dt);
+        },
+        .type => {
+            if (drives_view) {
+                const nm = self.list.name(idx);
+                const root: [4:0]u16 = .{ nm[0], ':', '\\', 0 };
+                return typename.driveType(&root);
+            }
+            return self.type_names.get(self.list.baseName(idx), a.DIRECTORY);
+        },
+        .size => {
+            if (a.DIRECTORY and !self.dirSizeKnown(idx)) return &.{};
+            return core.format.sizeColumn(buf, s.items(.size)[idx]);
+        },
+        .attributes => {
+            if (drives_view) return &.{};
+            return entries.attrLetters(a, buf[0..8]);
+        },
+    }
+}
+
+/// 最多量多少行（大文件夹里双击分隔线也要立刻有反应）。
+const fit_rows_max = 5000;
+
+/// 第 `i` 列调到正好放下标题和内容。
+pub fn fitColumn(self: *App, i: usize) void {
+    const col = &self.columns.cols[i];
+    var buf: [40]u16 = undefined;
+    const drives_view = self.path.items.len == 0;
+    var w = self.gfx.dw.measure(columns_mod.label(col.kind, binview.active(self)), self.gfx.text);
+    const attrs = self.list.items.items(.attrs);
+    for (self.list.order.items[0..@min(self.list.order.items.len, fit_rows_max)]) |idx| {
+        w = @max(w, self.gfx.dw.measure(self.cellText(col.kind, idx, attrs[idx], drives_view, &buf), self.gfx.text));
+    }
+    col.width = @max(columns_mod.min_w, @ceil(w + 2 * pad + 8));
+}
+
+/// 名称列调到正好放下最长的名字：第一列跟着让宽度（名称占剩下的宽度）。
+fn fitName(self: *App) void {
+    if (self.columns.n == 0) return;
+    const attrs = self.list.items.items(.attrs);
+    var w: f32 = 0;
+    for (self.list.order.items[0..@min(self.list.order.items.len, fit_rows_max)]) |idx| {
+        w = @max(w, self.gfx.dw.measure(self.displayName(self.list.baseName(idx), attrs[idx]), self.gfx.text));
+    }
+    const want = self.listLeft() + pad + icon_slot + @max(name_min_w, w + 8);
+    const c0 = &self.columns.cols[0];
+    c0.width = @max(columns_mod.min_w, c0.width + (self.nameRight() - want));
+}
 
 pub fn paintScrollbar(self: *App, p: Painter, hit: Hit) void {
     const active = hit == .scrollbar or self.drag_grab != null;

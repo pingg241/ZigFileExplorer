@@ -23,11 +23,15 @@ pub const Entry = struct {
     size: u64,
     /// 最后写入时间，FILETIME 刻度（1601-01-01 起的 100ns）。
     mtime: i64,
+    /// 创建时间、最后访问时间（同样的刻度；拿不到的来源为 0）。
+    ctime: i64 = 0,
+    atime: i64 = 0,
     /// 若是重解析点（符号链接、目录联接、OneDrive 占位符……）则为其 tag，否则为 0。
     reparse_tag: u32,
 };
 
-pub const SortKey = enum { name, size, modified, type };
+/// 排序 / 列。前四个是资源管理器详细信息视图的默认列，后面是可以在列标题右键菜单里加上的列。
+pub const SortKey = enum { name, size, modified, type, created, accessed, attributes };
 
 /// 和资源管理器“显示隐藏的项目 / 隐藏受保护的操作系统文件”一样的过滤规则（进程内全局，UI 线程写，
 /// 扫描线程在排序时读一次）。`show_hidden` 关时不显示带 HIDDEN 属性的项；`show_protected` 关时不显示
@@ -112,6 +116,8 @@ pub const List = struct {
         attrs: Attributes,
         size: u64,
         mtime: i64,
+        ctime: i64 = 0,
+        atime: i64 = 0,
         reparse_tag: u32 = 0,
     };
 
@@ -137,6 +143,8 @@ pub const List = struct {
             .attrs = e.attrs,
             .size = e.size,
             .mtime = e.mtime,
+            .ctime = e.ctime,
+            .atime = e.atime,
             .reparse_tag = e.reparse_tag,
         });
         if (e.attrs.DIRECTORY) {
@@ -196,6 +204,8 @@ pub const List = struct {
             .attrs = s.items(.attrs),
             .size = s.items(.size),
             .mtime = s.items(.mtime),
+            .ctime = s.items(.ctime),
+            .atime = s.items(.atime),
         };
         // 运行时的 (key, dir) 只在这里分派一次，之后进入 8 个 comptime 特化版本之一。
         switch (key) {
@@ -214,6 +224,8 @@ const Columns = struct {
     attrs: []const Attributes,
     size: []const u64,
     mtime: []const i64,
+    ctime: []const i64,
+    atime: []const i64,
 
     /// 排序用最后一段；同名时再比完整路径（见 Comparator）
     inline fn nameOf(c: Columns, i: u32) []const u16 {
@@ -231,6 +243,34 @@ pub fn extension(name: []const u16) []const u16 {
     return name[dot + 1 ..];
 }
 
+/// “属性”列显示的字母（和资源管理器一样的顺序：R H S A … ），按这串字母排序。
+pub fn attrLetters(a: Attributes, buf: *[8]u16) []const u16 {
+    var n: usize = 0;
+    const flags = [_]struct { on: bool, ch: u16 }{
+        .{ .on = a.READONLY, .ch = 'R' },
+        .{ .on = a.HIDDEN, .ch = 'H' },
+        .{ .on = a.SYSTEM, .ch = 'S' },
+        .{ .on = a.ARCHIVE, .ch = 'A' },
+        .{ .on = a.COMPRESSED, .ch = 'C' },
+        .{ .on = a.ENCRYPTED, .ch = 'E' },
+        .{ .on = a.OFFLINE, .ch = 'O' },
+        .{ .on = a.NOT_CONTENT_INDEXED, .ch = 'I' },
+    };
+    for (flags) |f| if (f.on) {
+        buf[n] = f.ch;
+        n += 1;
+    };
+    return buf[0..n];
+}
+
+fn attrKey(a: Attributes) u64 {
+    var buf: [8]u16 = undefined;
+    const l = attrLetters(a, &buf);
+    var k: u64 = 0;
+    for (0..8) |i| k = (k << 8) | (if (i < l.len) l[i] else 0);
+    return k;
+}
+
 fn Comparator(comptime key: SortKey, comptime dir: Direction) type {
     return struct {
         fn lessThan(c: Columns, a: u32, b: u32) bool {
@@ -244,6 +284,9 @@ fn Comparator(comptime key: SortKey, comptime dir: Direction) type {
                 .size => std.math.order(c.size[a], c.size[b]),
                 .modified => std.math.order(c.mtime[a], c.mtime[b]),
                 .type => if (da) .eq else natural.compare(extension(c.nameOf(a)), extension(c.nameOf(b))),
+                .created => std.math.order(c.ctime[a], c.ctime[b]),
+                .accessed => std.math.order(c.atime[a], c.atime[b]),
+                .attributes => std.math.order(attrKey(c.attrs[a]), attrKey(c.attrs[b])),
             };
             if (key != .name and o == .eq) o = natural.compare(c.nameOf(a), c.nameOf(b));
             if (o == .eq) o = natural.compare(c.fullName(a), c.fullName(b));
@@ -303,6 +346,22 @@ test "按大小、时间、类型排序" {
     try expectOrder(&list, &.{ L("src"), L("Docs"), L("b10.txt"), L("a.txt"), L("B2.log") });
     try list.sort(t.allocator, .type, .asc);
     try expectOrder(&list, &.{ L("Docs"), L("src"), L("B2.log"), L("a.txt"), L("b10.txt") });
+}
+
+test "按创建日期、访问日期、属性排序" {
+    var list: List = .{};
+    defer list.deinit(t.allocator);
+    try list.append(t.allocator, L("x"), .{ .attrs = .{ .ARCHIVE = true }, .size = 1, .mtime = 0, .ctime = 30, .atime = 10 });
+    try list.append(t.allocator, L("y"), .{ .attrs = .{ .READONLY = true, .ARCHIVE = true }, .size = 1, .mtime = 0, .ctime = 10, .atime = 30 });
+    try list.append(t.allocator, L("z"), .{ .attrs = .{ .HIDDEN = true }, .size = 1, .mtime = 0, .ctime = 20, .atime = 20 });
+    try list.sort(t.allocator, .created, .asc);
+    try expectOrder(&list, &.{ L("y"), L("z"), L("x") });
+    try list.sort(t.allocator, .accessed, .desc);
+    try expectOrder(&list, &.{ L("y"), L("z"), L("x") });
+    try list.sort(t.allocator, .attributes, .asc);
+    try expectOrder(&list, &.{ L("x"), L("z"), L("y") }); // "A" < "H" < "RA"
+    var buf: [8]u16 = undefined;
+    try t.expectEqualSlices(u16, L("RA"), attrLetters(.{ .READONLY = true, .ARCHIVE = true }, &buf));
 }
 
 test "搜索结果：按最后一段排序，文件夹部分单独取" {

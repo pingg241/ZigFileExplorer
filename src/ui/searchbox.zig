@@ -288,6 +288,8 @@ fn take(self: *App, job: *Job) void {
             .attrs = s.items(.attrs)[i],
             .size = s.items(.size)[i],
             .mtime = s.items(.mtime)[i],
+            .ctime = s.items(.ctime)[i],
+            .atime = s.items(.atime)[i],
             .reparse_tag = s.items(.reparse_tag)[i],
         }) catch break;
     }

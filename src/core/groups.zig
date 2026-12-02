@@ -15,6 +15,8 @@ pub const Key = enum(u8) {
     modified,
     type,
     size,
+    created,
+    accessed,
 
     pub fn label(k: Key) []const u8 {
         return switch (k) {
@@ -23,6 +25,8 @@ pub const Key = enum(u8) {
             .modified => "修改日期",
             .type => "类型",
             .size => "大小",
+            .created => "创建日期",
+            .accessed => "访问日期",
         };
     }
 };

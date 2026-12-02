@@ -283,6 +283,8 @@ pub const HKEY_CLASSES_ROOT: HKEY = @ptrFromInt(0x80000000);
 pub const RRF_RT_REG_SZ = 0x00000002;
 pub const RRF_RT_ANY = 0x0000ffff;
 pub const REG_DWORD = 4;
+pub const REG_BINARY = 3; // winnt.h
+pub const RRF_RT_REG_BINARY = 0x00000008; // winreg.h
 pub const KEY_QUERY_VALUE = 0x0001;
 pub extern "advapi32" fn RegOpenKeyExW(HKEY, ?[*:0]const u16, u32, u32, *?HKEY) callconv(.winapi) i32;
 pub extern "advapi32" fn RegCloseKey(HKEY) callconv(.winapi) i32;

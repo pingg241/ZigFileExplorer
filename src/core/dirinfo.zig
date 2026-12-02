@@ -48,6 +48,8 @@ pub const Item = struct {
     attrs: windows.FILE.ATTRIBUTE,
     size: u64,
     mtime: i64,
+    ctime: i64 = 0,
+    atime: i64 = 0,
     /// 重解析点的 tag（符号链接 / 联接 / 云占位符），普通条目为 0。
     reparse_tag: u32,
 };
@@ -90,6 +92,8 @@ pub const Iterator = struct {
                 .attrs = attrs,
                 .size = @bitCast(info.EndOfFile),
                 .mtime = info.LastWriteTime,
+                .ctime = info.CreationTime,
+                .atime = info.LastAccessTime,
                 .reparse_tag = if (attrs.REPARSE_POINT) info.EaSize else 0,
             };
         }
@@ -101,7 +105,7 @@ pub const Iterator = struct {
 pub fn appendAll(list: *entries.List, gpa: std.mem.Allocator, buf: []const u8) ParseError!void {
     var it: Iterator = .init(buf);
     while (try it.next()) |e| {
-        try list.append(gpa, e.name, .{ .attrs = e.attrs, .size = e.size, .mtime = e.mtime, .reparse_tag = e.reparse_tag });
+        try list.append(gpa, e.name, .{ .attrs = e.attrs, .size = e.size, .mtime = e.mtime, .ctime = e.ctime, .atime = e.atime, .reparse_tag = e.reparse_tag });
     }
 }
 

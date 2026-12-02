@@ -53,6 +53,8 @@ pub const Sink = struct {
                 .attrs = items.items(.attrs)[i],
                 .size = items.items(.size)[i],
                 .mtime = items.items(.mtime)[i],
+                .ctime = items.items(.ctime)[i],
+                .atime = items.items(.atime)[i],
                 .reparse_tag = items.items(.reparse_tag)[i],
             }) catch break;
         }
@@ -205,7 +207,7 @@ const Ctx = struct {
                 if (!descend and !hit) continue;
                 const rel = joinRel(c.gpa, node.rel, e.name) catch continue;
                 if (hit) {
-                    local.append(c.gpa, rel, .{ .attrs = e.attrs, .size = e.size, .mtime = e.mtime, .reparse_tag = e.reparse_tag }) catch {};
+                    local.append(c.gpa, rel, .{ .attrs = e.attrs, .size = e.size, .mtime = e.mtime, .ctime = e.ctime, .atime = e.atime, .reparse_tag = e.reparse_tag }) catch {};
                 }
                 if (descend) {
                     _ = node.refs.fetchAdd(1, .monotonic);
@@ -375,6 +377,8 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
                         e.attrs = @bitCast(info.attrs);
                         e.size = if (info.attrs & 0x10 != 0) 0 else @bitCast(info.end_of_file);
                         e.mtime = info.last_write;
+                        e.ctime = info.creation;
+                        e.atime = info.last_access;
                     } else if (f.attrs.items[i] & 0x10 == 0) {
                         continue; // 文件已经不在了（索引还没跟上删除）
                     }

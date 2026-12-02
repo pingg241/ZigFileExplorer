@@ -1,4 +1,4 @@
-//! 分组显示（资源管理器的“分组依据”）：按名称 / 修改日期 / 类型 / 大小把列表分成几组，
+//! 分组显示（资源管理器的“分组依据”）：按名称 / 修改日期 / 创建日期 / 访问日期 / 类型 / 大小把列表分成几组，
 //! 每组上面一条组标题（名字和个数），点组标题选中整组。详细信息和各种图标视图都分组。
 //!
 //! 排序照旧（`entries.List.sort`），之后用 core/groups.zig 的计数排序把 `order` 按组号稳定重排，
@@ -71,11 +71,15 @@ pub fn compute(self: *App) void {
             n_ranks = groups.name_ranks;
             for (order, ranks) |idx, *r| r.* = groups.nameRank(self.list.baseName(idx));
         },
-        .modified => {
+        .modified, .created, .accessed => {
             n_ranks = groups.date_ranks;
             const clk = win32.searchClock();
             const td = groups.Today.init(clk.now, clk.bias, firstDayOfWeek());
-            const mt = s.items(.mtime);
+            const mt = switch (self.group_by) {
+                .created => s.items(.ctime),
+                .accessed => s.items(.atime),
+                else => s.items(.mtime),
+            };
             for (order, ranks) |idx, *r| r.* = @backingInt(td.rank(mt[idx]));
         },
         .size => {
@@ -140,7 +144,7 @@ pub fn label(self: *App, gi: usize, buf: *[8]u16) []const u16 {
     return switch (self.group_by) {
         .none => &.{},
         .name => groups.nameLabel(g.rank, buf),
-        .modified => date_labels[g.rank],
+        .modified, .created, .accessed => date_labels[g.rank],
         .size => if (g.rank == 0) L("文件夹") else sizeRanges()[g.rank - 1].label,
         .type => blk: {
             const idx = self.list.order.items[g.start];
