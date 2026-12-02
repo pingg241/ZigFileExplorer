@@ -37,6 +37,7 @@ const searchbox = @import("searchbox.zig");
 const split_mod = @import("split.zig");
 const grid = @import("grid.zig");
 const preview_mod = @import("preview.zig");
+const detailspane = @import("detailspane.zig");
 const undo_mod = @import("undo.zig");
 const palette_mod = @import("palette.zig");
 const recycle = @import("../platform/win/recycle.zig");
@@ -167,7 +168,7 @@ pub const Hit = union(enum) {
     list_blank,
 };
 
-pub const EditKind = enum { rename, address, search, palette };
+pub const EditKind = enum { rename, address, search, palette, prop };
 
 pub const Status = union(enum) {
     idle,
@@ -231,6 +232,9 @@ edit_name: std.ArrayList(u16) = .empty,
 rename_batch: std.ArrayList([]u16) = .empty,
 /// 编辑框是在重命名还是在输入地址
 edit_kind: EditKind = .rename,
+/// 详细信息窗格里正在改的属性，和可以点的几行的位置（detailspane.zig）
+prop_editing: ?detailspane.Editing = null,
+dp_hits: detailspane.Hits = .{},
 palette: palette_mod.State = .{},
 /// 地址栏面包屑（见 address.zig），换目录时重建
 crumbs: std.ArrayList(addressbar.Crumb) = .empty,
@@ -1671,7 +1675,10 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
         .pane_split => split_mod.startDrag(self, x),
         .preview_toggle => preview_mod.toggle(self),
         .preview_split => preview_mod.startDrag(self, x),
-        .pane_other, .preview, .none => {},
+        .preview => if (self.preview.mode == .details) {
+            _ = detailspane.onClick(self, x, y);
+        },
+        .pane_other, .none => {},
     }
     self.invalidate();
 }
@@ -2844,6 +2851,9 @@ fn endEdit(self: *App, how: EditEnd) void {
         .address => if (how == .enter) addressbar.commit(self, buf[0..got]),
         .search => searchbox.onEditEnd(self, buf[0..got], how == .cancel),
         .palette => palette_mod.onEditEnd(self, how == .enter),
+        .prop => if (how != .cancel) detailspane.onEditEnd(self, buf[0..got]) else {
+            self.prop_editing = null;
+        },
     }
     self.invalidate();
 }

@@ -1384,6 +1384,77 @@ jobs:
           Start-Sleep -Milliseconds 500
           "✓ 属性列：尺寸、时长（后台读，截图里能看到图片尺寸和 wav 时长）"
 
+          # 详细信息窗格里改属性：photo.jpg（WIC 的 JPEG 属性处理程序能写），打开详细信息窗格，
+          # 点“添加标题”那一行输入标题回车，再点第 4 颗星；用 Shell 的 ExtendedProperty 读回来核对。
+          # 行的位置按窗格的排法算（图片框下面：名称、类型，再是修改日期、大小、创建日期、访问日期、属性、尺寸），
+          # 从上往下逐行点，第一个出编辑框的就是“标题”
+          $propDir = New-Item -ItemType Directory -Force (Join-Path $root 'props')
+          Add-Type -AssemblyName System.Drawing
+          $bmpJ = New-Object System.Drawing.Bitmap 64, 48
+          $bmpJ.Save((Join-Path $propDir.FullName 'photo.jpg'), [System.Drawing.Imaging.ImageFormat]::Jpeg)
+          $bmpJ.Dispose()
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($propDir.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 1000
+          SelectByName 'photo.jpg'
+          [System.Windows.Forms.SendKeys]::SendWait('%+p')
+          Start-Sleep -Milliseconds 2000
+          Add-Type -Namespace Zfe -Name Gui -MemberDefinition @'
+          public struct GTI { public int cbSize; public int flags; public System.IntPtr hwndActive; public System.IntPtr hwndFocus; public System.IntPtr hwndCapture; public System.IntPtr hwndMenuOwner; public System.IntPtr hwndMoveSize; public System.IntPtr hwndCaret; public int l; public int t; public int r; public int b; }
+          [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint thread, ref GTI info);
+          [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, System.IntPtr pid);
+          [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(System.IntPtr hwnd, System.Text.StringBuilder buf, int max);
+          '@
+          function FocusClass {
+            $gi = New-Object Zfe.Gui+GTI
+            $gi.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($gi)
+            $tid = [Zfe.Gui]::GetWindowThreadProcessId($hwnd, [System.IntPtr]::Zero)
+            if (-not [Zfe.Gui]::GetGUIThreadInfo($tid, [ref]$gi)) { return '' }
+            if ($gi.hwndFocus -eq [System.IntPtr]::Zero) { return '' }
+            $sb = New-Object System.Text.StringBuilder 64
+            [Zfe.Gui]::GetClassName($gi.hwndFocus, $sb, 64) | Out-Null
+            return $sb.ToString()
+          }
+          $rcP = New-Object Zfe.Win+R
+          [Zfe.Win]::GetClientRect($hwnd, [ref]$rcP) | Out-Null
+          $wD = $rcP.Right / $scale
+          $hD = $rcP.Bottom / $scale
+          $paneW = [Math]::Max(240, [Math]::Min(360, $wD - 230 - 300))
+          $paneL = $wD - $paneW
+          $paneT = 86
+          $side = [Math]::Max(48, [Math]::Min($paneW - 32, ($hD - 28 - $paneT) * 0.4))
+          $rowsTop = $paneT + 16 + $side + 12 + 26 + 30
+          $xVal = [int]($origin.X + ($paneL + 16 + 84 + 40) * $scale)
+          Snap "e2e-props-pane"
+          $titleRow = -1
+          for ($k = 3; $k -le 9 -and $titleRow -lt 0; $k++) {
+            MoveTo $xVal ([int]($origin.Y + ($rowsTop + 22 * $k + 11) * $scale))
+            [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+            [Zfe.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 300
+            if ((FocusClass) -eq 'Edit') { $titleRow = $k }
+          }
+          if ($titleRow -lt 0) { Snap "e2e-fail"; throw "详细信息窗格里点不出编辑标题的输入框" }
+          "详细信息窗格：第 $titleRow 行是标题"
+          [System.Windows.Forms.SendKeys]::SendWait('ZfeTitle{ENTER}')
+          $shellApp = New-Object -ComObject Shell.Application
+          function PhotoProp([string]$name) { $shellApp.Namespace($propDir.FullName).ParseName('photo.jpg').ExtendedProperty($name) }
+          WaitFor { (PhotoProp 'System.Title') -eq 'ZfeTitle' } '详细信息窗格里改标题（Shell 读回来是 ZfeTitle）'
+          Start-Sleep -Milliseconds 800
+          # 分级在标题、作者、标记下面；第 4 颗星 = 75
+          $yStar = [int]($origin.Y + ($rowsTop + 22 * ($titleRow + 3) + 11) * $scale)
+          $xStar = [int]($origin.X + ($paneL + 16 + 84 + 3 * 20 + 10) * $scale)
+          MoveTo $xStar $yStar
+          [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+          [Zfe.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+          WaitFor { [int](PhotoProp 'System.Rating') -eq 75 } '详细信息窗格里点第 4 颗星（System.Rating = 75）'
+          Start-Sleep -Milliseconds 800
+          Snap "e2e-props-edited"
+          [System.Windows.Forms.SendKeys]::SendWait('%+p')
+          Start-Sleep -Milliseconds 300
+          if (-not $p.HasExited) { "✓ 详细信息窗格里改标题和分级" } else { throw "zfe 退出了" }
+
           # 库：地址栏输入 shell:Libraries，键入 doc 选中“文档”库进去，选中放在“文档”文件夹里的测试文件，复制路径
           $docs = [Environment]::GetFolderPath('MyDocuments')
           $libFile = Join-Path $docs 'zfelibtest.txt'

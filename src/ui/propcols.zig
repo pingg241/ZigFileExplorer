@@ -31,12 +31,16 @@ const Req = struct {
     path: [:0]u16,
     name_off: usize,
     want: Want,
+    /// 先改这一项属性再读（详细信息窗格里改的；text 是自己的内存）
+    edit: ?mediaprops.Edit = null,
 };
 
 const Res = struct {
     path: [:0]u16,
     want: Want,
     props: mediaprops.Props,
+    /// 改属性的结果（HRESULT；没改为 null）
+    write_hr: ?i32 = null,
 };
 
 const PathCtx = struct {
@@ -73,7 +77,10 @@ pub const State = struct {
             win32.ReleaseSRWLockExclusive(&s.lock);
             t.join();
         }
-        for (s.queue.items) |r| gpa.free(r.path);
+        for (s.queue.items) |r| {
+            gpa.free(r.path);
+            if (r.edit) |e| gpa.free(e.text);
+        }
         s.queue.deinit(gpa);
         for (s.results.items) |*r| {
             gpa.free(r.path);
@@ -196,7 +203,7 @@ pub fn cellText(self: *App, kind: columns.Kind, idx: u32, buf: *[40]u16) []const
 
 /// 详细信息窗格：选中的这一项的全部属性（还没读到返回 null，读到后窗口会重画）。
 pub fn detail(self: *App, idx: u32) ?mediaprops.Props {
-    const all: Want = .{ .size = true, .duration = true, .authors = true, .title = true, .tags = true };
+    const all: Want = .{ .size = true, .duration = true, .authors = true, .title = true, .tags = true, .rating = true };
     const e = ensure(self, idx, orWant(all, wanted(self))) orelse return null;
     return if (e.done) e.props else null;
 }
@@ -310,20 +317,36 @@ pub fn format(p: mediaprops.Props, kind: columns.Kind, buf: *[40]u16) []const u1
     };
 }
 
+/// 详细信息窗格里改了第 `idx` 项的一个属性：交给后台线程写（属性处理程序可能要重写整个文件），
+/// 写完再读一遍放回缓存；写不进去时在状态栏说一声。
+pub fn write(self: *App, idx: u32, edit: mediaprops.Edit) void {
+    var pb: [core.path.max_len + 1]u16 = undefined;
+    const full = self.fullPathZ(&pb, idx) orelse return;
+    var e = edit;
+    e.text = self.gpa.dupe(u16, edit.text) catch return;
+    const all: Want = .{ .size = true, .duration = true, .authors = true, .title = true, .tags = true, .rating = true };
+    if (!enqueueEdit(self, full, orWant(all, wanted(self)), e)) self.gpa.free(e.text);
+}
+
 fn enqueue(self: *App, full: []const u16, want: Want) void {
+    _ = enqueueEdit(self, full, want, null);
+}
+
+fn enqueueEdit(self: *App, full: []const u16, want: Want, edit: ?mediaprops.Edit) bool {
     const s = &self.props;
-    const path = self.gpa.dupeSentinel(u16, full, 0) catch return;
+    const path = self.gpa.dupeSentinel(u16, full, 0) catch return false;
     const name_off = if (std.mem.lastIndexOfScalar(u16, full, '\\')) |i| i + 1 else 0;
     win32.AcquireSRWLockExclusive(&s.lock);
     defer win32.ReleaseSRWLockExclusive(&s.lock);
-    s.queue.append(self.gpa, .{ .path = path, .name_off = name_off, .want = want }) catch {
+    s.queue.append(self.gpa, .{ .path = path, .name_off = name_off, .want = want, .edit = edit }) catch {
         self.gpa.free(path);
-        return;
+        return false;
     };
     if (s.thread == null) {
         s.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, worker, .{ s, self.gpa, self.hwnd }) catch null;
     }
     win32.WakeAllConditionVariable(&s.cond);
+    return true;
 }
 
 fn worker(s: *State, gpa: std.mem.Allocator, hwnd: win32.HWND) void {
@@ -341,12 +364,17 @@ fn worker(s: *State, gpa: std.mem.Allocator, hwnd: win32.HWND) void {
         s.inflight += 1;
         win32.ReleaseSRWLockExclusive(&s.lock);
 
+        var write_hr: ?i32 = null;
+        if (r.edit) |e| {
+            write_hr = mediaprops.write(r.path.ptr, e);
+            gpa.free(e.text);
+        }
         var props: mediaprops.Props = .{};
         mediaprops.read(gpa, r.path.ptr, r.path[r.name_off..], r.want, &props);
 
         win32.AcquireSRWLockExclusive(&s.lock);
         s.inflight -= 1;
-        s.results.append(gpa, .{ .path = r.path, .want = r.want, .props = props }) catch {
+        s.results.append(gpa, .{ .path = r.path, .want = r.want, .props = props, .write_hr = write_hr }) catch {
             gpa.free(r.path);
             props.deinit(gpa);
         };
@@ -373,6 +401,9 @@ pub fn onResults(self: *App) void {
     defer res.deinit(self.gpa);
     for (res.items) |*r| {
         defer self.gpa.free(r.path);
+        if (r.write_hr) |hr| if (hr < 0) {
+            self.setNotice("改不了这个文件的属性（0x{X:0>8}）：这种文件没有能写属性的处理程序，或者文件是只读的 / 正被别的程序打开", .{@as(u32, @bitCast(hr))}, true);
+        };
         const e = self.props.map.getPtr(r.path) orelse {
             r.props.deinit(self.gpa);
             continue;

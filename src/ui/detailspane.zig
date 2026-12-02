@@ -5,19 +5,40 @@
 //! 选中多项：“已选择 N 个项目”、总大小、修改日期的范围；
 //! 什么都没选：当前文件夹的名字和项目数。
 //! 文字都取列表里已有的信息，不读盘；只有缩略图在后台取。
+//!
+//! 和资源管理器一样，标题、作者、标记、分级可以在窗格里直接改：点文字出编辑框（作者、标记用
+//! 分号隔开多个），回车或点到外面提交；点星星设分级，再点当前那颗清掉。由属性列的后台线程写
+//! （IPropertyStore::SetValue + Commit），写不进去在状态栏说。只有属性系统能打开的文件才有这几行。
 
 const std = @import("std");
 const core = @import("core");
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
 const history = @import("history.zig");
+const win32 = @import("../platform/win/win32.zig");
 const propcols = @import("propcols.zig");
 const columns = @import("columns.zig");
+const mediaprops = @import("../platform/win/mediaprops.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const pad: f32 = 16;
 const line_h: f32 = 22;
 const label_w: f32 = 84;
+
+/// 可以改的几行在哪儿（每次画的时候记下，点击时用）。
+pub const Hits = struct {
+    idx: ?u32 = null,
+    title: ?d2d.RectF = null,
+    authors: ?d2d.RectF = null,
+    tags: ?d2d.RectF = null,
+    /// 第 i 颗星
+    stars: [5]d2d.RectF = undefined,
+    has_stars: bool = false,
+    rating: u32 = 0,
+};
+
+/// 正在编辑的是哪一项的哪个属性（edit_kind == .prop 时有效）。
+pub const Editing = struct { idx: u32, what: @FieldType(mediaprops.Edit, "what") };
 
 /// 多选时汇总的东西（和状态栏一样：文件夹的大小算好了才算进去）。
 pub const Summary = struct {
@@ -54,6 +75,7 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
     const mtimes = self.list.items.items(.mtime);
     var tb: [40]u16 = undefined;
 
+    self.dp_hits = .{};
     if (target(self)) |idx| {
         draw_image(self, p, image_box);
         var y = image_box.bottom + 12;
@@ -72,18 +94,43 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
         var ab: [8]u16 = undefined;
         const letters = core.entries.attrLetters(a, &ab);
         if (letters.len > 0) row(self, p, inner, &y, L("属性"), letters);
-        // Shell 属性（尺寸、时长、作者、标题、标记）：后台读，读到了才有这几行
+        // Shell 属性（尺寸、时长、作者、标题、标记、分级）：后台读，读到了才有这几行
         if (propcols.detail(self, idx)) |pr| {
-            const kinds = [_]struct { k: columns.Kind, l: []const u16 }{
+            const shown = [_]struct { k: columns.Kind, l: []const u16 }{
                 .{ .k = .dimensions, .l = L("尺寸") },
                 .{ .k = .duration, .l = L("时长") },
-                .{ .k = .title, .l = L("标题") },
-                .{ .k = .authors, .l = L("作者") },
-                .{ .k = .tags, .l = L("标记") },
             };
-            for (kinds) |kd| {
+            for (shown) |kd| {
                 const v = propcols.format(pr, kd.k, &tb);
                 if (v.len > 0) row(self, p, inner, &y, kd.l, v);
+            }
+            if (pr.store) {
+                self.dp_hits.idx = idx;
+                const editable = [_]struct { k: columns.Kind, l: []const u16, empty: []const u16 }{
+                    .{ .k = .title, .l = L("标题"), .empty = L("添加标题") },
+                    .{ .k = .authors, .l = L("作者"), .empty = L("添加作者") },
+                    .{ .k = .tags, .l = L("标记"), .empty = L("添加标记") },
+                };
+                for (editable) |kd| {
+                    const v = propcols.format(pr, kd.k, &tb);
+                    const er = editRow(self, p, inner, &y, kd.l, if (v.len > 0) v else kd.empty, v.len == 0);
+                    switch (kd.k) {
+                        .title => self.dp_hits.title = er,
+                        .authors => self.dp_hits.authors = er,
+                        else => self.dp_hits.tags = er,
+                    }
+                }
+                stars(self, p, inner, &y, mediaprops.starsOfRating(pr.rating orelse 0));
+            } else {
+                const kinds = [_]struct { k: columns.Kind, l: []const u16 }{
+                    .{ .k = .title, .l = L("标题") },
+                    .{ .k = .authors, .l = L("作者") },
+                    .{ .k = .tags, .l = L("标记") },
+                };
+                for (kinds) |kd| {
+                    const v = propcols.format(pr, kd.k, &tb);
+                    if (v.len > 0) row(self, p, inner, &y, kd.l, v);
+                }
             }
         }
         const folder = self.list.folder(idx);
@@ -149,6 +196,95 @@ fn row(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, label: []const u16
     const vx = if (two) inner.left + label_w else inner.left;
     p.text(value, self.gfx.text, .{ .left = vx, .top = y.*, .right = inner.right, .bottom = y.* + line_h }, pal.text);
     y.* += line_h;
+}
+
+/// 可以改的一行：值的位置返回给调用方记下（没有值时显示灰色的“添加…”，提示能点）。
+fn editRow(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, label: []const u16, value: []const u16, placeholder: bool) ?d2d.RectF {
+    if (y.* + line_h > inner.bottom) return null;
+    const pal = self.pal;
+    const two = inner.right - inner.left >= label_w + 120;
+    p.text(label, self.gfx.text, .{ .left = inner.left, .top = y.*, .right = if (two) inner.left + label_w - 8 else inner.right, .bottom = y.* + line_h }, pal.text2);
+    if (!two) y.* += line_h;
+    const vx = if (two) inner.left + label_w else inner.left;
+    const r: d2d.RectF = .{ .left = vx - 4, .top = y.*, .right = inner.right, .bottom = y.* + line_h };
+    p.text(value, self.gfx.text, .{ .left = vx, .top = y.*, .right = inner.right - 4, .bottom = y.* + line_h }, if (placeholder) pal.text2 else pal.text);
+    y.* += line_h;
+    return r;
+}
+
+/// “分级”一行：五颗星，点第 n 颗设成 n 星。
+fn stars(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, n: u32) void {
+    if (y.* + line_h > inner.bottom) return;
+    const pal = self.pal;
+    const two = inner.right - inner.left >= label_w + 120;
+    p.text(L("分级"), self.gfx.text, .{ .left = inner.left, .top = y.*, .right = if (two) inner.left + label_w - 8 else inner.right, .bottom = y.* + line_h }, pal.text2);
+    if (!two) y.* += line_h;
+    var x = if (two) inner.left + label_w else inner.left;
+    const w: f32 = 20;
+    for (0..5) |i| {
+        const r: d2d.RectF = .{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + line_h };
+        self.dp_hits.stars[i] = r;
+        const on = i < n;
+        p.text(if (on) L("★") else L("☆"), self.gfx.text, r, if (on) pal.accent else pal.text2);
+        x += w;
+    }
+    self.dp_hits.has_stars = true;
+    self.dp_hits.rating = n;
+    y.* += line_h;
+}
+
+fn inRect(r: d2d.RectF, x: f32, y: f32) bool {
+    return x >= r.left and x < r.right and y >= r.top and y < r.bottom;
+}
+
+/// 在详细信息窗格里按下鼠标：点到可以改的地方就开始改。返回 true 表示处理了。
+pub fn onClick(self: *App, x: f32, y: f32) bool {
+    const h = self.dp_hits;
+    const idx = h.idx orelse return false;
+    if (idx >= self.list.items.len) return false;
+    if (h.has_stars) for (h.stars, 1..) |r, n| if (inRect(r, x, y)) {
+        // 再点当前的星数 = 清掉分级（资源管理器也是这样）
+        const want: u32 = if (n == h.rating) 0 else @intCast(n);
+        propcols.write(self, idx, .{ .what = .rating, .rating = mediaprops.ratingOfStars(want) });
+        return true;
+    };
+    const fields = [_]struct { r: ?d2d.RectF, what: @FieldType(mediaprops.Edit, "what"), k: columns.Kind }{
+        .{ .r = h.title, .what = .title, .k = .title },
+        .{ .r = h.authors, .what = .authors, .k = .authors },
+        .{ .r = h.tags, .what = .tags, .k = .tags },
+    };
+    for (fields) |f| {
+        const r = f.r orelse continue;
+        if (!inRect(r, x, y)) continue;
+        // 编辑框里放完整的值（格式化后的文字，多值用“; ”隔开，提交时按分号拆回去）
+        const cur: []const u16 = if (propcols.detail(self, idx)) |pr| switch (f.what) {
+            .title => pr.title orelse &.{},
+            .authors => pr.authors orelse &.{},
+            .tags => pr.tags orelse &.{},
+            .rating => &.{},
+        } else &.{};
+        const edit = self.createEdit(cur, .{ .left = r.left, .top = r.top + 1, .right = r.right, .bottom = r.bottom - 1 }, 1000, true) orelse return true;
+        self.edit_kind = .prop;
+        self.prop_editing = .{ .idx = idx, .what = f.what };
+        _ = win32.SendMessageW(edit, win32.EM_SETSEL, 0, -1);
+        return true;
+    }
+    return false;
+}
+
+/// 编辑框结束（回车或点到外面）：值变了就写回去。
+pub fn onEditEnd(self: *App, text: []const u16) void {
+    const e = self.prop_editing orelse return;
+    self.prop_editing = null;
+    if (e.idx >= self.list.items.len) return;
+    const old: []const u16 = if (propcols.detail(self, e.idx)) |pr| switch (e.what) {
+        .title => pr.title orelse &.{},
+        .authors => pr.authors orelse &.{},
+        .tags => pr.tags orelse &.{},
+        .rating => &.{},
+    } else &.{};
+    if (std.mem.eql(u16, std.mem.trim(u16, old, &.{' '}), std.mem.trim(u16, text, &.{' '}))) return;
+    propcols.write(self, e.idx, .{ .what = e.what, .text = text });
 }
 
 fn dateOf(buf: *[40]u16, ft: i64) ?[]const u16 {
