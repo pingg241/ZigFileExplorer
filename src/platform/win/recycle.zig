@@ -1,0 +1,277 @@
+//! 删除到回收站，以及撤销（Ctrl+Z）时把删掉的东西还原。
+//!
+//! 删除用 IFileOperation（FOF_ALLOWUNDO + FOFX_RECYCLEONDELETE，和资源管理器按 Delete 一样），
+//! 挂一个 IFileOperationProgressSink：每个条目进回收站后 PostDeleteItem 会给出“回收站里的那个条目”
+//! （psiNewlyCreated，文档：the deleted item, now in the Recycle Bin），把它留下来。
+//! 撤销时对它执行回收站右键菜单的“还原”动词 "undelete"（Raymond Chen，
+//! “Invoking commands on items in the Recycle Bin”，The Old New Thing 2011-09-01）。
+//! 万一这个动词不可用，退回到直接把回收站里的 $R 文件移回原处、删掉配套的 $I 记录文件——
+//! 这正是“还原”在磁盘上做的事。
+//!
+//! 槽位都按 Zig 自带 mingw-w64 的 shobjidl.h 数（含 IUnknown 的 3 个）：
+//!   IFileOperation：Advise 3、Unadvise 4、SetOperationFlags 5、SetOwnerWindow 9、DeleteItem 18、
+//!                   PerformOperations 21、GetAnyOperationsAborted 22
+//!   IFileOperationProgressSink：StartOperations 3 … PostDeleteItem 12 … ResumeTimer 18
+//!   IShellItem：BindToHandler 3、GetDisplayName 5
+
+const std = @import("std");
+const com = @import("com.zig");
+const win32 = @import("win32.zig");
+const shell = @import("shell.zig");
+
+const GUID = com.GUID;
+const HRESULT = com.HRESULT;
+const Item = shell.IShellItem;
+
+fn guid(comptime s: []const u8) GUID {
+    return GUID.parse("{" ++ s ++ "}");
+}
+
+const IID_IUnknown = guid("00000000-0000-0000-c000-000000000046");
+const IID_IFileOperationProgressSink = guid("04b0f1a7-9490-44bc-96e1-4296a31252e2");
+/// shlguid.h
+const BHID_SFUIObject = guid("3981e225-f559-11d3-8e3a-00c04f6837d5");
+const E_NOINTERFACE: HRESULT = @bitCast(@as(u32, 0x80004002));
+// shellapi.h
+const FOF_NOCONFIRMATION = 0x10;
+const FOF_ALLOWUNDO = 0x40;
+const FOF_WANTNUKEWARNING = 0x4000;
+// shobjidl.h
+const FOFX_RECYCLEONDELETE = 0x00080000;
+const FOFX_ADDUNDORECORD = 0x20000000;
+const SIGDN_FILESYSPATH: u32 = 0x80058000;
+// shlobj.h：SHELLFLAGSTATE 的第 3 位是 fNoConfirmRecycle
+const SSF_NOCONFIRMRECYCLE = 0x8000;
+extern "shell32" fn SHGetSettings(*u32, u32) callconv(.winapi) void;
+
+/// 用户在回收站属性里有没有勾“显示删除确认对话框”（Windows 8 起默认不勾）。
+pub fn wantsConfirmation() bool {
+    var flags: u32 = 0;
+    SHGetSettings(&flags, SSF_NOCONFIRMRECYCLE);
+    return flags & 0b100 == 0;
+}
+
+/// 一个进了回收站的条目。
+pub const Entry = struct {
+    /// 删除前的完整路径
+    original: [:0]u16,
+    /// 回收站里的它（持有一个引用）
+    item: *Item,
+};
+
+pub fn freeEntries(gpa: std.mem.Allocator, entries: []Entry) void {
+    for (entries) |e| {
+        gpa.free(e.original);
+        e.item.release();
+    }
+    gpa.free(entries);
+}
+
+// ---------------------------------------------------------------- 进度回调对象
+
+const Sink = extern struct {
+    vtbl: *const [19]*const anyopaque,
+    ctx: *Ctx,
+};
+
+const Ctx = struct {
+    gpa: std.mem.Allocator,
+    out: std.ArrayList(Entry) = .empty,
+    /// 删除前每个条目的完整路径，按 psiItem 找回原路径
+    paths: []const [:0]const u16,
+    items: []const *Item,
+};
+
+const P = ?*anyopaque;
+const W = ?[*:0]const u16;
+
+fn qi(self: *Sink, riid: *const GUID, ppv: *?*anyopaque) callconv(.winapi) HRESULT {
+    if (std.meta.eql(riid.*, IID_IUnknown) or std.meta.eql(riid.*, IID_IFileOperationProgressSink)) {
+        ppv.* = self;
+        return 0;
+    }
+    ppv.* = null;
+    return E_NOINTERFACE;
+}
+/// 对象在 recycle() 的栈上，比 IFileOperation 活得久，引用计数不需要真的计
+fn addRef(_: *Sink) callconv(.winapi) u32 {
+    return 1;
+}
+fn release(_: *Sink) callconv(.winapi) u32 {
+    return 1;
+}
+fn start(_: *Sink) callconv(.winapi) HRESULT {
+    return 0;
+}
+fn finish(_: *Sink, _: HRESULT) callconv(.winapi) HRESULT {
+    return 0;
+}
+fn preRename(_: *Sink, _: u32, _: P, _: W) callconv(.winapi) HRESULT {
+    return 0;
+}
+fn postRename(_: *Sink, _: u32, _: P, _: W, _: HRESULT, _: P) callconv(.winapi) HRESULT {
+    return 0;
+}
+fn preMoveCopy(_: *Sink, _: u32, _: P, _: P, _: W) callconv(.winapi) HRESULT {
+    return 0;
+}
+fn postMoveCopy(_: *Sink, _: u32, _: P, _: P, _: W, _: HRESULT, _: P) callconv(.winapi) HRESULT {
+    return 0;
+}
+fn preDelete(_: *Sink, _: u32, _: P) callconv(.winapi) HRESULT {
+    return 0;
+}
+fn postDelete(self: *Sink, _: u32, item: P, hr: HRESULT, newly: P) callconv(.winapi) HRESULT {
+    const c = self.ctx;
+    const n = newly orelse return 0; // 彻底删掉了（太大放不进回收站、用户在提示里选了永久删除）
+    if (hr < 0) return 0;
+    // 对回原路径：先比指针（传进去的那个），不行再按文件系统路径比（IFileOperation 可能换成自己的对象）
+    const orig = for (c.items, c.paths) |it, p| {
+        if (@intFromPtr(it) == @intFromPtr(item)) break p;
+    } else blk: {
+        const it: *Item = @ptrCast(item orelse return 0);
+        var name: ?[*:0]u16 = null;
+        if (com.call(fn (*Item, u32, *?[*:0]u16) callconv(.winapi) HRESULT, it, 5, .{ SIGDN_FILESYSPATH, &name }) < 0) return 0;
+        defer win32.CoTaskMemFree(name);
+        const got = std.mem.sliceTo(name orelse return 0, 0);
+        for (c.paths) |p| {
+            if (eqlIgnoreCase(p, got)) break :blk p;
+        }
+        return 0;
+    };
+    const dup = c.gpa.dupeSentinel(u16, orig, 0) catch return 0;
+    const ni: *Item = @ptrCast(n);
+    _ = com.call(fn (*Item) callconv(.winapi) u32, ni, 1, .{}); // AddRef
+    c.out.append(c.gpa, .{ .original = dup, .item = ni }) catch {
+        c.gpa.free(dup);
+        ni.release();
+    };
+    return 0;
+}
+fn preNew(_: *Sink, _: u32, _: P, _: W) callconv(.winapi) HRESULT {
+    return 0;
+}
+fn postNew(_: *Sink, _: u32, _: P, _: W, _: W, _: u32, _: HRESULT, _: P) callconv(.winapi) HRESULT {
+    return 0;
+}
+fn progress(_: *Sink, _: u32, _: u32) callconv(.winapi) HRESULT {
+    return 0;
+}
+fn timer(_: *Sink) callconv(.winapi) HRESULT {
+    return 0;
+}
+
+const vtbl = [19]*const anyopaque{
+    @ptrCast(&qi),          @ptrCast(&addRef),       @ptrCast(&release),
+    @ptrCast(&start),       @ptrCast(&finish),       @ptrCast(&preRename),
+    @ptrCast(&postRename),  @ptrCast(&preMoveCopy),  @ptrCast(&postMoveCopy),
+    @ptrCast(&preMoveCopy), @ptrCast(&postMoveCopy), @ptrCast(&preDelete),
+    @ptrCast(&postDelete),  @ptrCast(&preNew),       @ptrCast(&postNew),
+    @ptrCast(&progress),    @ptrCast(&timer),        @ptrCast(&timer),
+    @ptrCast(&timer),
+};
+
+// ---------------------------------------------------------------- 删除
+
+pub const Result = struct {
+    /// 进了回收站、可以撤销的条目（调用方用 freeEntries 释放）
+    entries: []Entry,
+    /// 用户在确认框或进度窗口里取消了（可能已经删了一部分）
+    aborted: bool,
+};
+
+/// 把 `paths`（完整路径）删到回收站。`confirm` 为 true 时系统先弹确认框。在 STA 线程上调用。
+pub fn recycle(gpa: std.mem.Allocator, hwnd: win32.HWND, paths: []const [:0]const u16, confirm: bool) !Result {
+    const op = try shell.IFileOperation.create();
+    defer op.release();
+    try op.setOwnerWindow(hwnd);
+    // FOF_WANTNUKEWARNING：放不进回收站、只能永久删除时仍然提示（不被 FOF_NOCONFIRMATION 吞掉）
+    var flags: u32 = FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD;
+    if (!confirm) flags |= FOF_NOCONFIRMATION;
+    try op.setOperationFlags(flags);
+
+    const items = try gpa.alloc(*Item, paths.len);
+    defer gpa.free(items);
+    var n: usize = 0;
+    defer for (items[0..n]) |it| it.release();
+    for (paths) |p| {
+        items[n] = try Item.fromPath(p.ptr);
+        n += 1;
+    }
+
+    var ctx: Ctx = .{ .gpa = gpa, .paths = paths, .items = items };
+    errdefer {
+        for (ctx.out.items) |e| {
+            gpa.free(e.original);
+            e.item.release();
+        }
+        ctx.out.deinit(gpa);
+    }
+    var sink: Sink = .{ .vtbl = &vtbl, .ctx = &ctx };
+    var cookie: u32 = 0;
+    try com.check(com.call(fn (*shell.IFileOperation, *Sink, *u32) callconv(.winapi) HRESULT, op, 3, .{ &sink, &cookie }));
+    defer _ = com.call(fn (*shell.IFileOperation, u32) callconv(.winapi) HRESULT, op, 4, .{cookie});
+    for (items) |it| try op.deleteItem(it);
+    op.performOperations() catch |e| {
+        // 用户取消也会让 PerformOperations 返回失败；已经删掉的部分照样记下来
+        if (ctx.out.items.len == 0 and !op.anyOperationsAborted()) return e;
+    };
+    return .{ .entries = try ctx.out.toOwnedSlice(gpa), .aborted = op.anyOperationsAborted() };
+}
+
+// ---------------------------------------------------------------- 还原
+
+/// 还原这些条目，返回还原成功的个数。
+pub fn restore(hwnd: win32.HWND, entries: []const Entry) usize {
+    var ok: usize = 0;
+    for (entries) |e| {
+        if (undelete(hwnd, e.item) or moveBack(e)) ok += 1;
+    }
+    return ok;
+}
+
+/// 回收站右键菜单的“还原”。
+fn undelete(hwnd: win32.HWND, item: *Item) bool {
+    var cm: ?*anyopaque = null;
+    const hr = com.call(fn (*Item, ?*anyopaque, *const GUID, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT, item, 3, .{ null, &BHID_SFUIObject, &shell.IID_IContextMenu, &cm });
+    if (hr < 0 or cm == null) return false;
+    const menu: *shell.IContextMenu = @ptrCast(cm.?);
+    defer menu.release();
+    // CMIC_MASK_FLAG_NO_UI：出错也不弹框，失败了走下面的退路
+    shell.invokeVerb(menu, hwnd, "undelete", 0x400) catch return false;
+    return true;
+}
+
+/// 退路：回收站里的 `$Rxxxx` 移回原处，删掉同名的 `$Ixxxx`（记录原路径和删除时间的那个文件）。
+fn moveBack(e: Entry) bool {
+    var name: ?[*:0]u16 = null;
+    if (com.call(fn (*Item, u32, *?[*:0]u16) callconv(.winapi) HRESULT, e.item, 5, .{ SIGDN_FILESYSPATH, &name }) < 0) return false;
+    const p = name orelse return false;
+    defer win32.CoTaskMemFree(p);
+    const path = std.mem.sliceTo(p, 0);
+    const slash = std.mem.lastIndexOfScalar(u16, path, '\\') orelse return false;
+    if (path.len < slash + 3 or path[slash + 1] != '$' or path[slash + 2] != 'R') return false;
+    if (!win32.MoveFileExW(p, e.original.ptr, 0).toBool()) return false;
+    var buf: [32768]u16 = undefined;
+    if (path.len < buf.len) {
+        @memcpy(buf[0..path.len], path);
+        buf[slash + 2] = 'I';
+        buf[path.len] = 0;
+        const info = buf[0..path.len :0];
+        const attrs = win32.GetFileAttributesW(info);
+        if (attrs != win32.INVALID_FILE_ATTRIBUTES) _ = DeleteFileW(info.ptr);
+    }
+    return true;
+}
+
+extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) win32.BOOL;
+
+fn eqlIgnoreCase(a: []const u16, b: []const u16) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        const fx = if (x >= 'a' and x <= 'z') x - 32 else x;
+        const fy = if (y >= 'a' and y <= 'z') y - 32 else y;
+        if (fx != fy) return false;
+    }
+    return true;
+}

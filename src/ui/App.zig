@@ -32,6 +32,8 @@ const searchbox = @import("searchbox.zig");
 const split_mod = @import("split.zig");
 const grid = @import("grid.zig");
 const preview_mod = @import("preview.zig");
+const undo_mod = @import("undo.zig");
+const recycle = @import("../platform/win/recycle.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -183,6 +185,8 @@ edit_font: ?win32.HFONT = null,
 edit_brush: ?win32.HBRUSH = null,
 edit_brush_color: u32 = 0,
 edit_name: std.ArrayList(u16) = .empty,
+/// 批量重命名：选中多项时按 F2，除了正在编辑的那个以外的其他选中项（列表里的名字）
+rename_batch: std.ArrayList([]u16) = .empty,
 /// 编辑框是在重命名还是在输入地址
 edit_kind: EditKind = .rename,
 /// 地址栏面包屑（见 address.zig），换目录时重建
@@ -195,6 +199,8 @@ nav: navpane.Pane = .{},
 tabs: tabs_mod.Tabs = .{},
 /// 搜索框（见 searchbox.zig）
 search: searchbox.State = .{},
+/// 撤销 / 重做（undo.zig）
+undo: undo_mod.Stack = .{},
 /// 双栏（见 split.zig）
 split: split_mod.Split = .{},
 preview: preview_mod.Preview = .{},
@@ -385,7 +391,7 @@ pub fn refreshSilent(self: *App) void {
 }
 
 /// 用已经设好的 keep_* / select_after_load 重扫。
-fn reloadSilent(self: *App) void {
+pub fn reloadSilent(self: *App) void {
     var buf: [core.path.max_len]u16 = undefined;
     const p = buf[0..self.path.items.len];
     @memcpy(p, self.path.items);
@@ -393,7 +399,7 @@ fn reloadSilent(self: *App) void {
 }
 
 /// 扫描完成后只选中并聚焦 `name`（新建、重命名之后）。
-fn keepOnly(self: *App, name: []const u16, rename: bool) void {
+pub fn keepOnly(self: *App, name: []const u16, rename: bool) void {
     self.clearKeep();
     self.select_after_load.clearRetainingCapacity();
     self.select_after_load.appendSlice(self.gpa, name) catch {};
@@ -936,6 +942,8 @@ fn onKey(self: *App, vk: usize) !void {
         '9' => return tabs_mod.activate(self, tabs_mod.count(self) - 1),
         'N' => if (shift) return self.newFolder(),
         'R' => return self.refresh(),
+        'Z' => return undo_mod.undo(self),
+        'Y' => return undo_mod.redo(self),
         win32.VK_OEM_5 => return split_mod.toggle(self), // Ctrl+\
         ' ' => if (self.focus) |row| {
             self.selected.toggle(self.rowIdx(row));
@@ -945,7 +953,7 @@ fn onKey(self: *App, vk: usize) !void {
         else => {},
     };
     switch (vk) {
-        win32.VK_DELETE => if (shift) self.deletePermanently() else self.invokeOnSelection("delete"),
+        win32.VK_DELETE => if (shift) self.deletePermanently() else self.recycleSelection(),
         win32.VK_F2 => self.beginRename(),
         win32.VK_F4 => addressbar.beginEdit(self),
         win32.VK_F3 => searchbox.beginEdit(self),
@@ -1460,6 +1468,7 @@ fn onCopyDone(self: *App, job: *CopyJob) void {
         self.setNotice("已{s} {d} 个文件、{d} 个文件夹，用时 {d:.0} ms；{d} 个项目{s}失败（{s}）", .{ verb, files, dirs, job.elapsed_ms, failed, verb, name }, true);
     } else {
         self.setNotice("已{s} {d} 个文件、{d} 个文件夹，用时 {d:.0} ms", .{ verb, files, dirs, job.elapsed_ms }, false);
+        recordCopy(self, job);
         // 剪切的东西粘贴完就清空剪贴板（资源管理器的行为），避免再粘贴一次时找不到源文件
         if (job.move and win32.OpenClipboard(self.hwnd).toBool()) {
             _ = win32.EmptyClipboard();
@@ -1483,7 +1492,28 @@ fn onCopyDone(self: *App, job: *CopyJob) void {
     }
 }
 
-fn eqlIgnoreCase(a: []const u16, b: []const u16) bool {
+fn recordCopy(self: *App, job: *const CopyJob) void {
+    const gpa = self.gpa;
+    const names = undo_mod.dupeNames(gpa, @ptrCast(job.names)) catch return;
+    const dst = gpa.dupe(u16, job.dst_dir) catch {
+        for (names) |n| gpa.free(n);
+        gpa.free(names);
+        return;
+    };
+    if (job.move) {
+        const src = gpa.dupe(u16, job.src_dir) catch {
+            gpa.free(dst);
+            for (names) |n| gpa.free(n);
+            gpa.free(names);
+            return;
+        };
+        self.undo.push(gpa, .{ .move = .{ .src_dir = src, .dst_dir = dst, .names = names } });
+    } else {
+        self.undo.push(gpa, .{ .copy = .{ .dst_dir = dst, .names = names } });
+    }
+}
+
+pub fn eqlIgnoreCase(a: []const u16, b: []const u16) bool {
     return a.len == b.len and startsWithIgnoreCase(a, b);
 }
 
@@ -1532,6 +1562,8 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     if (cm.verb(id - first, &vb)) |v| {
         // “重命名”自己做（原地编辑框），Shell 的重命名需要它自己的视图窗口
         if (std.mem.eql(u16, v, L("rename"))) return self.beginRename();
+        // “删除”走和 Delete 键一样的路径，才能 Ctrl+Z 还原（按住 Shift 点的是永久删除，交给 Shell）
+        if (on_selection and std.mem.eql(u16, v, L("delete")) and !keyDown(win32.VK_SHIFT)) return self.recycleSelection();
         // 空白处菜单的“粘贴”走和 Ctrl+V 一样的路径（能自己并行复制时就不交给 Shell）
         if (!on_selection and std.mem.eql(u16, v, L("paste"))) return self.pasteHere();
     }
@@ -1688,6 +1720,11 @@ fn newFolder(self: *App) void {
         const full = core.path.join(buf[0..core.path.max_len], self.path.items, name) catch return;
         buf[full.len] = 0;
         if (win32.CreateDirectoryW(buf[0..full.len :0], null).toBool()) {
+            if (self.gpa.dupe(u16, self.path.items)) |d| {
+                if (self.gpa.dupe(u16, name)) |nm| {
+                    self.undo.push(self.gpa, .{ .new_folder = .{ .dir = d, .name = nm } });
+                } else |_| self.gpa.free(d);
+            } else |_| {}
             self.keepOnly(name, true);
             self.reloadSilent();
             return;
@@ -1705,7 +1742,19 @@ fn beginRename(self: *App) void {
     const idx = self.rowIdx(row);
     const full = self.list.name(idx);
     const name = self.list.baseName(idx);
-    self.selectOnly(row);
+    self.clearBatch();
+    // 选中了多项、焦点在其中：批量重命名（资源管理器的做法：都改成“新名字 (n)”，各自保留扩展名）
+    if (self.selected.count() > 1 and self.selected.isSet(idx)) {
+        var it = self.selected.iterator(.{});
+        while (it.next()) |i| {
+            if (i == idx) continue;
+            const d = self.gpa.dupe(u16, self.list.name(@intCast(i))) catch break;
+            self.rename_batch.append(self.gpa, d) catch {
+                self.gpa.free(d);
+                break;
+            };
+        }
+    } else self.selectOnly(row);
     self.ensureVisible();
     self.invalidate();
 
@@ -1801,7 +1850,12 @@ fn endEdit(self: *App, how: EditEnd) void {
     _ = win32.DestroyWindow(edit);
     if (had_focus) _ = win32.SetFocus(self.hwnd);
     switch (self.edit_kind) {
-        .rename => if (how != .cancel) self.doRename(self.edit_name.items, buf[0..got]),
+        .rename => {
+            if (how != .cancel) {
+                if (self.rename_batch.items.len > 0) self.doBatchRename(buf[0..got]) else self.doRename(self.edit_name.items, buf[0..got]);
+            }
+            self.clearBatch();
+        },
         .address => if (how == .enter) addressbar.commit(self, buf[0..got]),
         .search => searchbox.onEditEnd(self, buf[0..got], how == .cancel),
     }
@@ -1828,8 +1882,155 @@ fn doRename(self: *App, old: []const u16, new_raw: []const u16) void {
         const err = std.os.windows.GetLastError();
         return self.setNotice("重命名失败（{t}）", .{err}, true);
     }
+    recordRename(self, pa, pb);
     self.keepOnly(new, false);
     self.reloadSilent();
+}
+
+fn isDirAt(buf: *[core.path.max_len + 1]u16, dir: []const u16, name: []const u16) bool {
+    const p = core.path.join(buf[0..core.path.max_len], dir, name) catch return false;
+    buf[p.len] = 0;
+    const attrs = win32.GetFileAttributesW(buf[0..p.len :0]);
+    return attrs != win32.INVALID_FILE_ATTRIBUTES and attrs & win32.FILE_ATTRIBUTE_DIRECTORY != 0;
+}
+
+fn clearBatch(self: *App) void {
+    for (self.rename_batch.items) |n| self.gpa.free(n);
+    self.rename_batch.clearRetainingCapacity();
+}
+
+fn extOf(name: []const u16, is_dir: bool) []const u16 {
+    if (is_dir) return name[name.len..];
+    const d = std.mem.lastIndexOfScalar(u16, name, '.') orelse return name[name.len..];
+    return if (d == 0) name[name.len..] else name[d..];
+}
+
+/// 批量重命名：正在编辑的那项是“新名字 (1)”，其他选中项按列表顺序 (2)、(3)……；每项保留自己的扩展名。
+/// 目标名字已经存在的那项跳过。整批记一条撤销。
+fn doBatchRename(self: *App, new_raw: []const u16) void {
+    const gpa = self.gpa;
+    var base = std.mem.trim(u16, new_raw, &.{' '});
+    while (base.len > 0 and base[base.len - 1] == '.') base = base[0 .. base.len - 1];
+    if (base.len == 0) return;
+    if (std.mem.indexOfAny(u16, base, L("\\/:*?\"<>|")) != null) {
+        return self.setNotice("文件名不能包含下列任何字符：\\ / : * ? \" < > |", .{}, true);
+    }
+    // 打的名字带着正在编辑那项的扩展名：去掉（每项用自己的）
+    const first_name = self.edit_name.items;
+    const first_leaf = first_name[(if (std.mem.lastIndexOfScalar(u16, first_name, '\\')) |i| i + 1 else 0)..];
+    var a: [core.path.max_len + 1]u16 = undefined;
+    var b: [core.path.max_len + 1]u16 = undefined;
+    const first_is_dir = isDirAt(&a, self.path.items, first_name);
+    const first_ext = extOf(first_leaf, first_is_dir);
+    if (first_ext.len > 0 and base.len > first_ext.len and eqlIgnoreCase(base[base.len - first_ext.len ..], first_ext)) base = base[0 .. base.len - first_ext.len];
+
+    var from: std.ArrayList([]u16) = .empty;
+    var to: std.ArrayList([]u16) = .empty;
+    defer {
+        for (from.items) |x| gpa.free(x);
+        for (to.items) |x| gpa.free(x);
+        from.deinit(gpa);
+        to.deinit(gpa);
+    }
+    var nb: [300]u16 = undefined;
+    var k: usize = 0;
+    var failed: usize = 0;
+    var first_new: []const u16 = &.{};
+    const all = gpa.alloc([]const u16, self.rename_batch.items.len + 1) catch return;
+    defer gpa.free(all);
+    all[0] = first_name;
+    for (self.rename_batch.items, all[1..]) |n, *d| d.* = n;
+    for (all) |name| {
+        k += 1;
+        const leaf_start = (if (std.mem.lastIndexOfScalar(u16, name, '\\')) |i| i + 1 else 0);
+        const is_dir = isDirAt(&a, self.path.items, name);
+        const ext = extOf(name[leaf_start..], is_dir);
+        var tmp: [24]u8 = undefined;
+        const suffix = std.fmt.bufPrint(&tmp, " ({d})", .{k}) catch unreachable;
+        if (base.len + suffix.len + ext.len > nb.len) {
+            failed += 1;
+            continue;
+        }
+        @memcpy(nb[0..base.len], base);
+        for (suffix, 0..) |c, i| nb[base.len + i] = c;
+        @memcpy(nb[base.len + suffix.len ..][0..ext.len], ext);
+        const new_leaf = nb[0 .. base.len + suffix.len + ext.len];
+        const pa = core.path.join(a[0..core.path.max_len], self.path.items, name) catch continue;
+        a[pa.len] = 0;
+        const dir_end = std.mem.lastIndexOfScalar(u16, pa, '\\').? + 1;
+        const pb = core.path.join(b[0..core.path.max_len], pa[0..dir_end], new_leaf) catch continue;
+        b[pb.len] = 0;
+        if (!win32.MoveFileExW(a[0..pa.len :0], b[0..pb.len :0], 0).toBool()) {
+            failed += 1;
+            continue;
+        }
+        const f = gpa.dupe(u16, pa) catch continue;
+        from.append(gpa, f) catch {
+            gpa.free(f);
+            continue;
+        };
+        const t = gpa.dupe(u16, pb) catch {
+            gpa.free(from.pop().?);
+            continue;
+        };
+        to.append(gpa, t) catch {
+            gpa.free(t);
+            gpa.free(from.pop().?);
+            continue;
+        };
+        if (k == 1) first_new = t[t.len - new_leaf.len ..];
+    }
+    if (from.items.len > 0) {
+        const f = from.toOwnedSlice(gpa) catch return;
+        const t = to.toOwnedSlice(gpa) catch {
+            for (f) |x| gpa.free(x);
+            gpa.free(f);
+            return;
+        };
+        self.undo.push(gpa, .{ .rename = .{ .from = f, .to = t } });
+    }
+    if (failed > 0) self.setNotice("{d} 个项目没有重命名（同名项目已存在或名字太长）", .{failed}, true);
+    if (self.search.active) return searchbox.rerun(self);
+    if (first_new.len > 0) self.keepOnly(first_new, false);
+    self.reloadSilent();
+}
+
+fn recordRename(self: *App, from_full: []const u16, to_full: []const u16) void {
+    const f = undo_mod.dupeNames(self.gpa, &.{from_full}) catch return;
+    const t = undo_mod.dupeNames(self.gpa, &.{to_full}) catch {
+        self.gpa.free(f[0]);
+        self.gpa.free(f);
+        return;
+    };
+    self.undo.push(self.gpa, .{ .rename = .{ .from = f, .to = t } });
+}
+
+/// Delete：删到回收站（可以 Ctrl+Z 还原）。按用户在回收站属性里的设置决定要不要确认框。
+fn recycleSelection(self: *App) void {
+    if (self.selected.count() == 0 or self.path.items.len == 0) return;
+    self.endRename(true);
+    var paths: std.ArrayList([:0]const u16) = .empty;
+    defer {
+        for (paths.items) |p| self.gpa.free(p);
+        paths.deinit(self.gpa);
+    }
+    const buf = self.gpa.create([core.path.max_len + 1]u16) catch return;
+    defer self.gpa.destroy(buf);
+    var it = self.selected.iterator(.{});
+    while (it.next()) |idx| {
+        const p = self.fullPathZ(buf, @intCast(idx)) orelse continue;
+        const d = self.gpa.dupeSentinel(u16, p, 0) catch return;
+        paths.append(self.gpa, d) catch {
+            self.gpa.free(d);
+            return;
+        };
+    }
+    if (paths.items.len == 0) return;
+    const res = recycle.recycle(self.gpa, self.hwnd, paths.items, recycle.wantsConfirmation()) catch |e| return self.shellFailed("删除", e);
+    if (res.entries.len > 0) {
+        self.undo.push(self.gpa, .{ .recycle = res.entries });
+    } else self.gpa.free(res.entries);
+    if (self.search.active) searchbox.rerun(self) else self.reloadSilent();
 }
 
 fn editColors(self: *App, hdc: win32.HDC) win32.LRESULT {
@@ -2071,6 +2272,9 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.icons.deinit();
             self.icons_big.deinit();
             self.preview.deinit(self.gpa);
+            self.undo.deinit(self.gpa);
+            self.clearBatch();
+            self.rename_batch.deinit(self.gpa);
             win32.PostQuitMessage(0);
             return 0;
         },

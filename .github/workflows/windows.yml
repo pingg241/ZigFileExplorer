@@ -58,7 +58,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -246,6 +246,48 @@ jobs:
           WaitFor { -not (Test-Path (Join-Path $py.FullName '重庆旅行.txt')) } '全拼 chongqinglvx（多音字“重”）搜到子文件夹里的“重庆旅行.txt”并删掉'
           if (-not (Test-Path (Join-Path $root 'pinyin\notes.txt'))) { Snap "e2e-fail"; throw "拼音搜索：notes.txt 也被删了" }
           "✓ 拼音搜索"
+
+          # 撤销 / 重做：Delete 删到回收站 → Ctrl+Z 还原 → Ctrl+Y 再删 → Ctrl+Z；批量重命名 → Ctrl+Z；新建文件夹 → Ctrl+Z
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          $ud = New-Item -ItemType Directory -Force (Join-Path $root 'undo')
+          foreach ($n in 'a','b','c') { Set-Content -Path (Join-Path $ud.FullName "$n.txt") -Value $n }
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($ud.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('a')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+          Start-Sleep -Milliseconds 1500
+          # 万一这台机器开着“删除确认”：y 确认；没有对话框时 y 只是按名字跳转，不会做别的
+          if (Test-Path (Join-Path $ud.FullName 'a.txt')) { [System.Windows.Forms.SendKeys]::SendWait('y') }
+          WaitFor { -not (Test-Path (Join-Path $ud.FullName 'a.txt')) } 'Delete 把 a.txt 删到回收站'
+          Snap "e2e-recycled"
+          [System.Windows.Forms.SendKeys]::SendWait('^z')
+          WaitFor { Test-Path (Join-Path $ud.FullName 'a.txt') } 'Ctrl+Z 从回收站还原 a.txt'
+          [System.Windows.Forms.SendKeys]::SendWait('^y')
+          WaitFor { -not (Test-Path (Join-Path $ud.FullName 'a.txt')) } 'Ctrl+Y 重做删除'
+          [System.Windows.Forms.SendKeys]::SendWait('^z')
+          WaitFor { Test-Path (Join-Path $ud.FullName 'a.txt') } '再按 Ctrl+Z 又还原了'
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('a')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^a')
+          [System.Windows.Forms.SendKeys]::SendWait('{F2}')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('pic{ENTER}')
+          WaitFor { (Test-Path (Join-Path $ud.FullName 'pic (1).txt')) -and (Test-Path (Join-Path $ud.FullName 'pic (2).txt')) -and (Test-Path (Join-Path $ud.FullName 'pic (3).txt')) } '选中 3 个按 F2 批量重命名成 pic (1).txt … pic (3).txt'
+          Start-Sleep -Milliseconds 500
+          Snap "e2e-batch-rename"
+          [System.Windows.Forms.SendKeys]::SendWait('^z')
+          WaitFor { (Test-Path (Join-Path $ud.FullName 'a.txt')) -and (Test-Path (Join-Path $ud.FullName 'b.txt')) -and (Test-Path (Join-Path $ud.FullName 'c.txt')) } 'Ctrl+Z 撤销批量重命名'
+          [System.Windows.Forms.SendKeys]::SendWait('^+n')
+          WaitFor { Test-Path (Join-Path $ud.FullName '新建文件夹') } '新建文件夹'
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^z')
+          WaitFor { -not (Test-Path (Join-Path $ud.FullName '新建文件夹')) } 'Ctrl+Z 撤销新建文件夹'
+          if (-not $p.HasExited) { "✓ 撤销 / 重做" } else { throw "zfe 退出了" }
 
           # 双栏：Ctrl+\ 打开，Tab 切换当前栏；左栏 Ctrl+A Ctrl+C，切到右栏 Ctrl+V
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
