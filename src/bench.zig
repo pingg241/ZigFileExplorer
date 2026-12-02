@@ -31,6 +31,7 @@ const recycle_op = @import("platform/win/recycle.zig");
 const recyclebin = @import("platform/win/recyclebin.zig");
 const ziparchive = @import("platform/win/ziparchive.zig");
 const zipcreate = @import("platform/win/zipcreate.zig");
+const tarcreate = @import("platform/win/tarcreate.zig");
 const typename = @import("ui/typename.zig");
 const foldersize = @import("platform/win/foldersize.zig");
 const contentsearch = @import("platform/win/contentsearch.zig");
@@ -125,6 +126,7 @@ pub fn main(init: std.process.Init) !void {
     try benchLnk(base_z);
     try benchLibraries(base_z);
     try benchNetwork();
+    try benchTarCreate(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -3729,4 +3731,109 @@ fn shellNetwork(a: std.mem.Allocator, names: *std.ArrayList([]u16)) !void {
             try names.append(a, try a.dupe(u16, std.mem.span(str.?)));
         }
     }
+}
+
+// ============================================================================ 29. 新建 tar / tar.gz
+
+fn benchTarCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
+    try out.print("\n### 29. 新建 tar / tar.gz（“压缩为 TAR / TAR.GZ 文件”）\n\n", .{});
+    // 源：第 15 节建的那个文件夹（文本类、压不动的随机数据、一个 40 MiB 的大文件）
+    var src: PathBuf = .{};
+    _ = src.set(base);
+    src.push(L("zipsrc"));
+    if (win32.GetFileAttributesW(src.z()) == win32.INVALID_FILE_ATTRIBUTES) {
+        try out.print("（跳过：第 15 节的源文件夹不在了）\n", .{});
+        return;
+    }
+    var src_count: TreeCount = .{};
+    countTree(gpa, src.slice(), &src_count);
+    var tops: std.ArrayList([]const u16) = .empty;
+    defer {
+        for (tops.items) |t| gpa.free(t);
+        tops.deinit(gpa);
+    }
+    for (0..12) |d| {
+        var dp: PathBuf = .{};
+        _ = dp.set(src.slice());
+        dp.pushAscii("dir{d}", .{d});
+        try tops.append(gpa, try gpa.dupe(u16, dp.slice()));
+    }
+    for (0..40) |f| {
+        var fp: PathBuf = .{};
+        _ = fp.set(src.slice());
+        fp.pushAscii("blob{d}.bin", .{f});
+        try tops.append(gpa, try gpa.dupe(u16, fp.slice()));
+    }
+    {
+        var fp: PathBuf = .{};
+        _ = fp.set(src.slice());
+        fp.push(L("big.log"));
+        try tops.append(gpa, try gpa.dupe(u16, fp.slice()));
+    }
+    try out.print("源文件夹：{d} 个文件，共 {d:.1} MiB。解开核对一律用系统的 tar.exe（libarchive，换一个实现来读）。\n\n", .{ src_count.files, @as(f64, @floatFromInt(src_count.bytes)) / (1024 * 1024) });
+    try out.print("| 做法 | 耗时 | 大小 | tar.exe 解开后文件 | 解开后字节 |\n|---|---:|---:|---:|---:|\n", .{});
+    try out.flush();
+
+    const cpus = @min(16, std.Thread.getCpuCount() catch 4);
+    const Variant = struct { name: []const u8, format: tarcreate.Format, threads: usize, file: []const u16, check: []const u16 };
+    const variants = [_]Variant{
+        .{ .name = "**zfe tar.gz：分段并行压缩（每 1 MiB 一个 gzip 成员）**", .format = .tar_gz, .threads = cpus, .file = L("new-ours.tar.gz"), .check = L("new-tgz-x") },
+        .{ .name = "zfe tar.gz：单线程", .format = .tar_gz, .threads = 1, .file = L("new-ours1.tar.gz"), .check = L("new-tgz1-x") },
+        .{ .name = "**zfe tar：分段并行写**", .format = .tar, .threads = cpus, .file = L("new-ours.tar"), .check = L("new-tar-x") },
+    };
+    var ok_all = true;
+    for (variants) |v| {
+        var zp: PathBuf = .{};
+        _ = zp.set(base);
+        zp.push(v.file);
+        var st: tarcreate.Stats = .{};
+        const t0 = qpc();
+        const res = tarcreate.create(gpa, tops.items, zp.z(), .{ .format = v.format, .threads = v.threads }, &st);
+        const ms = msSince(t0);
+        var tc: TreeCount = .{};
+        if (res) |_| {
+            var xp: PathBuf = .{};
+            _ = xp.set(base);
+            xp.push(v.check);
+            _ = win32.CreateDirectoryW(xp.z(), null);
+            var cmd: std.ArrayList(u16) = .empty;
+            defer cmd.deinit(gpa);
+            try cmd.appendSlice(gpa, if (v.format == .tar) L("tar.exe -xf \"") else L("tar.exe -xzf \""));
+            try cmd.appendSlice(gpa, zp.slice());
+            try cmd.appendSlice(gpa, L("\" -C \""));
+            try cmd.appendSlice(gpa, xp.slice());
+            try cmd.appendSlice(gpa, L("\""));
+            const code = runCmd(cmd.items) catch 999;
+            if (code != 0) try out.print("（tar.exe 解开 {s} 的退出码 {d}）\n", .{ v.name, code });
+            countTree(gpa, xp.slice(), &tc);
+        } else |e| try out.print("（{s} 失败：{t}）\n", .{ v.name, e });
+        if (tc.files != src_count.files or tc.bytes != src_count.bytes) ok_all = false;
+        try out.print("| {s}（{d} 线程） | {d:.0} ms | {d:.1} MiB | {d} | {d} |\n", .{ v.name, v.threads, ms, @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024), tc.files, tc.bytes });
+        try out.flush();
+    }
+    // 系统的 tar.exe 自己打包（-C 到源文件夹，打包里面的全部）
+    const Sys = struct { name: []const u8, flags: []const u16, file: []const u16 };
+    const sys = [_]Sys{
+        .{ .name = "Windows 自带 tar.exe -czf（bsdtar / libarchive）", .flags = L("tar.exe -czf \""), .file = L("new-bsdtar.tar.gz") },
+        .{ .name = "Windows 自带 tar.exe -cf", .flags = L("tar.exe -cf \""), .file = L("new-bsdtar.tar") },
+    };
+    for (sys) |v| {
+        var zp: PathBuf = .{};
+        _ = zp.set(base);
+        zp.push(v.file);
+        var cmd: std.ArrayList(u16) = .empty;
+        defer cmd.deinit(gpa);
+        try cmd.appendSlice(gpa, v.flags);
+        try cmd.appendSlice(gpa, zp.slice());
+        try cmd.appendSlice(gpa, L("\" -C \""));
+        try cmd.appendSlice(gpa, src.slice());
+        try cmd.appendSlice(gpa, L("\" ."));
+        const t0 = qpc();
+        const code = runCmd(cmd.items) catch 999;
+        const ms = msSince(t0);
+        try out.print("| {s}{s} | {d:.0} ms | {d:.1} MiB | | |\n", .{ v.name, if (code != 0) "（报错）" else "", ms, @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024) });
+        try out.flush();
+    }
+    try out.print("\n检查：源 {d} 个文件 {d} 字节；zfe 打的包 tar.exe 解开后{s}。\n", .{ src_count.files, src_count.bytes, if (ok_all) "文件数、字节数都一致" else "**不一致**" });
+    try out.flush();
 }

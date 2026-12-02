@@ -31,10 +31,25 @@ pub fn decompress(gpa: std.mem.Allocator, kind: Kind, bytes: []const u8, limit: 
     return switch (kind) {
         .plain => unreachable,
         .gzip => blk: {
+            // 可能是几个 gzip 成员首尾相接（RFC 1952 第 2.2 节；zfe 自己多线程压的 tar.gz 就是这样）：
+            // 一个成员解完，后面还是 1F 8B 就接着解
             const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
             defer gpa.free(window);
-            var d: std.compress.flate.Decompress = .init(&in, .gzip, window);
-            break :blk readAll(gpa, &d.reader, limit);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(gpa);
+            while (true) {
+                var d: std.compress.flate.Decompress = .init(&in, .gzip, window);
+                const part = try readAll(gpa, &d.reader, limit - out.items.len);
+                if (out.items.len == 0) {
+                    out = .fromOwnedSlice(part); // 只有一个成员（最常见）：不再复制
+                } else {
+                    defer gpa.free(part);
+                    try out.appendSlice(gpa, part);
+                }
+                const rest = in.buffered();
+                if (rest.len < 2 or rest[0] != 0x1F or rest[1] != 0x8B) break;
+            }
+            break :blk out.toOwnedSlice(gpa);
         },
         .xz => blk: {
             if (xz.decompress(gpa, gpa, bytes, limit, threads)) |out| {
@@ -131,6 +146,126 @@ pub fn unixToFiletime(secs: i64) i64 {
     return secs * 10_000_000 + 116_444_736_000_000_000;
 }
 
+// ---------------------------------------------------------------- 写（新建 tar）
+//
+// 头格式按 POSIX pax（https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html）：
+// 名字是 ASCII、不超过 100 字节、大小放得进 11 位八进制（< 8 GiB）时只写一个 ustar 块；
+// 否则前面加一个 PAX 扩展头（typeflag 'x'），记录里的 path 是 UTF-8、size 是十进制。
+// 中文名一定走 PAX：ustar 字段里的非 ASCII 字节，libarchive（tar.exe、资源管理器）在 Windows 上
+// 会按当前代码页解释，中文名就乱了；PAX 的 path 规定是 UTF-8。
+
+pub const block = 512;
+const max_octal11: u64 = 0o77777777777;
+
+fn roundUp(n: u64) u64 {
+    return (n + block - 1) / block * block;
+}
+
+/// 数据占的字节数（按 512 补齐）。
+pub fn paddedSize(size: u64) u64 {
+    return roundUp(size);
+}
+
+fn needsPax(name: []const u8, size: u64) bool {
+    if (name.len > 100 or size > max_octal11) return true;
+    for (name) |c| if (c >= 0x80) return true;
+    return false;
+}
+
+/// 一条 PAX 记录 "<长度> <键>=<值>\n" 的长度（长度里包含它自己的十进制位数）。
+fn recordLen(key_len: usize, val_len: usize) usize {
+    const rest = key_len + val_len + 3;
+    var d: usize = 1;
+    while (true) : (d += 1) {
+        const total = rest + d;
+        if (std.math.log10_int(total) + 1 == d) return total;
+    }
+}
+
+fn decimalLen(v: u64) usize {
+    return if (v == 0) 1 else std.math.log10_int(v) + 1;
+}
+
+fn paxDataLen(name: []const u8, size: u64) usize {
+    var n = recordLen("path".len, name.len);
+    if (size > max_octal11) n += recordLen("size".len, decimalLen(size));
+    return n;
+}
+
+/// 一个条目的头（含 PAX 扩展头）一共多少字节。
+pub fn headerLen(name: []const u8, size: u64) usize {
+    if (!needsPax(name, size)) return block;
+    return 2 * block + @as(usize, @intCast(roundUp(paxDataLen(name, size))));
+}
+
+pub const NewEntry = struct {
+    /// UTF-8，`/` 分隔；文件夹以 `/` 结尾
+    name: []const u8,
+    size: u64 = 0,
+    /// Unix 秒
+    mtime: i64 = 0,
+    mode: u32 = 0o644,
+    dir: bool = false,
+};
+
+/// 把条目头写进 `out`（长度至少 `headerLen`），返回写了的部分。
+pub fn writeHeader(out: []u8, e: NewEntry) []u8 {
+    const len = headerLen(e.name, e.size);
+    const h = out[0..len];
+    @memset(h, 0);
+    var at: usize = 0;
+    if (needsPax(e.name, e.size)) {
+        const data_len = paxDataLen(e.name, e.size);
+        ustar(h[0..block], "././@PaxHeader", data_len, e.mtime, 0o644, 'x');
+        var w: std.Io.Writer = .fixed(h[block..][0..data_len]);
+        w.print("{d} path={s}\n", .{ recordLen(4, e.name.len), e.name }) catch unreachable;
+        if (e.size > max_octal11) w.print("{d} size={d}\n", .{ recordLen(4, decimalLen(e.size)), e.size }) catch unreachable;
+        at = block + @as(usize, @intCast(roundUp(data_len)));
+    }
+    // ustar 头里的名字：放得下的 ASCII 部分（真正的名字在 PAX 里）
+    var fallback: [100]u8 = undefined;
+    const n = @min(e.name.len, 100);
+    for (fallback[0..n], e.name[0..n]) |*d, c| d.* = if (c < 0x80) c else '_';
+    ustar(h[at..][0..block], fallback[0..n], if (e.size > max_octal11) 0 else e.size, e.mtime, e.mode, if (e.dir) '5' else '0');
+    return h;
+}
+
+fn octal(field: []u8, v: u64) void {
+    // 右对齐、前补 0，最后一个字节是 NUL
+    var x = v;
+    var i = field.len - 1;
+    field[i] = 0;
+    while (i > 0) {
+        i -= 1;
+        field[i] = '0' + @as(u8, @intCast(x & 7));
+        x >>= 3;
+    }
+}
+
+fn ustar(h: *[block]u8, name: []const u8, size: u64, mtime: i64, mode: u32, typeflag: u8) void {
+    @memcpy(h[0..name.len], name);
+    octal(h[100..108], mode);
+    octal(h[108..116], 0); // uid
+    octal(h[116..124], 0); // gid
+    octal(h[124..136], size);
+    octal(h[136..148], @intCast(@max(0, mtime)));
+    h[156] = typeflag;
+    @memcpy(h[257..263], "ustar\x00");
+    @memcpy(h[263..265], "00");
+    // 校验和：校验和字段按 8 个空格算，所有字节相加，写成 6 位八进制 + NUL + 空格
+    @memset(h[148..156], ' ');
+    var sum: u32 = 0;
+    for (h) |c| sum += c;
+    octal(h[148..155], sum);
+    h[155] = ' ';
+}
+
+/// FILETIME（100 ns，自 1601 年起）→ Unix 秒。
+pub fn filetimeToUnix(ft: i64) i64 {
+    if (ft <= 116_444_736_000_000_000) return 0;
+    return @divFloor(ft - 116_444_736_000_000_000, 10_000_000);
+}
+
 // ---------------------------------------------------------------- tests
 
 const t = std.testing;
@@ -190,6 +325,17 @@ test "gzip tar" {
     defer gpa.free(out);
     try t.expectEqualSlices(u8, raw, out);
     try t.expectError(error.TooBig, decompress(gpa, .gzip, gz, 100, 1));
+
+    // 两个成员首尾相接：解出来是两段拼起来
+    var two: std.ArrayList(u8) = .empty;
+    defer two.deinit(gpa);
+    try two.appendSlice(gpa, gz);
+    try two.appendSlice(gpa, gz);
+    const both = try decompress(gpa, .gzip, two.items, 1 << 20, 1);
+    defer gpa.free(both);
+    try t.expectEqual(2 * raw.len, both.len);
+    try t.expectEqualSlices(u8, raw, both[raw.len..]);
+    try t.expectError(error.TooBig, decompress(gpa, .gzip, two.items, raw.len + 10, 1));
     try t.expect(detect("not a tar") == null);
 }
 
@@ -198,4 +344,52 @@ test "xz 走自己的解码器" {
     const out = try decompress(gpa, .xz, @embedFile("testdata/plain.xz"), 1 << 30, 4);
     defer gpa.free(out);
     try std.testing.expectEqualSlices(u8, @embedFile("testdata/lzma_plain.bin"), out);
+}
+
+test "写 tar 头：ASCII 短名一个块，中文名和长名走 PAX，std.tar 读回来一样" {
+    const gpa = t.allocator;
+    const long = "d/" ++ @as([180]u8, @splat('x')) ++ ".txt";
+    const entries = [_]NewEntry{
+        .{ .name = "d/", .dir = true, .mtime = 1_700_000_000, .mode = 0o755 },
+        .{ .name = "d/a.txt", .size = 5, .mtime = 1_700_000_100 },
+        .{ .name = "d/中文名.txt", .size = 3, .mtime = 1_700_000_200, .mode = 0o444 },
+        .{ .name = long, .size = 0 },
+    };
+    const datas = [_][]const u8{ "", "hello", "abc", "" };
+    try t.expectEqual(@as(usize, block), headerLen("d/a.txt", 5));
+    try t.expect(headerLen("d/中文名.txt", 3) > block);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var hb: [4096]u8 = undefined;
+    for (entries, datas) |e, d| {
+        try out.appendSlice(gpa, writeHeader(&hb, e));
+        try out.appendSlice(gpa, d);
+        try out.appendNTimes(gpa, 0, @intCast(paddedSize(d.len) - d.len));
+    }
+    try out.appendNTimes(gpa, 0, 1024);
+    try t.expectEqual(@as(usize, 0), out.items.len % block);
+
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(gpa);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    try list(gpa, out.items, &items, &names);
+    try t.expectEqual(@as(usize, 4), items.items.len);
+    try t.expectEqualStrings("d", items.items[0].name);
+    try t.expect(items.items[0].dir);
+    try t.expectEqualStrings("d/a.txt", items.items[1].name);
+    try t.expectEqualStrings("hello", out.items[items.items[1].off..][0..5]);
+    try t.expectEqual(@as(i64, 1_700_000_100), items.items[1].mtime);
+    try t.expectEqualStrings("d/中文名.txt", items.items[2].name);
+    try t.expectEqualStrings("abc", out.items[items.items[2].off..][0..3]);
+    try t.expectEqual(@as(u32, 0o444), items.items[2].mode);
+    try t.expectEqualStrings(long, items.items[3].name);
+}
+
+test "PAX 记录长度包含自己的位数" {
+    // "7 a=bc\n" 一共 7 字节
+    try t.expectEqual(@as(usize, 7), recordLen(1, 2));
+    // 刚好跨过 10：长度 10 需要两位
+    try t.expectEqual(@as(usize, 11), recordLen(1, 5)); // "11 a=bbbbb\n"
+    try t.expectEqual(@as(i64, 1_700_000_000), filetimeToUnix(unixToFiletime(1_700_000_000)));
 }

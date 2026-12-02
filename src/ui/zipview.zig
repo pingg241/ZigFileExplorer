@@ -11,6 +11,7 @@ const core = @import("core");
 const win32 = @import("../platform/win/win32.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 const zipcreate = @import("../platform/win/zipcreate.zig");
+const tarcreate = @import("../platform/win/tarcreate.zig");
 const App = @import("App.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -138,7 +139,21 @@ pub fn extractHere(self: *App, selection_only: bool) void {
     }
 }
 
-// ---- 压缩为 ZIP 文件
+// ---- 压缩为 ZIP / TAR / TAR.GZ 文件
+
+pub const NewKind = enum {
+    zip,
+    tar,
+    tar_gz,
+
+    fn ext(k: NewKind) []const u16 {
+        return switch (k) {
+            .zip => L(".zip"),
+            .tar => L(".tar"),
+            .tar_gz => L(".tar.gz"),
+        };
+    }
+};
 
 pub const WM_ZIP_DONE = win32.WM_APP + 11;
 
@@ -151,6 +166,7 @@ const Job = struct {
     /// 目标所在的文件夹和 zip 的文件名（完成后刷新、选中它）
     dir: []const u16,
     name: []const u16,
+    kind: NewKind = .zip,
     stats: zipcreate.Stats = .{},
     err: ?anyerror = null,
     ms: f64 = 0,
@@ -158,7 +174,12 @@ const Job = struct {
     fn run(j: *Job) void {
         const t0 = App.qpc();
         const threads = @min(16, std.Thread.getCpuCount() catch 4);
-        zipcreate.create(j.gpa, j.srcs, j.dest, .{ .threads = threads }, &j.stats) catch |e| {
+        const r = switch (j.kind) {
+            .zip => zipcreate.create(j.gpa, j.srcs, j.dest, .{ .threads = threads }, &j.stats),
+            .tar => tarcreate.create(j.gpa, j.srcs, j.dest, .{ .format = .tar, .threads = threads }, &j.stats),
+            .tar_gz => tarcreate.create(j.gpa, j.srcs, j.dest, .{ .format = .tar_gz, .threads = threads }, &j.stats),
+        };
+        r catch |e| {
             j.err = e;
         };
         j.ms = @as(f64, @floatFromInt(App.nsSince(t0))) / std.time.ns_per_ms;
@@ -172,14 +193,14 @@ const Job = struct {
     }
 };
 
-/// “压缩为 ZIP 文件”：把选中项压成当前文件夹里的 `<焦点项的名字>.zip`（重名时加“ (2)”），后台多线程压缩，
-/// 完成后选中新的 zip。
-pub fn compressSelection(self: *App) void {
+/// “压缩为 ZIP / TAR / TAR.GZ 文件”：把选中项压成当前文件夹里的 `<焦点项的名字>.zip`（重名时加“ (2)”），
+/// 后台多线程压缩，完成后选中新的压缩包。
+pub fn compressSelection(self: *App, kind: NewKind) void {
     if (self.path.items.len == 0 or active(self) or @import("binview.zig").active(self) or @import("netview.zig").active(self)) return self.setNotice("这里的项目没法压缩", .{}, true);
     if (self.selected.count() == 0) return;
     const gpa = self.gpa;
     const job = gpa.create(Job) catch return;
-    job.* = .{ .gpa = gpa, .hwnd = self.hwnd, .arena = .init(gpa), .srcs = &.{}, .dest = undefined, .dir = &.{}, .name = &.{} };
+    job.* = .{ .gpa = gpa, .hwnd = self.hwnd, .arena = .init(gpa), .srcs = &.{}, .dest = undefined, .dir = &.{}, .name = &.{}, .kind = kind };
     const a = job.arena.allocator();
     const ok = blk: {
         var srcs: std.ArrayList([]const u16) = .empty;
@@ -209,7 +230,7 @@ pub fn compressSelection(self: *App) void {
                 const sfx = std.fmt.bufPrint(&tmp, " ({d})", .{k}) catch unreachable;
                 for (sfx) |c| nb.append(a, c) catch break :blk false;
             }
-            nb.appendSlice(a, L(".zip")) catch break :blk false;
+            nb.appendSlice(a, kind.ext()) catch break :blk false;
             const full = core.path.join(buf[0..core.path.max_len], self.path.items, nb.items) catch break :blk false;
             buf[full.len] = 0;
             if (win32.GetFileAttributesW(buf[0..full.len :0]) != win32.INVALID_FILE_ATTRIBUTES) continue;
@@ -244,7 +265,8 @@ pub fn onCompressDone(self: *App, j: *Job) void {
     }
     const pct: f64 = if (in == 0) 100 else @as(f64, @floatFromInt(out)) * 100 / @as(f64, @floatFromInt(in));
     if (failed > 0) {
-        self.setNotice("已压缩 {d} 个文件（{d} 个读不了，没放进去），用时 {d:.0} ms", .{ files, failed, j.ms }, true);
+        const what: []const u8 = if (j.kind == .zip) "没放进去" else "内容不完整";
+        self.setNotice("已压缩 {d} 个文件（{d} 个读不了，{s}），用时 {d:.0} ms", .{ files, failed, what, j.ms }, true);
     } else {
         self.setNotice("已压缩 {d} 个文件，压缩后是原来的 {d:.0}%，用时 {d:.0} ms", .{ files, pct, j.ms }, false);
     }

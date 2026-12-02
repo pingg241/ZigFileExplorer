@@ -11,6 +11,7 @@ const nt = @import("nt.zig");
 const fastdelete = @import("fastdelete.zig");
 const shell = @import("shell.zig");
 const fastcopy = @import("fastcopy.zig");
+const tarcreate = @import("tarcreate.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const t = std.testing;
@@ -436,4 +437,136 @@ test "IFileOperation / IShellFolder 能创建（核对 CLSID、IID 和 vtable �
     const n = e.next(&pidls);
     try t.expect(n > 0);
     for (pidls[0..n]) |p| win32.CoTaskMemFree(p);
+}
+
+// ---------------------------------------------------------------- 新建 tar / tar.gz
+
+fn writeWhole(path: []const u16, data: []const u8) !void {
+    var zb: [700]u16 = undefined;
+    @memcpy(zb[0..path.len], path);
+    zb[path.len] = 0;
+    const h = win32.CreateFileW(zb[0..path.len :0], win32.GENERIC_WRITE, 0, null, win32.CREATE_ALWAYS, win32.FILE_ATTRIBUTE_NORMAL, null);
+    if (h == win32.INVALID_HANDLE_VALUE) return error.CreateFailed;
+    defer std.os.windows.CloseHandle(h);
+    var off: usize = 0;
+    while (off < data.len) {
+        var w: u32 = 0;
+        if (!win32.WriteFile(h, data[off..].ptr, @intCast(@min(data.len - off, 1 << 20)), &w, null).toBool()) return error.WriteFailed;
+        off += w;
+    }
+}
+
+fn readWhole(gpa: std.mem.Allocator, path: [:0]const u16) ![]u8 {
+    const h = win32.CreateFileW(path, win32.GENERIC_READ, win32.FILE_SHARE_ALL, null, win32.OPEN_EXISTING, 0, null);
+    if (h == win32.INVALID_HANDLE_VALUE) return error.OpenFailed;
+    defer std.os.windows.CloseHandle(h);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        var got: u32 = 0;
+        if (!win32.ReadFile(h, &buf, buf.len, &got, null).toBool()) return error.ReadFailed;
+        if (got == 0) break;
+        try out.appendSlice(gpa, buf[0..got]);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn joinW(buf: []u16, a: []const u16, b: []const u16) []u16 {
+    @memcpy(buf[0..a.len], a);
+    buf[a.len] = '\\';
+    @memcpy(buf[a.len + 1 ..][0..b.len], b);
+    return buf[0 .. a.len + 1 + b.len];
+}
+
+const long_n: [150]u8 = @splat('n');
+
+fn tarCase(format: tarcreate.Format, tag: []const u8) !void {
+    const gpa = t.allocator;
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, tag);
+    defer removeTestDir(base);
+    var zb: [700]u16 = undefined;
+    @memcpy(zb[0..base.len], base);
+    zb[base.len] = 0;
+    _ = win32.CreateDirectoryW(zb[0..base.len :0], null);
+    var pb: [700]u16 = undefined;
+    const pkg = joinW(&pb, base, L("pkg"));
+    var pkg_buf: [700]u16 = undefined;
+    @memcpy(pkg_buf[0..pkg.len], pkg);
+    pkg_buf[pkg.len] = 0;
+    try t.expect(win32.CreateDirectoryW(pkg_buf[0..pkg.len :0], null).toBool());
+    var sb: [700]u16 = undefined;
+    const sub = joinW(&sb, pkg, L("sub"));
+    sb[sub.len] = 0;
+    try t.expect(win32.CreateDirectoryW(sb[0..sub.len :0], null).toBool());
+
+    // 3 MiB 的文件跨过好几段（tar.gz 每段 1 MiB），内容不重复以免被压没
+    const big = try gpa.alloc(u8, 3 * 1024 * 1024 + 123);
+    defer gpa.free(big);
+    var prng: std.Random.DefaultPrng = .init(42);
+    prng.random().bytes(big);
+    var fb: [700]u16 = undefined;
+    try writeWhole(joinW(&fb, pkg, L("a.txt")), "hello");
+    try writeWhole(joinW(&fb, pkg, L("中文名.bin")), big);
+    try writeWhole(joinW(&fb, sub, L("empty.txt")), "");
+    const long_w = L(long_n ++ ".txt");
+    try writeWhole(joinW(&fb, sub, long_w), "long");
+
+    var db: [700]u16 = undefined;
+    const dest_name: []const u16 = if (format == .tar) L("out.tar") else L("out.tar.gz");
+    const dest = joinW(&db, base, dest_name);
+    db[dest.len] = 0;
+    var stats: tarcreate.Stats = .{};
+    try tarcreate.create(gpa, &.{pkg}, db[0..dest.len :0], .{ .format = format, .threads = 4 }, &stats);
+    try t.expectEqual(@as(u64, 4), stats.files.load(.monotonic));
+    try t.expectEqual(@as(u64, 0), stats.failed.load(.monotonic));
+
+    const file = try readWhole(gpa, db[0..dest.len :0]);
+    defer gpa.free(file);
+    const kind = core.tar.detect(file).?;
+    try t.expectEqual(if (format == .tar) core.tar.Kind.plain else core.tar.Kind.gzip, kind);
+    const raw = if (kind == .plain) file else try core.tar.decompress(gpa, kind, file, 1 << 30, 1);
+    defer if (kind != .plain) gpa.free(raw);
+    try t.expectEqual(@as(usize, 0), raw.len % 512);
+
+    var items: std.ArrayList(core.tar.Item) = .empty;
+    defer items.deinit(gpa);
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    try core.tar.list(gpa, raw, &items, &names);
+    try t.expectEqual(@as(usize, 6), items.items.len);
+    var seen: u32 = 0;
+    for (items.items) |it| {
+        const data = raw[it.off..][0..it.size];
+        if (std.mem.eql(u8, it.name, "pkg")) {
+            try t.expect(it.dir);
+            seen |= 1;
+        } else if (std.mem.eql(u8, it.name, "pkg/a.txt")) {
+            try t.expectEqualStrings("hello", data);
+            try t.expect(it.mtime > 1_700_000_000);
+            seen |= 2;
+        } else if (std.mem.eql(u8, it.name, "pkg/中文名.bin")) {
+            try t.expectEqualSlices(u8, big, data);
+            seen |= 4;
+        } else if (std.mem.eql(u8, it.name, "pkg/sub")) {
+            try t.expect(it.dir);
+            seen |= 8;
+        } else if (std.mem.eql(u8, it.name, "pkg/sub/empty.txt")) {
+            try t.expectEqual(@as(u64, 0), it.size);
+            seen |= 16;
+        } else if (std.mem.eql(u8, it.name, "pkg/sub/" ++ long_n ++ ".txt")) {
+            try t.expectEqualStrings("long", data);
+            seen |= 32;
+        }
+    }
+    try t.expectEqual(@as(u32, 63), seen);
+}
+
+test "新建 tar：并行写、中文名和长名走 PAX、std.tar 读回来一致" {
+    try tarCase(.tar, "tar-plain");
+}
+
+test "新建 tar.gz：每段一个 gzip 成员、多成员解开后一致" {
+    try tarCase(.tar_gz, "tar-gz");
 }

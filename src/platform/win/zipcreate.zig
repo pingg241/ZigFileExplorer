@@ -47,7 +47,7 @@ pub const Options = struct {
     level: flate.Compress.Options = .default,
 };
 
-const Item = struct {
+pub const Item = struct {
     /// UTF-8，`/` 分隔；文件夹以 `/` 结尾
     name: []u8,
     path: [:0]u16,
@@ -65,30 +65,7 @@ pub fn create(gpa: Allocator, srcs: []const []const u16, dest: [:0]const u16, op
 
     // 1. 走树
     var items: std.ArrayList(Item) = .empty;
-    const raw = try gpa.alignedAlloc(u8, .@"8", dirscan.buffer_size);
-    defer gpa.free(raw);
-    const buf: *align(8) [dirscan.buffer_size]u8 = raw[0..dirscan.buffer_size];
-    for (srcs) |src| {
-        var s = src;
-        while (s.len > 3 and s[s.len - 1] == '\\') s = s[0 .. s.len - 1];
-        const base = s[(std.mem.lastIndexOfScalar(u16, s, '\\') orelse return error.BadPathName) + 1 ..];
-        if (base.len == 0) return error.BadPathName;
-        const z = try arena.dupeSentinel(u16, s, 0);
-        const a = win32.GetFileAttributesW(z);
-        if (a == win32.INVALID_FILE_ATTRIBUTES) return error.FileNotFound;
-        if (a & win32.FILE_ATTRIBUTE_DIRECTORY != 0) {
-            const name = try nameOf(arena, &.{}, base, true);
-            try items.append(arena, .{ .name = name, .path = z, .size = 0, .mtime = mtimeOfPath(z), .attrs = a, .dir = true });
-            try walk(gpa, arena, z, name, &items, buf);
-        } else {
-            var info: WIN32_FILE_ATTRIBUTE_DATA = undefined;
-            const size, const mtime = if (GetFileAttributesExW(z, 0, &info).toBool())
-                .{ @as(u64, info.nFileSizeHigh) << 32 | info.nFileSizeLow, ft(info.ftLastWriteTime) }
-            else
-                .{ 0, 0 };
-            try items.append(arena, .{ .name = try nameOf(arena, &.{}, base, false), .path = z, .size = size, .mtime = mtime, .attrs = a, .dir = false });
-        }
-    }
+    try collect(gpa, arena, srcs, &items);
 
     // 2. 输出文件
     const out = win32.CreateFileW(dest, win32.GENERIC_WRITE | 0x00010000, 0, null, win32.CREATE_NEW, win32.FILE_ATTRIBUTE_NORMAL, null); // | DELETE
@@ -158,6 +135,35 @@ pub fn create(gpa: Allocator, srcs: []const []const u16, dest: [:0]const u16, op
     try pwrite(out, cd.items, cd_off);
 }
 
+/// 把 `srcs`（完整路径，文件或文件夹）连同文件夹里的全部内容列进 `items`（先文件夹本身，再里面的，
+/// 按名字排序）。名字是压缩包里的相对路径（UTF-8，`/` 分隔，文件夹以 `/` 结尾）。新建 tar 也用它。
+pub fn collect(gpa: Allocator, arena: Allocator, srcs: []const []const u16, items: *std.ArrayList(Item)) !void {
+    const raw = try gpa.alignedAlloc(u8, .@"8", dirscan.buffer_size);
+    defer gpa.free(raw);
+    const buf: *align(8) [dirscan.buffer_size]u8 = raw[0..dirscan.buffer_size];
+    for (srcs) |src| {
+        var s = src;
+        while (s.len > 3 and s[s.len - 1] == '\\') s = s[0 .. s.len - 1];
+        const base = s[(std.mem.lastIndexOfScalar(u16, s, '\\') orelse return error.BadPathName) + 1 ..];
+        if (base.len == 0) return error.BadPathName;
+        const z = try arena.dupeSentinel(u16, s, 0);
+        const a = win32.GetFileAttributesW(z);
+        if (a == win32.INVALID_FILE_ATTRIBUTES) return error.FileNotFound;
+        if (a & win32.FILE_ATTRIBUTE_DIRECTORY != 0) {
+            const name = try nameOf(arena, &.{}, base, true);
+            try items.append(arena, .{ .name = name, .path = z, .size = 0, .mtime = mtimeOfPath(z), .attrs = a, .dir = true });
+            try walk(gpa, arena, z, name, items, buf);
+        } else {
+            var info: WIN32_FILE_ATTRIBUTE_DATA = undefined;
+            const size, const mtime = if (GetFileAttributesExW(z, 0, &info).toBool())
+                .{ @as(u64, info.nFileSizeHigh) << 32 | info.nFileSizeLow, ft(info.ftLastWriteTime) }
+            else
+                .{ 0, 0 };
+            try items.append(arena, .{ .name = try nameOf(arena, &.{}, base, false), .path = z, .size = size, .mtime = mtime, .attrs = a, .dir = false });
+        }
+    }
+}
+
 fn walk(gpa: Allocator, arena: Allocator, dir: [:0]const u16, prefix: []const u8, items: *std.ArrayList(Item), buf: *align(8) [dirscan.buffer_size]u8) !void {
     var nb: [core.path.max_len + 8]u16 = undefined;
     const ntp = try core.path.toNt(&nb, dir);
@@ -216,7 +222,7 @@ fn dosTime(mtime: i64) u32 {
     return @as(u32, d) << 16 | t;
 }
 
-fn pwrite(h: windows.HANDLE, bytes: []const u8, offset: u64) error{WriteFailed}!void {
+pub fn pwrite(h: windows.HANDLE, bytes: []const u8, offset: u64) error{WriteFailed}!void {
     var off = offset;
     var rest = bytes;
     while (rest.len > 0) {

@@ -56,7 +56,8 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   7z 打开时只读头，解压时才用自写的 LZMA / LZMA2 解码器（照 LZMA 规范，测试和 liblzma 的输出逐字节对比）把用到的解压单元解到内存，
   几个单元并行解，支持 LZMA、LZMA2、Deflate、BCJ、BCJ2（-mx9 压 exe 时用的 4 流过滤器）、ARM64、Delta，校验每个文件的 CRC，基准第 21 节和 7-Zip 的 7z.exe 对比），
   双击文件解压到临时文件夹打开，右键“解压到…”/“全部解压”多线程解压到旁边的同名文件夹（基准第 14 节和系统的 zip 文件夹对比）；
-  命令面板“压缩为 ZIP 文件”把选中项多线程 deflate 成一个 zip（UTF-8 文件名、保留修改时间，超过 4 GiB 自动用 ZIP64，基准第 15 节）
+  命令面板“压缩为 ZIP 文件”把选中项多线程 deflate 成一个 zip（UTF-8 文件名、保留修改时间，超过 4 GiB 自动用 ZIP64，基准第 15 节）；
+  “压缩为 TAR / TAR.GZ 文件”分段并行打包（tar.gz 每 1 MiB 一个 gzip 成员，中文名写进 PAX，系统的 tar.exe 能解开，基准第 29 节）
 - **命令面板**（Ctrl+Shift+P）：所有命令都能搜，拼音首字母也行（`xjwjj` → 新建文件夹）；复制路径、在终端中打开
 - **删到回收站**：本地 NTFS 盘上自己写 `$I` 记录、把文件改名成 `$R`（和 Shell 在磁盘上做的完全一样，Shell 的回收站视图照常显示、能还原），
   比走 IFileOperation 快（基准第 13 节）；回收站设置成“直接删除”、超过容量、组策略、文件被占用等情况都交回 Shell 按它的规则处理
@@ -139,6 +140,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
   recycle.zig      删到回收站（IFileOperation + 进度回调，撤销时还原）
   ziparchive.zig   把 zip / tar 映射进内存当文件夹列、多线程解压
   zipcreate.zig    新建 zip：多个线程各自压缩，按预留的偏移直接写进同一个文件
+  tarcreate.zig    新建 tar / tar.gz：按段并行拼出 tar 流，tar.gz 每段一个 gzip 成员按顺序写
   foldersize.zig   文件夹大小：所有子文件夹的目录放进同一个任务栈多线程枚举，每个子文件夹算完就通知界面
   propgroups.zig   读系统属性 System.Size 的分组档位（PSGetPropertyDescription）
   netdiscover.zig  在局域网里找计算机（WS-Discovery 组播 + 反查名字，基准第 28 节）

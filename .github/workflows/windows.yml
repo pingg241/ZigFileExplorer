@@ -127,7 +127,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库、详细信息窗格、网络
+      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库、详细信息窗格、网络
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -565,6 +565,28 @@ jobs:
           if (-not (Test-Path (Join-Path $chk 'pack\top.txt'))) { Snap "e2e-fail"; throw "Expand-Archive 没解出 top.txt" }
           Snap "e2e-zip-created"
           if (-not $p.HasExited) { "✓ 压缩为 ZIP 文件（.NET 的 Expand-Archive 能解开，内容一致）" } else { throw "zfe 退出了" }
+
+          # 压缩为 TAR.GZ 文件（命令面板 compress tar gz）：多线程、每 1 MiB 一个 gzip 成员；用系统的 tar.exe（libarchive）
+          # 解开核对：中文名（PAX path）和内容都要对
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 1200
+          [System.Windows.Forms.SendKeys]::SendWait('pack')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('compress tar gz')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          $newtgz = Join-Path $root 'pack.tar.gz'
+          WaitFor { (Test-Path $newtgz) -and ((Get-Item $newtgz).Length -gt 100) } '命令面板「压缩为 TAR.GZ 文件」把 pack 文件夹压成 pack.tar.gz'
+          Start-Sleep -Milliseconds 800
+          $tchk = Join-Path $root 'tgzcheck'
+          New-Item -ItemType Directory -Force $tchk | Out-Null
+          tar.exe -xzf $newtgz -C $tchk
+          "tar.exe 解开 pack.tar.gz 的退出码 $LASTEXITCODE"
+          if ((Get-Content (Join-Path $tchk 'pack\内层\说明.txt')) -ne 'hello zip') { Snap "e2e-fail"; throw "tar.exe 从 pack.tar.gz 解出来的中文名或内容不对" }
+          if (-not (Test-Path (Join-Path $tchk 'pack\top.txt'))) { Snap "e2e-fail"; throw "tar.exe 没从 pack.tar.gz 解出 top.txt" }
+          if (-not $p.HasExited) { "✓ 压缩为 TAR.GZ 文件（系统的 tar.exe 能解开，中文名和内容一致）" } else { throw "zfe 退出了" }
 
           # 隐藏的项目：Ctrl+H 切换（和资源管理器共用设置）。用 Ctrl+A + Ctrl+Shift+C 复制路径看“选得到”哪些项：
           # 隐藏项不显示时也不能被全选到（否则会被一起删掉）

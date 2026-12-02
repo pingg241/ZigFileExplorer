@@ -3066,7 +3066,9 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .copy_to_other => self.transferToOther(false),
         .move_to_other => self.transferToOther(true),
         .compare_panes => self.comparePanes(),
-        .compress_zip => zipview.compressSelection(self),
+        .compress_zip => zipview.compressSelection(self, .zip),
+        .compress_tar => zipview.compressSelection(self, .tar),
+        .compress_tar_gz => zipview.compressSelection(self, .tar_gz),
         .pin_quick => quickpins.pin(self, true),
         .unpin_quick => quickpins.pin(self, false),
     }

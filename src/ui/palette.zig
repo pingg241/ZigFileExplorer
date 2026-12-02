@@ -82,6 +82,8 @@ pub const Cmd = enum {
     move_to_other,
     compare_panes,
     compress_zip,
+    compress_tar,
+    compress_tar_gz,
     pin_quick,
     unpin_quick,
 };
@@ -160,6 +162,8 @@ pub fn info(c: Cmd) Info {
         .copy_to_other => .{ .label = L("复制到另一栏"), .keys = L("Shift+F5"), .alias = L("copy to other pane") },
         .move_to_other => .{ .label = L("移动到另一栏"), .keys = L("Shift+F6"), .alias = L("move to other pane") },
         .compress_zip => .{ .label = L("压缩为 ZIP 文件"), .keys = L(""), .alias = L("compress zip archive send to compressed folder") },
+        .compress_tar => .{ .label = L("压缩为 TAR 文件"), .keys = L(""), .alias = L("compress tar archive") },
+        .compress_tar_gz => .{ .label = L("压缩为 TAR.GZ 文件"), .keys = L(""), .alias = L("compress tar gz tgz gzip archive") },
         .pin_quick => .{ .label = L("固定到快速访问"), .keys = L(""), .alias = L("pin to quick access home favorite bookmark") },
         .unpin_quick => .{ .label = L("从快速访问取消固定"), .keys = L(""), .alias = L("unpin from quick access home favorite bookmark") },
         .compare_panes => .{ .label = L("比较两栏"), .keys = L(""), .alias = L("compare folders diff sync") },
