@@ -5,6 +5,7 @@
 //! 改变效果、重名冲突对话框、进度窗口、来自浏览器等程序的虚拟文件，都由它处理。
 //! 我们只做两件事：
 //!   * 拖出：取选中项的 IDataObject（GetUIObjectOf(IID_IDataObject)），SHDoDragDrop 跑拖动循环；
+//!     左键和右键都能拖，右键拖放下时由目标弹出“复制 / 移动 / 创建快捷方式”菜单；
 //!   * 拖入：窗口注册一个自己的 IDropTarget，按鼠标位置找到“放到哪个文件夹”（悬停的文件夹行，
 //!     否则当前文件夹），把 DragEnter / DragOver / Drop 转给那个文件夹的 Shell 放置目标；
 //!     拖动图像用系统的 IDropTargetHelper 画。
@@ -55,13 +56,77 @@ fn folderDropTarget(hwnd: win32.HWND, path: [*:0]const u16) ?*anyopaque {
 // ---------------------------------------------------------------- 拖出
 
 /// 拖动 `set` 里的条目，直到松开鼠标。返回放下时的效果（DROPEFFECT_*，取消为 0）。
-pub fn dragOut(gpa: std.mem.Allocator, hwnd: win32.HWND, set: *const shell.ItemSet) u32 {
+/// `right` 为 true 表示是按住右键拖的：松开右键才放下，放下时目标（Shell 的放置目标）会弹出
+/// “复制到此处 / 移动到此处 / 在此处创建快捷方式”菜单，它是看 DragEnter / DragOver 时 grfKeyState 里的
+/// MK_RBUTTON 决定的。
+pub fn dragOut(gpa: std.mem.Allocator, hwnd: win32.HWND, set: *const shell.ItemSet, right: bool) u32 {
     const obj = set.uiObject(gpa, hwnd, &IID_IDataObject) catch return 0;
     defer com.release(@as(*anyopaque, obj));
     var effect: u32 = 0;
-    // 第三个参数为空：Shell 提供默认的拖动源（光标、Esc 取消、右键拖动菜单）
-    if (SHDoDragDrop(hwnd, obj, null, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &effect) < 0) return 0;
+    // 左键：第三个参数为空，用 Shell 的默认拖动源（文档：“if this value is NULL, the Shell creates a
+    // drop source object for you”）。文档没说默认拖动源认不认右键，所以右键用自己的：按
+    // IDropSource::QueryContinueDrag 的文档，开始拖动的那个键松开就放下，Esc 取消。
+    var src: Source = .{ .vtbl = &Source.table, .button = MK_RBUTTON };
+    const ps: ?*anyopaque = if (right) @ptrCast(&src) else null;
+    if (SHDoDragDrop(hwnd, obj, ps, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &effect) < 0) return 0;
     return effect;
+}
+
+const MK_LBUTTON: u32 = 0x0001;
+const MK_RBUTTON: u32 = 0x0002;
+const IID_IDropSource = guid("00000121-0000-0000-c000-000000000046");
+const DRAGDROP_S_DROP: HRESULT = 0x00040100;
+const DRAGDROP_S_CANCEL: HRESULT = 0x00040101;
+const DRAGDROP_S_USEDEFAULTCURSORS: HRESULT = 0x00040102;
+
+/// 自己的拖动源（oleidl.h 的 IDropSource：QueryContinueDrag 3、GiveFeedback 4）。
+/// 只活在 dragOut 的栈上，拖动循环结束才返回，引用计数不用真的计。
+const Source = extern struct {
+    vtbl: *const [5]*const anyopaque,
+    /// 开始拖动的键（MK_LBUTTON / MK_RBUTTON）
+    button: u32,
+
+    fn qi(obj: *Source, riid: *const GUID, ppv: *?*anyopaque) callconv(.winapi) HRESULT {
+        if (std.meta.eql(riid.*, IID_IUnknown) or std.meta.eql(riid.*, IID_IDropSource)) {
+            ppv.* = obj;
+            return 0;
+        }
+        ppv.* = null;
+        return E_NOINTERFACE;
+    }
+    fn addRef(_: *Source) callconv(.winapi) u32 {
+        return 2;
+    }
+    fn release(_: *Source) callconv(.winapi) u32 {
+        return 1;
+    }
+    fn queryContinueDrag(obj: *Source, escape: i32, keys: u32) callconv(.winapi) HRESULT {
+        return continueResult(obj.button, escape != 0, keys);
+    }
+    fn giveFeedback(_: *Source, _: u32) callconv(.winapi) HRESULT {
+        return DRAGDROP_S_USEDEFAULTCURSORS;
+    }
+
+    const table = [5]*const anyopaque{
+        @ptrCast(&qi),                @ptrCast(&addRef),       @ptrCast(&release),
+        @ptrCast(&queryContinueDrag), @ptrCast(&giveFeedback),
+    };
+};
+
+/// Esc 或者拖动中又按下了另一个键 → 取消；开始拖动的键松开 → 放下；否则继续。
+fn continueResult(button: u32, escape: bool, keys: u32) HRESULT {
+    const other = if (button == MK_RBUTTON) MK_LBUTTON else MK_RBUTTON;
+    if (escape or keys & other != 0) return DRAGDROP_S_CANCEL;
+    if (keys & button == 0) return DRAGDROP_S_DROP;
+    return 0;
+}
+
+test "拖动源：哪个键松开放下" {
+    try std.testing.expectEqual(@as(HRESULT, 0), continueResult(MK_RBUTTON, false, MK_RBUTTON));
+    try std.testing.expectEqual(DRAGDROP_S_DROP, continueResult(MK_RBUTTON, false, 0));
+    try std.testing.expectEqual(DRAGDROP_S_DROP, continueResult(MK_RBUTTON, false, 0x0008)); // 只剩 Ctrl
+    try std.testing.expectEqual(DRAGDROP_S_CANCEL, continueResult(MK_RBUTTON, true, MK_RBUTTON));
+    try std.testing.expectEqual(DRAGDROP_S_CANCEL, continueResult(MK_RBUTTON, false, MK_RBUTTON | MK_LBUTTON));
 }
 
 // ---------------------------------------------------------------- 拖入

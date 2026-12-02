@@ -282,7 +282,7 @@ pressed: ?Button = null,
 /// 拖动滚动条时，鼠标相对滑块顶部的偏移。
 drag_grab: ?f32 = null,
 /// 在行上按下左键：移动超过系统拖动阈值就开始拖出（DIP）
-drag_arm: ?struct { x: f32, y: f32 } = null,
+drag_arm: ?struct { x: f32, y: f32, right: bool = false } = null,
 /// 框选（在列表空白处按住拖动）
 band: marquee.State = .{},
 /// “类型”列：每种扩展名问一次系统
@@ -1542,7 +1542,7 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
             self.drag_arm = null;
             self.click_pending = null;
             _ = win32.ReleaseCapture();
-            self.startDragOut();
+            self.startDragOut(a.right);
         }
         return;
     }
@@ -1679,8 +1679,13 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
 fn onRightDown(self: *App, x: f32, y: f32) void {
     if (self.hitTest(x, y) == .pane_other) split_mod.focusOther(self);
     switch (self.hitTest(x, y)) {
-        .row => |row| if (!self.selected.isSet(self.rowIdx(row))) self.selectOnly(row) else {
-            self.focus = row;
+        .row => |row| {
+            if (!self.selected.isSet(self.rowIdx(row))) self.selectOnly(row) else self.focus = row;
+            // 按住右键拖出去：放下时由目标弹出“复制 / 移动 / 创建快捷方式”菜单；没拖动就松开照常弹右键菜单
+            if (self.path.items.len > 0 and !self.flatView() and !zipview.active(self)) {
+                self.drag_arm = .{ .x = x, .y = y, .right = true };
+                _ = win32.SetCapture(self.hwnd);
+            }
         },
         .list_blank => self.clearSelection(),
         else => {},
@@ -2876,14 +2881,14 @@ fn isDirAt(buf: *[core.path.max_len + 1]u16, dir: []const u16, name: []const u16
 
 // ---- 拖放（dragdrop.zig）
 
-fn startDragOut(self: *App) void {
+fn startDragOut(self: *App, right: bool) void {
     if (self.selected.count() == 0) return;
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
     self.collectSelection(&set) catch return;
     self.dragging_out = true;
     defer self.dragging_out = false;
-    const effect = dragdrop.dragOut(self.gpa, self.hwnd, &set);
+    const effect = dragdrop.dragOut(self.gpa, self.hwnd, &set, right);
     // 移到了别处：文件夹监视会刷新；这里立刻刷一次更快
     if (effect & dragdrop.DROPEFFECT_MOVE != 0) {
         if (self.search.active) searchbox.rerun(self) else self.reloadSilent();
@@ -3570,6 +3575,14 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             infotip.hide(self);
             self.onRightDown(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
             return 0;
+        },
+        win32.WM_RBUTTONUP => {
+            // 右键按下时为了拖动抓了鼠标；没拖起来就松开了，放掉鼠标，交给 DefWindowProc 发 WM_CONTEXTMENU
+            if (self.drag_arm) |a| if (a.right) {
+                self.drag_arm = null;
+                _ = win32.ReleaseCapture();
+            };
+            return win32.DefWindowProcW(hwnd, msg, wp, lp);
         },
         win32.WM_CONTEXTMENU => {
             self.onContextMenu(lp);

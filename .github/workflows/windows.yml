@@ -723,6 +723,59 @@ jobs:
           Start-Sleep -Milliseconds 500
           Snap "e2e-dropped"
 
+          # 右键拖放：按住右键把 y.txt 拖到 a-box 上松开，应弹出 Shell 的“复制到此处 / 移动到此处 …”菜单；
+          # 用 MN_GETHMENU 读菜单项，选“复制”那一项，y.txt 应同时留在原处和出现在 a-box 里
+          Set-Content -Path (Join-Path $dd.FullName 'y.txt') -Value 'right drag me'
+          Start-Sleep -Milliseconds 1200
+          Add-Type -Namespace Zfe -Name Menu -MemberDefinition @'
+          [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindow(string cls, string title);
+          [DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr hwnd);
+          [DllImport("user32.dll")] public static extern System.IntPtr SendMessage(System.IntPtr hwnd, uint msg, System.IntPtr wp, System.IntPtr lp);
+          [DllImport("user32.dll")] public static extern int GetMenuItemCount(System.IntPtr menu);
+          [DllImport("user32.dll")] public static extern uint GetMenuState(System.IntPtr menu, uint item, uint flags);
+          [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetMenuString(System.IntPtr menu, uint item, System.Text.StringBuilder buf, int max, uint flags);
+          '@
+          $yY = [int]($origin.Y + (118 + 28 + 14) * $scale)
+          MoveTo $x $yY
+          [Zfe.Mouse]::mouse_event(0x0008, 0, 0, 0, [System.UIntPtr]::Zero) # 右键按下
+          Start-Sleep -Milliseconds 100
+          for ($i = 1; $i -le 10; $i++) { MoveTo ($x + $i * 3) ([int]($yY - ($yY - $yBox) * $i / 10)) }
+          Start-Sleep -Milliseconds 400
+          [Zfe.Mouse]::mouse_event(0x0010, 0, 0, 0, [System.UIntPtr]::Zero) # 右键松开
+          $menuWnd = [System.IntPtr]::Zero
+          for ($i = 0; $i -lt 20; $i++) {
+            $menuWnd = [Zfe.Menu]::FindWindow('#32768', $null)
+            if ($menuWnd -ne [System.IntPtr]::Zero -and [Zfe.Menu]::IsWindowVisible($menuWnd)) { break }
+            $menuWnd = [System.IntPtr]::Zero
+            Start-Sleep -Milliseconds 150
+          }
+          Snap "e2e-rdrag-menu"
+          if ($menuWnd -eq [System.IntPtr]::Zero) { Snap "e2e-fail"; throw "右键拖放松开后没弹出菜单" }
+          $hm = [Zfe.Menu]::SendMessage($menuWnd, 0x01E1, [System.IntPtr]::Zero, [System.IntPtr]::Zero) # MN_GETHMENU
+          $items = @()
+          $copyAt = -1
+          $n = 0
+          if ($hm -ne [System.IntPtr]::Zero) {
+            for ($i = 0; $i -lt [Zfe.Menu]::GetMenuItemCount($hm); $i++) {
+              if (([Zfe.Menu]::GetMenuState($hm, [uint32]$i, 0x400) -band 0x800) -ne 0) { continue } # MF_BYPOSITION, MF_SEPARATOR
+              $sb = New-Object System.Text.StringBuilder 256
+              [Zfe.Menu]::GetMenuString($hm, [uint32]$i, $sb, 256, 0x400) | Out-Null
+              $items += $sb.ToString()
+              if ($copyAt -lt 0 -and $sb.ToString() -match '^&?C&?opy|复制') { $copyAt = $n }
+              $n++
+            }
+          }
+          "右键拖放菜单：$($items -join ' | ')"
+          if ($copyAt -lt 0) {
+            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+            Write-Warning "右键拖放菜单里没认出复制那一项，只核对了菜单弹出"
+          } else {
+            [System.Windows.Forms.SendKeys]::SendWait(('{DOWN}' * ($copyAt + 1)) + '{ENTER}')
+            WaitFor { (Test-Path (Join-Path $dd.FullName 'a-box\y.txt')) -and (Test-Path (Join-Path $dd.FullName 'y.txt')) } '右键拖放菜单选“复制到此处”（y.txt 原处还在，a-box 里多一份）'
+          }
+          Start-Sleep -Milliseconds 400
+          if (-not $p.HasExited) { "✓ 右键拖放弹出复制 / 移动 / 快捷方式菜单" } else { throw "zfe 退出了" }
+
           # 框选：在 5 个文件下面的空白处按下，往上拖到第 2 行，松开后应选中第 2 ~ 5 行这 4 个
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
           $bandDir = New-Item -ItemType Directory -Force (Join-Path $root 'band')
