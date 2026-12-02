@@ -76,13 +76,51 @@ pub const Manager = opaque {
         com.release(m);
     }
 
+    pub const SIOM_ICONINDEX = 2;
+    pub const SIOM_RESERVED_LINK = 1;
+
+    pub const Answer = struct { hr: com.HRESULT, idx: i32 };
+
+    /// GetFileOverlayInfo 原样的结果。`flag` 是 SIOM_OVERLAYINDEX（覆盖序号）或 SIOM_ICONINDEX（系统图像列表
+    /// 里的图像序号）。处理程序认领了才是 S_OK。
+    pub fn query(m: *Manager, path: [*:0]const u16, attrs: u32, flag: u32) Answer {
+        var idx: i32 = -1;
+        const hr = com.call(fn (*Manager, [*:0]const u16, u32, *i32, u32) callconv(.winapi) com.HRESULT, m, 3, .{ path, attrs, &idx, flag });
+        return .{ .hr = hr, .idx = idx };
+    }
+
+    /// GetReservedOverlayInfo（系统自己的覆盖图：共享、快捷方式……），诊断用。
+    pub fn reserved(m: *Manager, which: i32, flag: u32) Answer {
+        var idx: i32 = -1;
+        const hr = com.call(fn (*Manager, ?[*:0]const u16, u32, *i32, u32, i32) callconv(.winapi) com.HRESULT, m, 4, .{ null, 0, &idx, flag, which });
+        return .{ .hr = hr, .idx = idx };
+    }
+
     /// 覆盖序号（1…15），没有是 0。
     pub fn overlayOf(m: *Manager, path: [*:0]const u16, attrs: u32) i32 {
-        var idx: i32 = 0;
-        const hr = com.call(fn (*Manager, [*:0]const u16, u32, *i32, u32) callconv(.winapi) com.HRESULT, m, 3, .{ path, attrs, &idx, SIOM_OVERLAYINDEX });
-        return if (hr == 0 and idx >= 1 and idx <= 15) idx else 0;
+        const a = m.query(path, attrs, SIOM_OVERLAYINDEX);
+        return if (a.hr == 0 and a.idx >= 1 and a.idx <= 15) a.idx else 0;
+    }
+
+    /// 处理程序认领了这个文件时，它那张覆盖图在系统图像列表里的图像序号；没有是 null。
+    pub fn imageOf(m: *Manager, path: [*:0]const u16, attrs: u32) ?i32 {
+        const a = m.query(path, attrs, SIOM_ICONINDEX);
+        return if (a.hr == 0 and a.idx >= 0) a.idx else null;
     }
 };
+
+/// 要叠的那张覆盖图在系统图像列表里的图像序号（没有是 null）。先要覆盖序号再换成图像；
+/// 有的系统上管理器认领了却给不出覆盖序号（CI 上看到的），这时直接要图像序号。
+/// `overlayImage` 把覆盖序号换成图像序号（IImageList::GetOverlayImage）；`skip` 是不要的覆盖序号（快捷方式箭头）。
+pub fn imageIndexOf(m: ?*Manager, path: [*:0]const u16, skip: i32, ctx: anytype, overlayImage: fn (@TypeOf(ctx), i32) ?i32) ?i32 {
+    const ov = indexOf(m, path);
+    if (ov == skip and ov != 0) return null;
+    if (ov != 0) return overlayImage(ctx, ov);
+    const mgr = m orelse return null;
+    const attrs = win32.GetFileAttributesW(path);
+    if (attrs == 0xFFFF_FFFF) return null;
+    return mgr.imageOf(path, attrs);
+}
 
 /// 这个文件 / 文件夹的覆盖序号（1…15），没有就是 0。会加载处理程序，只在后台线程调。
 /// 有管理器就问管理器（同步、直接给覆盖序号），没有就退回 SHGetFileInfo。

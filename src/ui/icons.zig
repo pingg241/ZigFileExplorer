@@ -632,10 +632,8 @@ pub const Worker = struct {
             w.ov_mgr_tried = true;
             w.ov_mgr = overlays.Manager.create();
         }
-        const ov = overlays.indexOf(w.ov_mgr, req.path.ptr);
-        if (ov == 0 or ov == w.linkOverlay()) return res;
         const l = w.list orelse return res;
-        const img = l.getOverlayImage(ov) orelse return res;
+        const img = overlays.imageIndexOf(w.ov_mgr, req.path.ptr, w.linkOverlay(), l, ImageList.getOverlayImage) orelse return res;
         const index = overlay_base + img;
         res.index = index;
         const gop = w.have.getOrPut(w.gpa, index) catch return res;

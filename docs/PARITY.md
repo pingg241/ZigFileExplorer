@@ -80,7 +80,7 @@
 | 列标题的筛选下拉 | ✅ | 鼠标移到列标题上右边出现箭头，点开列出这一列的各组（和分组依据同一套分法，个数按别的列的筛选算），勾选只显示这几组；几列可以叠加（每列都要过），状态栏显示“显示 x / y 个项目”；跟着标签页走，换文件夹清掉 |
 | 文件夹大小 | ✅ | 资源管理器没有 |
 | 缩略图 | ✅ | |
-| 覆盖图标（快捷方式箭头、同步状态、Git 状态等） | ✅ | 快捷方式类型（ProgID 下有 IsShortcut，如 .lnk）的图标叠系统的箭头覆盖图（SHGetIconOverlayIndex + INDEXTOOVERLAYMASK）；云盘同步状态在“状态”列（在云盘文件夹里自动出现）；目录联接有标记；第三方覆盖图标处理程序（TortoiseGit、Dropbox 这类登记在 ShellIconOverlayIdentifiers 下的）和资源管理器一样逐个去问：后台线程对看得见的项目调 SHGetFileInfo（SHGFI_OVERLAYINDEX），覆盖图单独缓存、叠在图标和缩略图上；一个处理程序都没登记时完全不问。CI 里登记一个自己写的测试处理程序（ci/overlay-handler.zig）端到端核对 |
+| 覆盖图标（快捷方式箭头、同步状态、Git 状态等） | 🟡 | 快捷方式类型（ProgID 下有 IsShortcut，如 .lnk）的图标叠系统的箭头覆盖图（SHGetIconOverlayIndex + INDEXTOOVERLAYMASK）；云盘同步状态在“状态”列（在云盘文件夹里自动出现）；目录联接有标记；第三方覆盖图标处理程序（TortoiseGit、Dropbox 这类登记在 ShellIconOverlayIdentifiers 下的）和资源管理器一样逐个去问：后台线程对看得见的项目调 SHGetFileInfo（SHGFI_OVERLAYINDEX），覆盖图单独缓存、叠在图标和缩略图上；一个处理程序都没登记时完全不问。CI 里登记一个自己写的测试处理程序（ci/overlay-handler.zig）核对：处理程序被调用、认领了文件，但 CI 的 Windows Server 上管理器还给不出覆盖图，原因在查 |
 | 压缩 / 加密文件用蓝色 / 绿色名字 | ✅ | 和资源管理器共用设置（fShowCompColor），命令面板里开关 |
 | 框选、按键查找、Ctrl / Shift 多选 | ✅ | |
 | 悬停提示（文件信息提示） | ✅ | 类型、尺寸 / 时长、标题、作者、大小、修改日期；和资源管理器共用“为文件夹和桌面项显示提示信息”设置，等待时间用系统的悬停时间 |
