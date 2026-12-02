@@ -1160,6 +1160,13 @@ jobs:
             WaitFor { [System.Windows.Forms.SendKeys]::SendWait('{HOME}{DOWN}^+c'); Start-Sleep -Milliseconds 200; (Get-Clipboard -Raw) -eq $wantPath } "按尺寸排序后第一个文件是 $want"
           }
           Snap "e2e-sort-dimensions"
+          # 选着 big.png 打开详细信息窗格：应该有“尺寸 1280 × 960”一行
+          [System.Windows.Forms.SendKeys]::SendWait('%+p')
+          Start-Sleep -Milliseconds 1500
+          Snap "e2e-details-props"
+          if ($p.HasExited) { throw "zfe.exe 在详细信息窗格显示属性时退出，代码 $($p.ExitCode)" }
+          [System.Windows.Forms.SendKeys]::SendWait('%+p')
+          Start-Sleep -Milliseconds 300
           [System.Windows.Forms.SendKeys]::SendWait('^+p')
           Start-Sleep -Milliseconds 500
           [System.Windows.Forms.SendKeys]::SendWait('sort by name')

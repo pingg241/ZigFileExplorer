@@ -11,6 +11,8 @@ const core = @import("core");
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
 const history = @import("history.zig");
+const propcols = @import("propcols.zig");
+const columns = @import("columns.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const pad: f32 = 16;
@@ -70,6 +72,20 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
         var ab: [8]u16 = undefined;
         const letters = core.entries.attrLetters(a, &ab);
         if (letters.len > 0) row(self, p, inner, &y, L("属性"), letters);
+        // Shell 属性（尺寸、时长、作者、标题、标记）：后台读，读到了才有这几行
+        if (propcols.detail(self, idx)) |pr| {
+            const kinds = [_]struct { k: columns.Kind, l: []const u16 }{
+                .{ .k = .dimensions, .l = L("尺寸") },
+                .{ .k = .duration, .l = L("时长") },
+                .{ .k = .title, .l = L("标题") },
+                .{ .k = .authors, .l = L("作者") },
+                .{ .k = .tags, .l = L("标记") },
+            };
+            for (kinds) |kd| {
+                const v = propcols.format(pr, kd.k, &tb);
+                if (v.len > 0) row(self, p, inner, &y, kd.l, v);
+            }
+        }
         const folder = self.list.folder(idx);
         if (folder.len > 0) row(self, p, inner, &y, L("位置"), folder);
         return;

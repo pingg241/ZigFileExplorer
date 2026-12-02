@@ -182,6 +182,13 @@ pub fn cellText(self: *App, kind: columns.Kind, idx: u32, buf: *[40]u16) []const
     return if (e.done) format(e.props, kind, buf) else &.{};
 }
 
+/// 详细信息窗格：选中的这一项的全部属性（还没读到返回 null，读到后窗口会重画）。
+pub fn detail(self: *App, idx: u32) ?mediaprops.Props {
+    const all: Want = .{ .size = true, .duration = true, .authors = true, .title = true, .tags = true };
+    const e = ensure(self, idx, orWant(all, wanted(self))) orelse return null;
+    return if (e.done) e.props else null;
+}
+
 /// 按属性列排序要的值（和条目下标对应）。用完调 `free`。
 pub const SortVals = struct {
     ext: core.entries.Ext = .{},
@@ -233,7 +240,7 @@ pub fn sortVals(self: *App) SortVals {
     return v;
 }
 
-fn format(p: mediaprops.Props, kind: columns.Kind, buf: *[40]u16) []const u16 {
+pub fn format(p: mediaprops.Props, kind: columns.Kind, buf: *[40]u16) []const u16 {
     return switch (kind) {
         .dimensions => if (p.size) |sz| core.mediainfo.formatSize(buf, sz) else &.{},
         .duration => if (p.duration_ms) |ms| core.mediainfo.formatDuration(buf, ms) else &.{},
