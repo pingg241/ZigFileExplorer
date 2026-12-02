@@ -111,6 +111,47 @@ pub fn normalize(p: []u16) Error![]u16 {
     return s;
 }
 
+/// 地址栏的一段：显示 `p[label_start..label_end]`，点击后去 `p[0..prefix_end]`。
+pub const Crumb = struct { label_start: usize, label_end: usize, prefix_end: usize };
+
+/// 把规范化路径拆成地址栏的各段：`C:\Users\me` → `C:`、`Users`、`me`；
+/// `\\srv\share\x` → `\\srv\share`、`x`。非绝对路径不产生任何段。
+pub const CrumbIter = struct {
+    p: []const u16,
+    i: usize = 0,
+    started: bool = false,
+
+    pub fn next(it: *CrumbIter) ?Crumb {
+        const p = it.p;
+        if (!it.started) {
+            it.started = true;
+            const k = kind(p) orelse return null;
+            switch (k) {
+                .drive_root, .drive => {
+                    it.i = 3;
+                    return .{ .label_start = 0, .label_end = 2, .prefix_end = 3 };
+                },
+                .unc_root, .unc => {
+                    const srv_end = 2 + std.mem.indexOfAny(u16, p[2..], &.{ '\\', '/' }).?;
+                    const share_end = if (std.mem.indexOfAny(u16, p[srv_end + 1 ..], &.{ '\\', '/' })) |e| srv_end + 1 + e else p.len;
+                    it.i = share_end;
+                    return .{ .label_start = 0, .label_end = share_end, .prefix_end = share_end };
+                },
+            }
+        }
+        while (it.i < p.len and isSep(p[it.i])) it.i += 1;
+        if (it.i >= p.len) return null;
+        const start = it.i;
+        const end = if (std.mem.indexOfAny(u16, p[start..], &.{ '\\', '/' })) |e| start + e else p.len;
+        it.i = end;
+        return .{ .label_start = start, .label_end = end, .prefix_end = end };
+    }
+};
+
+pub fn crumbs(p: []const u16) CrumbIter {
+    return .{ .p = p };
+}
+
 // ---------------------------------------------------------------- tests
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -158,4 +199,24 @@ test "normalize" {
     try t.expectEqualSlices(u16, L("D:\\"), try normalize(&b));
     var c = L("nope").*;
     try t.expectError(error.NotAbsolute, normalize(&c));
+}
+
+test "crumbs" {
+    const cases = .{
+        .{ L("C:\\"), &[_][]const u16{L("C:")}, &[_][]const u16{L("C:\\")} },
+        .{ L("C:\\Users\\me"), &[_][]const u16{ L("C:"), L("Users"), L("me") }, &[_][]const u16{ L("C:\\"), L("C:\\Users"), L("C:\\Users\\me") } },
+        .{ L("\\\\srv\\share"), &[_][]const u16{L("\\\\srv\\share")}, &[_][]const u16{L("\\\\srv\\share")} },
+        .{ L("\\\\srv\\share\\x\\y"), &[_][]const u16{ L("\\\\srv\\share"), L("x"), L("y") }, &[_][]const u16{ L("\\\\srv\\share"), L("\\\\srv\\share\\x"), L("\\\\srv\\share\\x\\y") } },
+    };
+    inline for (cases) |c| {
+        var it = crumbs(c[0]);
+        var n: usize = 0;
+        while (it.next()) |cr| : (n += 1) {
+            try t.expectEqualSlices(u16, c[1][n], c[0][cr.label_start..cr.label_end]);
+            try t.expectEqualSlices(u16, c[2][n], c[0][0..cr.prefix_end]);
+        }
+        try t.expectEqual(c[1].len, n);
+    }
+    var none = crumbs(L("rel"));
+    try t.expect(none.next() == null);
 }

@@ -91,11 +91,57 @@ pub const Factory = opaque {
         return out.?;
     }
 
+    /// 槽位 18：CreateTextLayout
+    pub fn createTextLayout(self: *Factory, text: []const u16, format: *TextFormat, max_w: f32, max_h: f32) com.Error!*TextLayout {
+        var out: ?*TextLayout = null;
+        try com.check(com.call(
+            fn (*Factory, [*]const u16, u32, *TextFormat, f32, f32, *?*TextLayout) callconv(.winapi) HRESULT,
+            self,
+            18,
+            .{ text.ptr, @as(u32, @intCast(text.len)), format, max_w, max_h, &out },
+        ));
+        return out.?;
+    }
+
+    /// 一行文字的宽度（DIP，含结尾空格）。失败时按每字 7 DIP 估算。
+    pub fn measure(self: *Factory, text: []const u16, format: *TextFormat) f32 {
+        const fallback = @as(f32, @floatFromInt(text.len)) * 7;
+        const layout = self.createTextLayout(text, format, 100000, 100) catch return fallback;
+        defer layout.release();
+        const m = layout.getMetrics() catch return fallback;
+        return m.widthIncludingTrailingWhitespace;
+    }
+
     /// 槽位 20：CreateEllipsisTrimmingSign
     pub fn createEllipsisTrimmingSign(self: *Factory, format: *TextFormat) com.Error!*InlineObject {
         var out: ?*InlineObject = null;
         try com.check(com.call(fn (*Factory, *TextFormat, *?*InlineObject) callconv(.winapi) HRESULT, self, 20, .{ format, &out }));
         return out.?;
+    }
+};
+
+pub const TextMetrics = extern struct {
+    left: f32,
+    top: f32,
+    width: f32,
+    widthIncludingTrailingWhitespace: f32,
+    height: f32,
+    layoutWidth: f32,
+    layoutHeight: f32,
+    maxBidiReorderingDepth: u32,
+    lineCount: u32,
+};
+
+/// IDWriteTextLayout（继承 IDWriteTextFormat 的 25 个槽位）。
+pub const TextLayout = opaque {
+    pub fn release(self: *TextLayout) void {
+        com.release(self);
+    }
+    /// 槽位 60：GetMetrics（mingw-w64 dwrite.h 的 IDWriteTextLayoutVtbl 第 61 个成员）
+    pub fn getMetrics(self: *TextLayout) com.Error!TextMetrics {
+        var m: TextMetrics = undefined;
+        try com.check(com.call(fn (*TextLayout, *TextMetrics) callconv(.winapi) HRESULT, self, 60, .{&m}));
+        return m;
     }
 };
 

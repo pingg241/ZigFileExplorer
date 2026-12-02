@@ -24,6 +24,7 @@ const fastdelete = @import("../platform/win/fastdelete.zig");
 const fastcopy = @import("../platform/win/fastcopy.zig");
 const watcher_mod = @import("../platform/win/watcher.zig");
 const benchmode = @import("../benchmode.zig");
+const addressbar = @import("address.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -47,7 +48,7 @@ const btn_size: f32 = 32;
 const btn_gap: f32 = 4;
 const btn_x0: f32 = 8;
 const btn_y: f32 = (toolbar_h - btn_size) / 2;
-const corner: f32 = 4;
+pub const corner: f32 = 4;
 /// 平滑滚动的时间常数（秒）：大约 3 倍时间常数后到位。
 const scroll_tau: f32 = 0.06;
 
@@ -80,15 +81,22 @@ const glyph_chevron_down: u16 = 0xE70D;
 const Column = enum { name, modified, size };
 
 /// 鼠标下面是什么。悬停效果和点击都从这里派生。
-const Hit = union(enum) {
+pub const Hit = union(enum) {
     none,
     button: Button,
+    /// 地址栏空白处（点击进入路径输入）
     address,
+    /// 面包屑的第几段 / 段后的箭头 / 最前面的“«”
+    crumb: u16,
+    crumb_chev: u16,
+    crumb_overflow,
     header: Column,
     row: u32,
     scrollbar,
     list_blank,
 };
+
+pub const EditKind = enum { rename, address };
 
 const Status = union(enum) {
     idle,
@@ -137,6 +145,12 @@ edit_font: ?win32.HFONT = null,
 edit_brush: ?win32.HBRUSH = null,
 edit_brush_color: u32 = 0,
 edit_name: std.ArrayList(u16) = .empty,
+/// 编辑框是在重命名还是在输入地址
+edit_kind: EditKind = .rename,
+/// 地址栏面包屑（见 address.zig），换目录时重建
+crumbs: std.ArrayList(addressbar.Crumb) = .empty,
+/// 正在显示子文件夹菜单的那一段（菜单弹出期间保持高亮）
+menu_crumb: ?u16 = null,
 /// 正在后台进行的永久删除。
 del_job: ?*DeleteJob = null,
 /// `--bench startup`：第一帧和第一次完整列出文件夹后记录时间并退出
@@ -235,7 +249,7 @@ fn fitToWorkArea(self: *App) void {
 /// silent：同一目录静默重扫（目录变化、删除、重命名之后），不清空列表、保留选中和滚动位置。
 const HistoryMode = enum { push, no_history, silent };
 
-fn navigate(self: *App, target: []const u16, mode: HistoryMode) !void {
+pub fn navigate(self: *App, target: []const u16, mode: HistoryMode) !void {
     if (mode != .silent) {
         self.endRename(false);
         self.notice.clearRetainingCapacity();
@@ -250,6 +264,7 @@ fn navigate(self: *App, target: []const u16, mode: HistoryMode) !void {
         self.path.clearRetainingCapacity();
         try self.path.appendSlice(self.gpa, target);
         self.updateTitle();
+        addressbar.rebuild(self);
     }
 
     if (target.len == 0) {
@@ -355,7 +370,7 @@ fn goForward(self: *App) !void {
     try self.navigate(p, .no_history);
 }
 
-fn refresh(self: *App) !void {
+pub fn refresh(self: *App) !void {
     var name_buf: [256]u16 = undefined;
     var name: []const u16 = &.{};
     if (self.focus) |row| {
@@ -582,7 +597,7 @@ fn nameRight(self: *const App) f32 {
     return @max(pad + icon_slot + 40, self.contentRight() - col_size_w - col_date_w);
 }
 
-fn addressRect(self: *const App) d2d.RectF {
+pub fn addressRect(self: *const App) d2d.RectF {
     const left = Button.refresh.rect().right + 8;
     return .{ .left = left, .top = btn_y, .right = @max(left + 40, self.width - pad), .bottom = btn_y + btn_size };
 }
@@ -637,7 +652,7 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
             if (x >= r.left and x < r.right and y >= r.top and y < r.bottom) return .{ .button = b };
         }
         const a = self.addressRect();
-        if (x >= a.left and x < a.right and y >= a.top and y < a.bottom) return .address;
+        if (x >= a.left and x < a.right and y >= a.top and y < a.bottom) return addressbar.hitTest(self, x);
         return .none;
     }
     if (y < listTop()) {
@@ -773,6 +788,7 @@ fn onKey(self: *App, vk: usize) !void {
         'C' => return self.invokeOnSelection("copy"),
         'X' => return self.invokeOnSelection("cut"),
         'V' => return self.pasteHere(),
+        'L' => return addressbar.beginEdit(self),
         'N' => if (shift) return self.newFolder(),
         ' ' => if (self.focus) |row| {
             self.selected.toggle(self.rowIdx(row));
@@ -784,6 +800,7 @@ fn onKey(self: *App, vk: usize) !void {
     switch (vk) {
         win32.VK_DELETE => if (shift) self.deletePermanently() else self.invokeOnSelection("delete"),
         win32.VK_F2 => self.beginRename(),
+        win32.VK_F4 => addressbar.beginEdit(self),
         win32.VK_ESCAPE => {
             self.clearSelection();
             self.invalidate();
@@ -807,6 +824,7 @@ fn onSysKey(self: *App, vk: usize) !bool {
         win32.VK_LEFT => try self.goBack(),
         win32.VK_RIGHT => try self.goForward(),
         win32.VK_UP => try self.goUp(),
+        'D' => addressbar.beginEdit(self), // Alt+D
         else => return false,
     }
     return true;
@@ -869,7 +887,8 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
     self.endRename(true); // 点到编辑框外面 = 提交（资源管理器的行为）
     self.mouse_x = x;
     self.mouse_y = y;
-    switch (self.hitTest(x, y)) {
+    const hit = self.hitTest(x, y);
+    switch (hit) {
         .button => |b| {
             if (!self.buttonEnabled(b)) return;
             self.pressed = b;
@@ -895,7 +914,8 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
                 self.startScrollAnimation();
             }
         },
-        .address, .none => {},
+        .address, .crumb, .crumb_chev, .crumb_overflow => addressbar.onMouseDown(self, hit),
+        .none => {},
     }
     self.invalidate();
 }
@@ -965,7 +985,7 @@ fn qpc() i64 {
     return v;
 }
 
-fn report(self: *App, err: anyerror) void {
+pub fn report(self: *App, err: anyerror) void {
     // 导航失败之类的错误显示在状态栏，不弹框打断用户。
     self.status = .{ .failed = switch (err) {
         error.NameTooLong => error.NameTooLong,
@@ -975,7 +995,7 @@ fn report(self: *App, err: anyerror) void {
     self.invalidate();
 }
 
-fn invalidate(self: *App) void {
+pub fn invalidate(self: *App) void {
     _ = win32.InvalidateRect(self.hwnd, null, .FALSE);
 }
 
@@ -990,7 +1010,7 @@ const timer_progress: usize = 2;
 /// 目录变化通知合并窗口：批量复制时一秒钟可能有几千条通知，合并成一次重扫。
 const refresh_debounce_ms = 150;
 
-fn setNotice(self: *App, comptime fmt: []const u8, args: anytype, is_error: bool) void {
+pub fn setNotice(self: *App, comptime fmt: []const u8, args: anytype, is_error: bool) void {
     var tmp: [512]u8 = undefined;
     const s = std.fmt.bufPrint(&tmp, fmt, args) catch tmp[0..0];
     self.notice.clearRetainingCapacity();
@@ -1427,44 +1447,51 @@ fn beginRename(self: *App) void {
 
     self.edit_name.clearRetainingCapacity();
     self.edit_name.appendSlice(self.gpa, name) catch return;
-    var zbuf: [300]u16 = undefined;
-    if (name.len >= zbuf.len) return;
-    @memcpy(zbuf[0..name.len], name);
-    zbuf[name.len] = 0;
-
-    const k = self.dpi / 96;
     const y = listTop() + @as(f32, @floatFromInt(row)) * row_h - self.scroll;
-    const x0 = pad + icon_slot - 6;
-    const x1 = self.nameRight() - 8;
-    const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null).?);
-    const edit = win32.CreateWindowExW(
-        0,
-        L("EDIT"),
-        zbuf[0..name.len :0],
-        win32.WS_CHILD | win32.WS_VISIBLE | win32.WS_BORDER | win32.ES_AUTOHSCROLL,
-        @intFromFloat(x0 * k),
-        @intFromFloat((y + 2) * k),
-        @intFromFloat((x1 - x0) * k),
-        @intFromFloat((row_h - 4) * k),
-        self.hwnd,
-        null,
-        hinst,
-        null,
-    ) orelse return;
-    // 字号和列表一致（12 DIP），按当前 DPI 换算成像素
-    if (self.edit_font) |f| _ = win32.DeleteObject(f);
-    self.edit_font = win32.CreateFontW(-@as(i32, @intFromFloat(@round(12 * k))), 0, 0, 0, win32.FW_NORMAL, 0, 0, 0, win32.DEFAULT_CHARSET, 0, 0, win32.CLEARTYPE_QUALITY, 0, L("Segoe UI"));
-    if (self.edit_font) |f| _ = win32.SendMessageW(edit, win32.WM_SETFONT, @intFromPtr(f), 1);
-    _ = win32.SendMessageW(edit, win32.EM_LIMITTEXT, 255, 0);
+    const r: d2d.RectF = .{ .left = pad + icon_slot - 6, .top = y + 2, .right = self.nameRight() - 8, .bottom = y + row_h - 2 };
+    const edit = self.createEdit(name, r, 255, true) orelse return;
+    self.edit_kind = .rename;
     // 文件默认只选中主名，不选扩展名（资源管理器的习惯）
     const is_dir = self.list.items.items(.attrs)[idx].DIRECTORY;
     const stem_end: usize = if (!is_dir) (if (std.mem.lastIndexOfScalar(u16, name, '.')) |d| (if (d > 0) d else name.len) else name.len) else name.len;
     _ = win32.SendMessageW(edit, win32.EM_SETSEL, 0, @intCast(stem_end));
+}
+
+/// 在 `r`（DIP）处放一个系统 EDIT 控件（输入法、剪贴板、撤销都由系统提供），获得焦点。
+pub fn createEdit(self: *App, text: []const u16, r: d2d.RectF, limit: usize, border: bool) ?win32.HWND {
+    const z = self.gpa.allocSentinel(u16, text.len, 0) catch return null;
+    defer self.gpa.free(z);
+    @memcpy(z[0..text.len], text);
+    const k = self.dpi / 96;
+    const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null).?);
+    const edit = win32.CreateWindowExW(
+        0,
+        L("EDIT"),
+        z,
+        win32.WS_CHILD | win32.WS_VISIBLE | win32.ES_AUTOHSCROLL | @as(u32, if (border) win32.WS_BORDER else 0),
+        @intFromFloat(r.left * k),
+        @intFromFloat(r.top * k),
+        @intFromFloat((r.right - r.left) * k),
+        @intFromFloat((r.bottom - r.top) * k),
+        self.hwnd,
+        null,
+        hinst,
+        null,
+    ) orelse return null;
+    // 字号和界面一致（12 DIP），按当前 DPI 换算成像素
+    if (self.edit_font) |f| _ = win32.DeleteObject(f);
+    self.edit_font = win32.CreateFontW(-@as(i32, @intFromFloat(@round(12 * k))), 0, 0, 0, win32.FW_NORMAL, 0, 0, 0, win32.DEFAULT_CHARSET, 0, 0, win32.CLEARTYPE_QUALITY, 0, L("Segoe UI"));
+    if (self.edit_font) |f| _ = win32.SendMessageW(edit, win32.WM_SETFONT, @intFromPtr(f), 1);
+    _ = win32.SendMessageW(edit, win32.EM_LIMITTEXT, limit, 0);
     _ = win32.SetWindowLongPtrW(edit, win32.GWLP_USERDATA, @bitCast(@intFromPtr(self)));
     self.edit_old_proc = win32.SetWindowLongPtrW(edit, win32.GWLP_WNDPROC, @bitCast(@intFromPtr(&editProc)));
     self.edit = edit;
     _ = win32.SetFocus(edit);
+    return edit;
 }
+
+/// 编辑框怎么结束的（WM_RENAME_END 的 wParam）。
+const EditEnd = enum(usize) { cancel = 0, leave = 1, enter = 2 };
 
 fn editProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callconv(.winapi) win32.LRESULT {
     const self: *App = @ptrFromInt(@as(usize, @bitCast(win32.GetWindowLongPtrW(hwnd, win32.GWLP_USERDATA))));
@@ -1472,33 +1499,46 @@ fn editProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) call
         win32.WM_GETDLGCODE => return win32.DLGC_WANTALLKEYS,
         win32.WM_KEYDOWN => switch (wp) {
             win32.VK_RETURN => {
-                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, 1, 0);
+                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @intFromEnum(EditEnd.enter), 0);
                 return 0;
             },
             win32.VK_ESCAPE => {
-                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, 0, 0);
+                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @intFromEnum(EditEnd.cancel), 0);
                 return 0;
             },
             else => {},
         },
         win32.WM_CHAR => if (wp == '\r' or wp == 0x1B) return 0, // 不要“叮”一声
-        win32.WM_KILLFOCUS => _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, 1, 0),
+        win32.WM_KILLFOCUS => _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @intFromEnum(EditEnd.leave), 0),
         else => {},
     }
     const old: win32.WNDPROC = @ptrFromInt(@as(usize, @bitCast(self.edit_old_proc)));
     return win32.CallWindowProcW(old, hwnd, msg, wp, lp);
 }
 
-fn endRename(self: *App, commit: bool) void {
+/// 结束编辑。`commit` 为 true 表示“点到外面”：重命名会提交（资源管理器的行为），地址输入则放弃。
+pub fn endRename(self: *App, commit: bool) void {
+    self.endEdit(if (commit) .leave else .cancel);
+}
+
+fn endEdit(self: *App, how: EditEnd) void {
     const edit = self.edit orelse return;
     self.edit = null;
-    var buf: [300]u16 = undefined;
-    const n: usize = @intCast(@max(0, win32.GetWindowTextW(edit, &buf, buf.len)));
+    const n: usize = @intCast(@max(0, win32.GetWindowTextLengthW(edit)));
+    const buf = self.gpa.alloc(u16, n + 1) catch {
+        _ = win32.DestroyWindow(edit);
+        return;
+    };
+    defer self.gpa.free(buf);
+    const got: usize = @intCast(@max(0, win32.GetWindowTextW(edit, buf.ptr, @intCast(buf.len))));
     // 只有焦点还在编辑框上时才拿回来；因为切到别的程序而结束编辑时不抢焦点
     const had_focus = win32.GetFocus() == edit;
     _ = win32.DestroyWindow(edit);
     if (had_focus) _ = win32.SetFocus(self.hwnd);
-    if (commit) self.doRename(self.edit_name.items, buf[0..n]);
+    switch (self.edit_kind) {
+        .rename => if (how != .cancel) self.doRename(self.edit_name.items, buf[0..got]),
+        .address => if (how == .enter) addressbar.commit(self, buf[0..got]),
+    }
     self.invalidate();
 }
 
@@ -1565,6 +1605,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.width = self.toDip(w_px);
             self.height = self.toDip(h_px);
             if (self.gfx.rt) |rt| rt.resize(.{ .width = w_px, .height = h_px }) catch self.gfx.discardTarget();
+            if (self.edit_kind == .address) self.endRename(false); // 输入框不跟着窗口变宽，放弃输入
             self.clampScroll();
             self.invalidate();
             return 0;
@@ -1647,7 +1688,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         WM_RENAME_END => {
-            self.endRename(wp != 0);
+            self.endEdit(std.enums.fromInt(EditEnd, wp) orelse .cancel);
             return 0;
         },
         win32.WM_CTLCOLOREDIT => return self.editColors(@ptrFromInt(wp)),
@@ -1715,6 +1756,8 @@ const Gfx = struct {
     /// 工具栏图标字形（16 DIP）与排序箭头（8 DIP），居中
     icon: ?*dwrite.TextFormat,
     icon_small: ?*dwrite.TextFormat,
+    /// 地址栏各段之间的箭头（10 DIP）
+    chevron: ?*dwrite.TextFormat,
     ellipsis: *dwrite.InlineObject,
     rt: ?*d2d.HwndRenderTarget = null,
     brush: ?*d2d.SolidColorBrush = null,
@@ -1751,6 +1794,8 @@ const Gfx = struct {
         errdefer if (icon) |i| i.release();
         const icon_small: ?*dwrite.TextFormat = if (icon_family) |fam| try makeFormat(dw, fam, 8, locale, dwrite.TEXT_ALIGNMENT_CENTER) else null;
         errdefer if (icon_small) |i| i.release();
+        const chevron: ?*dwrite.TextFormat = if (icon_family) |fam| try makeFormat(dw, fam, 10, locale, dwrite.TEXT_ALIGNMENT_CENTER) else null;
+        errdefer if (chevron) |i| i.release();
 
         // 长文件名 / 长路径在末尾显示“…”
         const ellipsis = try dw.createEllipsisTrimmingSign(text);
@@ -1768,6 +1813,7 @@ const Gfx = struct {
             .hint = hint,
             .icon = icon,
             .icon_small = icon_small,
+            .chevron = chevron,
             .ellipsis = ellipsis,
         };
     }
@@ -1785,6 +1831,7 @@ const Gfx = struct {
         g.discardTarget();
         g.ellipsis.release();
         if (g.icon_small) |i| i.release();
+        if (g.chevron) |i| i.release();
         if (g.icon) |i| i.release();
         g.hint.release();
         g.address.release();
@@ -1820,34 +1867,34 @@ const Gfx = struct {
 // ======================================================================== 绘制
 
 /// 一帧内的绘制上下文：一个画刷反复改颜色，比为每种颜色建一个画刷更省 GPU 资源。
-const Painter = struct {
+pub const Painter = struct {
     rt: *d2d.HwndRenderTarget,
     brush: *d2d.SolidColorBrush,
 
-    fn b(p: Painter) *d2d.Brush {
+    pub fn b(p: Painter) *d2d.Brush {
         return p.brush.asBrush();
     }
-    fn fill(p: Painter, r: d2d.RectF, c: d2d.ColorF) void {
+    pub fn fill(p: Painter, r: d2d.RectF, c: d2d.ColorF) void {
         p.brush.setColor(c);
         p.rt.fillRectangle(r, p.b());
     }
-    fn fillRound(p: Painter, r: d2d.RectF, radius: f32, c: d2d.ColorF) void {
+    pub fn fillRound(p: Painter, r: d2d.RectF, radius: f32, c: d2d.ColorF) void {
         p.brush.setColor(c);
         p.rt.fillRoundedRectangle(.{ .rect = r, .radiusX = radius, .radiusY = radius }, p.b());
     }
-    fn strokeRound(p: Painter, r: d2d.RectF, radius: f32, c: d2d.ColorF, w: f32) void {
+    pub fn strokeRound(p: Painter, r: d2d.RectF, radius: f32, c: d2d.ColorF, w: f32) void {
         p.brush.setColor(c);
         p.rt.drawRoundedRectangle(.{ .rect = r, .radiusX = radius, .radiusY = radius }, p.b(), w);
     }
-    fn hline(p: Painter, x0: f32, x1: f32, y: f32, c: d2d.ColorF) void {
+    pub fn hline(p: Painter, x0: f32, x1: f32, y: f32, c: d2d.ColorF) void {
         p.brush.setColor(c);
         p.rt.drawLine(.{ .x = x0, .y = y }, .{ .x = x1, .y = y }, p.b(), 1);
     }
-    fn vline(p: Painter, x: f32, y0: f32, y1: f32, c: d2d.ColorF) void {
+    pub fn vline(p: Painter, x: f32, y0: f32, y1: f32, c: d2d.ColorF) void {
         p.brush.setColor(c);
         p.rt.drawLine(.{ .x = x, .y = y0 }, .{ .x = x, .y = y1 }, p.b(), 1);
     }
-    fn text(p: Painter, s: []const u16, f: *dwrite.TextFormat, r: d2d.RectF, c: d2d.ColorF) void {
+    pub fn text(p: Painter, s: []const u16, f: *dwrite.TextFormat, r: d2d.RectF, c: d2d.ColorF) void {
         p.brush.setColor(c);
         p.rt.drawText(s, f, r, p.b(), d2d.DRAW_TEXT_OPTIONS_CLIP | d2d.DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     }
@@ -1926,12 +1973,7 @@ fn paintToolbar(self: *App, p: Painter, hit: Hit) void {
         }
     }
 
-    // ---- 地址栏：圆角输入框样式，悬停时边框加深
-    const a = self.addressRect();
-    p.fillRound(a, corner, pal.field);
-    p.strokeRound(insetRect(a, 0.5), corner, if (hit == .address) pal.text3 else pal.field_border, 1);
-    const shown: []const u16 = if (self.path.items.len == 0) L("此电脑") else self.path.items;
-    p.text(shown, self.gfx.address, .{ .left = a.left + 10, .top = a.top, .right = a.right - 10, .bottom = a.bottom }, pal.text);
+    addressbar.paint(self, p, hit);
 
     p.hline(0, self.width, toolbar_h - 0.5, pal.line);
 }
@@ -2080,7 +2122,7 @@ fn paintStatus(self: *App, p: Painter) void {
     p.text(st, self.gfx.text, .{ .left = pad, .top = sy, .right = self.width - pad, .bottom = self.height }, if (is_err) pal.err else pal.text2);
 }
 
-fn insetRect(r: d2d.RectF, d: f32) d2d.RectF {
+pub fn insetRect(r: d2d.RectF, d: f32) d2d.RectF {
     return .{ .left = r.left + d, .top = r.top + d, .right = r.right - d, .bottom = r.bottom - d };
 }
 

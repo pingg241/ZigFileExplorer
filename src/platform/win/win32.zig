@@ -477,3 +477,21 @@ pub extern "kernel32" fn WaitForMultipleObjects(u32, [*]const windows.HANDLE, BO
 pub extern "kernel32" fn GetOverlappedResult(windows.HANDLE, *OVERLAPPED, *u32, BOOL) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CancelIoEx(windows.HANDLE, ?*OVERLAPPED) callconv(.winapi) BOOL;
 pub extern "kernel32" fn MoveFileExW([*:0]const u16, [*:0]const u16, u32) callconv(.winapi) BOOL;
+
+// ---- 地址栏（面包屑、路径输入、子文件夹下拉菜单）
+pub const VK_F4 = 0x73;
+pub const MF_STRING = 0x0000;
+pub const MF_GRAYED = 0x0001;
+pub const MF_SEPARATOR = 0x0800;
+pub const TPM_LEFTALIGN = 0x0000;
+pub const TPM_TOPALIGN = 0x0000;
+pub extern "user32" fn AppendMenuW(HMENU, u32, usize, ?[*:0]const u16) callconv(.winapi) BOOL;
+pub extern "user32" fn GetWindowTextLengthW(HWND) callconv(.winapi) i32;
+pub extern "kernel32" fn ExpandEnvironmentStringsW([*:0]const u16, ?[*]u16, u32) callconv(.winapi) u32;
+pub extern "kernel32" fn GetFullPathNameW([*:0]const u16, u32, [*]u16, ?*?[*:0]u16) callconv(.winapi) u32;
+/// shlwapi.h：给编辑框加系统的路径自动补全（下拉建议）。
+pub const SHACF_FILESYS_DIRS = 0x00000020;
+pub const SHACF_FILESYSTEM = 0x00000001;
+pub extern "shlwapi" fn SHAutoComplete(HWND, u32) callconv(.winapi) i32;
+pub const MF_CHECKED = 0x0008;
+pub const FILE_ATTRIBUTE_DIRECTORY = 0x10;

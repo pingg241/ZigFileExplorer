@@ -114,6 +114,29 @@ jobs:
           WaitFor { (Get-ChildItem -Force $dst).Count -eq 0 } 'Shift+Delete 确认后全部永久删除'
           Start-Sleep -Milliseconds 500
           Snap "e2e-deleted"
+
+          # 地址栏：Ctrl+L 输入相对路径（含 ..），回车跳过去，在那里新建文件夹来确认真的到了
+          $deep = New-Item -ItemType Directory -Force (Join-Path $root 'typed\deep')
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('..\typed\deep{ENTER}')
+          Start-Sleep -Milliseconds 800
+          Snap "e2e-address-relative"
+          [System.Windows.Forms.SendKeys]::SendWait('^+n')
+          WaitFor { Test-Path (Join-Path $deep '新建文件夹') } 'Ctrl+L 输入 ..\typed\deep 后跳到了那里'
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 300
+          # Alt+D 输入带环境变量的绝对路径（SendKeys 里 % 是 Alt，要写成 {%}）
+          [System.Windows.Forms.SendKeys]::SendWait('%d')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{%}TEMP{%}\zfe-e2e\typed{ENTER}')
+          Start-Sleep -Milliseconds 800
+          Snap "e2e-address-env"
+          [System.Windows.Forms.SendKeys]::SendWait('^+n')
+          WaitFor { Test-Path (Join-Path $root 'typed\新建文件夹') } 'Alt+D 输入 %TEMP%\zfe-e2e\typed 后跳到了那里'
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Milliseconds 300
+          Snap "e2e-breadcrumb"
           if ($p.HasExited) { throw "zfe.exe 中途退出，代码 $($p.ExitCode)" }
           Stop-Process -Id $p.Id
 
