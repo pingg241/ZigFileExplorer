@@ -205,10 +205,10 @@ undo: undo_mod.Stack = .{},
 split: split_mod.Split = .{},
 preview: preview_mod.Preview = .{},
 /// 正在后台进行的永久删除。
-del_job: ?*DeleteJob = null,
+del_jobs: std.ArrayList(*DeleteJob) = .empty,
 /// `--bench startup`：第一帧和第一次完整列出文件夹后记录时间并退出
 bench: ?*benchmode.Startup = null,
-copy_job: ?*CopyJob = null,
+copy_jobs: std.ArrayList(*CopyJob) = .empty,
 /// 操作结果提示（显示在状态栏，换目录时清除）。
 notice: std.ArrayList(u16) = .empty,
 notice_is_error: bool = false,
@@ -1295,7 +1295,6 @@ fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
 fn pasteHere(self: *App) void {
     if (self.path.items.len == 0) return;
     self.endRename(true);
-    if (self.copy_job != null) return self.setNotice("上一次复制还没完成，请稍候", .{}, true);
     if (self.tryFastPaste()) return;
     self.shellPaste();
 }
@@ -1313,7 +1312,8 @@ fn tryFastPaste(self: *App) bool {
         return false;
     };
     t.detach();
-    self.copy_job = job;
+    // 和资源管理器一样，几次粘贴可以同时进行；状态栏显示合计进度
+    self.copy_jobs.append(self.gpa, job) catch {};
     _ = win32.SetTimer(self.hwnd, timer_progress, 100, null);
     self.invalidate();
     return true;
@@ -1454,8 +1454,8 @@ const CopyJob = struct {
 
 fn onCopyDone(self: *App, job: *CopyJob) void {
     defer job.destroy();
-    if (self.copy_job == job) self.copy_job = null;
-    if (self.del_job == null) _ = win32.KillTimer(self.hwnd, timer_progress);
+    removeJob(CopyJob, &self.copy_jobs, job);
+    if (self.del_jobs.items.len == 0 and self.copy_jobs.items.len == 0) _ = win32.KillTimer(self.hwnd, timer_progress);
     const files = job.stats.files.load(.monotonic) + job.stats.links.load(.monotonic);
     const dirs = job.stats.dirs.load(.monotonic);
     const failed = job.stats.failed.load(.monotonic);
@@ -1632,7 +1632,7 @@ const DeleteJob = struct {
 };
 
 fn deletePermanently(self: *App) void {
-    if (self.del_job != null or self.path.items.len == 0) return;
+    if (self.path.items.len == 0) return;
     const count = self.selected.count();
     if (count == 0) return;
     self.endRename(false);
@@ -1657,9 +1657,16 @@ fn deletePermanently(self: *App) void {
         return self.setNotice("无法启动删除线程", .{}, true);
     };
     t.detach();
-    self.del_job = job;
+    self.del_jobs.append(self.gpa, job) catch {};
     _ = win32.SetTimer(self.hwnd, timer_progress, 100, null);
     self.invalidate();
+}
+
+fn removeJob(comptime T: type, list: *std.ArrayList(*T), job: *T) void {
+    for (list.items, 0..) |j, i| if (j == job) {
+        _ = list.swapRemove(i);
+        return;
+    };
 }
 
 fn makeDeleteJob(self: *App, count: usize) !*DeleteJob {
@@ -1684,8 +1691,8 @@ fn makeDeleteJob(self: *App, count: usize) !*DeleteJob {
 
 fn onDeleteDone(self: *App, job: *DeleteJob) void {
     defer job.destroy();
-    if (self.del_job == job) self.del_job = null;
-    if (self.copy_job == null) _ = win32.KillTimer(self.hwnd, timer_progress);
+    removeJob(DeleteJob, &self.del_jobs, job);
+    if (self.del_jobs.items.len == 0 and self.copy_jobs.items.len == 0) _ = win32.KillTimer(self.hwnd, timer_progress);
     const files = job.stats.files.load(.monotonic);
     const dirs = job.stats.dirs.load(.monotonic);
     const failed = job.stats.failed.load(.monotonic);
@@ -2273,6 +2280,9 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.icons_big.deinit();
             self.preview.deinit(self.gpa);
             self.undo.deinit(self.gpa);
+            // 还在跑的复制 / 删除：线程发完成消息失败后自己释放
+            self.copy_jobs.deinit(self.gpa);
+            self.del_jobs.deinit(self.gpa);
             self.clearBatch();
             self.rename_batch.deinit(self.gpa);
             win32.PostQuitMessage(0);
@@ -2831,11 +2841,25 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
             w.writeAll("）") catch {};
         }
     }
-    if (self.del_job) |job| {
-        w.print("   正在永久删除… 已删除 {d} 个文件、{d} 个文件夹", .{ job.stats.files.load(.monotonic), job.stats.dirs.load(.monotonic) }) catch {};
+    if (self.del_jobs.items.len > 0) {
+        var f: u64 = 0;
+        var d: u64 = 0;
+        for (self.del_jobs.items) |job| {
+            f += job.stats.files.load(.monotonic);
+            d += job.stats.dirs.load(.monotonic);
+        }
+        if (self.del_jobs.items.len > 1) w.print("   {d} 项删除任务", .{self.del_jobs.items.len}) catch {};
+        w.print("   正在永久删除… 已删除 {d} 个文件、{d} 个文件夹", .{ f, d }) catch {};
     }
-    if (self.copy_job) |job| {
-        w.print("   正在复制… 已复制 {d} 个文件、{d} 个文件夹", .{ job.stats.files.load(.monotonic) + job.stats.links.load(.monotonic), job.stats.dirs.load(.monotonic) }) catch {};
+    if (self.copy_jobs.items.len > 0) {
+        var f: u64 = 0;
+        var d: u64 = 0;
+        for (self.copy_jobs.items) |job| {
+            f += job.stats.files.load(.monotonic) + job.stats.links.load(.monotonic);
+            d += job.stats.dirs.load(.monotonic);
+        }
+        if (self.copy_jobs.items.len > 1) w.print("   {d} 项复制任务", .{self.copy_jobs.items.len}) catch {};
+        w.print("   正在复制… 已复制 {d} 个文件、{d} 个文件夹", .{ f, d }) catch {};
     }
     var n = std.unicode.utf8ToUtf16Le(buf, w.buffered()) catch 0;
     if (self.notice.items.len > 0) {
