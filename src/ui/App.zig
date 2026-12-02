@@ -2977,11 +2977,11 @@ fn editProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) call
         win32.WM_KEYDOWN => switch (wp) {
             win32.VK_RETURN => {
                 if (self.edit_kind == .search) searchsuggest.pickSelected(self);
-                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.enter), 0);
+                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.enter), @bitCast(@intFromPtr(hwnd)));
                 return 0;
             },
             win32.VK_ESCAPE => {
-                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.cancel), 0);
+                _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.cancel), @bitCast(@intFromPtr(hwnd)));
                 return 0;
             },
             win32.VK_UP, win32.VK_DOWN => if (self.edit_kind == .search) {
@@ -3003,7 +3003,7 @@ fn editProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) call
             else => {},
         },
         win32.WM_CHAR => if (wp == '\r' or wp == 0x1B) return 0, // 不要“叮”一声
-        win32.WM_KILLFOCUS => _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.leave), 0),
+        win32.WM_KILLFOCUS => _ = win32.PostMessageW(self.hwnd, WM_RENAME_END, @backingInt(EditEnd.leave), @bitCast(@intFromPtr(hwnd))),
         else => {},
     }
     const old: win32.WNDPROC = @ptrFromInt(@as(usize, @bitCast(self.edit_old_proc)));
@@ -3983,6 +3983,11 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         WM_RENAME_END => {
+            // lParam 是发消息的那个编辑框。只结束它自己：命令面板回车后执行的命令可能马上开了新的编辑框
+            // （“新建库”进入重命名），面板编辑框销毁时 WM_KILLFOCUS 排进队列的那条消息不能把新的也结束掉
+            const from: usize = @bitCast(lp);
+            const cur: usize = if (self.edit) |e| @intFromPtr(e) else 0;
+            if (from != 0 and from != cur) return 0;
             self.endEdit(std.enums.fromInt(EditEnd, wp) orelse .cancel);
             return 0;
         },
