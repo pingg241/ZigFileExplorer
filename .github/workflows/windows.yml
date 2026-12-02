@@ -77,7 +77,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -607,6 +607,40 @@ jobs:
           Start-Sleep -Milliseconds 300
           if (($order -join ',') -ne 'm-small,z-mid,a-big') { Snap "e2e-fail"; throw "文件夹大小没算出来（按大小排序的顺序不对）" }
           "✓ 文件夹大小（后台算出子文件夹大小，按大小排序用上了）"
+
+          # 每个文件夹记住视图：vm1 里切成大图标，去 vm2 切回详细信息，后退回 vm1 应该还是大图标
+          # （大图标里按 ↓ 跳过一整排，详细信息里只到下一个）
+          $vm1 = New-Item -ItemType Directory -Force (Join-Path $root 'vm1')
+          $vm2 = New-Item -ItemType Directory -Force (Join-Path $root 'vm2')
+          for ($i = 0; $i -lt 30; $i++) { Set-Content -Path (Join-Path $vm1.FullName ('f{0:D2}.txt' -f $i)) -Value 'x' }
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($vm1.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('^+2')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($vm2.FullName -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('^+6')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('%{LEFT}')
+          Start-Sleep -Milliseconds 1000
+          [System.Windows.Forms.SendKeys]::SendWait('{HOME}')
+          Start-Sleep -Milliseconds 200
+          [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
+          Start-Sleep -Milliseconds 200
+          Set-Clipboard -Value 'none'
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          Start-Sleep -Milliseconds 400
+          $leaf = Split-Path -Leaf ((Get-Clipboard -Raw).Trim().Trim('"'))
+          Snap "e2e-view-memory"
+          "回到 vm1 后 Home、↓ → $leaf"
+          if ($leaf -notmatch '^f\d\d\.txt$' -or $leaf -eq 'f01.txt') { Snap "e2e-fail"; throw "回到 vm1 后没有恢复成大图标" }
+          [System.Windows.Forms.SendKeys]::SendWait('^+6')
+          Start-Sleep -Milliseconds 300
+          "✓ 每个文件夹记住自己的视图"
 
           # 回收站视图：删两个文件到回收站 → 地址栏输入 shell:RecycleBinFolder → 右键“还原”一个、Delete 永久删除另一个
           [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
