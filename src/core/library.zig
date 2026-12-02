@@ -73,6 +73,22 @@ pub fn parse(arena: Allocator, bytes_in: []const u8) Error!Library {
     return lib;
 }
 
+/// 新建库时写进 .library-ms 的内容：没有 <name>（名字就是文件名），还没有包含任何文件夹。
+/// 元素按 Library Description Schema（https://learn.microsoft.com/en-us/windows/win32/shell/schema-librarydescription）：
+/// 根元素 libraryDescription，命名空间 http://schemas.microsoft.com/windows/2009/library（和微软示例一致），
+/// iconReference 用和示例相同的 imageres.dll,-1002。
+pub const new_library_xml =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<libraryDescription xmlns="http://schemas.microsoft.com/windows/2009/library">
+    \\  <version>1</version>
+    \\  <isLibraryPinned>true</isLibraryPinned>
+    \\  <iconReference>imageres.dll,-1002</iconReference>
+    \\  <searchConnectorDescriptionList>
+    \\  </searchConnectorDescriptionList>
+    \\</libraryDescription>
+    \\
+;
+
 /// “knownfolder:{GUID}”里的 GUID（不带大括号以外的东西），不是这种写法返回 null。
 pub fn knownFolderGuid(url: []const u8) ?[]const u8 {
     const prefix = "knownfolder:";
@@ -245,4 +261,14 @@ test "库描述文件：UTF-16、BOM、实体、坏数据" {
     try std.testing.expectError(error.BadFormat, parse(a, "<foo/>"));
     try std.testing.expectError(error.BadFormat, parse(a, "<libraryDescription><name>a &bogus; b</name></libraryDescription>"));
     try std.testing.expectEqual(@as(?[16]u8, null), parseGuid("{zzzzzzzz-238F-46AF-ADB4-6C85480369C7}"));
+}
+
+test "新建库的描述文件能被自己读回来" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const lib = try parse(arena.allocator(), new_library_xml);
+    try std.testing.expect(lib.pinned);
+    try std.testing.expectEqualStrings("", lib.name);
+    try std.testing.expectEqualStrings("imageres.dll,-1002", lib.icon);
+    try std.testing.expectEqual(@as(usize, 0), lib.locations.len);
 }

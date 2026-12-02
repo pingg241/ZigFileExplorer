@@ -1557,6 +1557,83 @@ jobs:
           if ($lsel -ine $libFile) { Snap "e2e-fail"; throw "文档库里没有列出「文档」文件夹里的 zfelibtest.txt" }
           "✓ 库：shell:Libraries → 文档库，列出了文档文件夹里的文件"
 
+          # 库的写操作：自己写一个只包含 libdir 的库（它就是默认保存位置），进去新建文件夹、粘贴、重命名、永久删除，
+          # 都要落在 libdir 里；再回到“库”这一层新建库、改名、删到回收站
+          $libDir = Join-Path $root 'libdir'
+          New-Item -ItemType Directory -Force $libDir | Out-Null
+          Set-Content -Path (Join-Path $libDir 'inlib.txt') -Value 'in library'
+          $libsDir = Join-Path $env:APPDATA 'Microsoft\Windows\Libraries'
+          $e2eLib = Join-Path $libsDir 'zfe-e2e.library-ms'
+          $libXml = '<?xml version="1.0" encoding="UTF-8"?><libraryDescription xmlns="http://schemas.microsoft.com/windows/2009/library"><isLibraryPinned>true</isLibraryPinned><iconReference>imageres.dll,-1002</iconReference><searchConnectorDescriptionList><searchConnectorDescription><isDefaultSaveLocation>true</isDefaultSaveLocation><simpleLocation><url>' + $libDir + '</url></simpleLocation></searchConnectorDescription></searchConnectorDescriptionList></libraryDescription>'
+          Set-Content -Path $e2eLib -Value $libXml -Encoding utf8
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('shell:Libraries{ENTER}')
+          Start-Sleep -Milliseconds 1500
+          [System.Windows.Forms.SendKeys]::SendWait('zfe-e2e')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*zfe-e2e*' } '进入自己写的 zfe-e2e 库'
+          SelectByName 'inlib.txt'
+          [System.Windows.Forms.SendKeys]::SendWait('^+n')
+          Start-Sleep -Milliseconds 1200
+          [System.Windows.Forms.SendKeys]::SendWait('libnew{ENTER}')
+          WaitFor { Test-Path (Join-Path $libDir 'libnew') } '库里 Ctrl+Shift+N：在默认保存位置新建文件夹并直接改名为 libnew'
+          $libSrc = New-Item -ItemType Directory -Force (Join-Path $root 'libsrc')
+          Set-Content -Path (Join-Path $libSrc 'pasted.txt') -Value 'pasted into library'
+          $copyScript = Join-Path $env:RUNNER_TEMP 'libcopy.ps1'
+          @"
+          Add-Type -AssemblyName System.Windows.Forms
+          `$files = New-Object System.Collections.Specialized.StringCollection
+          [void]`$files.Add('$(Join-Path $libSrc 'pasted.txt')')
+          `$d = New-Object System.Windows.Forms.DataObject
+          `$d.SetFileDropList(`$files)
+          [System.Windows.Forms.Clipboard]::SetDataObject(`$d, `$true)
+          "@ | Set-Content -Path $copyScript -Encoding utf8
+          powershell.exe -NoProfile -STA -File $copyScript
+          if ($LASTEXITCODE -ne 0) { throw "写剪贴板（复制到库）失败" }
+          [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('^v')
+          WaitFor { Test-Path (Join-Path $libDir 'pasted.txt') } '库里 Ctrl+V：粘贴进默认保存位置'
+          SelectByName 'pasted.txt'
+          [System.Windows.Forms.SendKeys]::SendWait('{F2}')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('renamed{ENTER}')
+          WaitFor { (Test-Path (Join-Path $libDir 'renamed.txt')) -and -not (Test-Path (Join-Path $libDir 'pasted.txt')) } '库里 F2 重命名（保留扩展名）'
+          Snap "e2e-library-write"
+          SelectByName 'renamed.txt'
+          [System.Windows.Forms.SendKeys]::SendWait('+{DEL}')
+          Start-Sleep -Milliseconds 800
+          [System.Windows.Forms.SendKeys]::SendWait('y')
+          WaitFor { -not (Test-Path (Join-Path $libDir 'renamed.txt')) } '库里 Shift+Delete 永久删除'
+          if (-not (Test-Path (Join-Path $libDir 'inlib.txt'))) { Snap "e2e-fail"; throw "库里永久删除时连别的文件也删了" }
+          # “库”这一层：命令面板“新建库”，起名 zfe-made；Shell 自己也要认得它；再改名、删到回收站
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('new library')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep -Milliseconds 1500
+          [System.Windows.Forms.SendKeys]::SendWait('zfe-made{ENTER}')
+          $madeLib = Join-Path $libsDir 'zfe-made.library-ms'
+          WaitFor { Test-Path $madeLib } '命令面板新建库并改名为 zfe-made'
+          Snap "e2e-library-new"
+          $shellLibs = @((New-Object -ComObject Shell.Application).Namespace('shell:Libraries').Items() | ForEach-Object { $_.Name })
+          "Shell 看到的库：$($shellLibs -join ', ')"
+          if ($shellLibs -notcontains 'zfe-made') { Snap "e2e-fail"; throw "新建的库 Shell 不认（shell:Libraries 里没有 zfe-made）" }
+          [System.Windows.Forms.SendKeys]::SendWait('{F2}')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('zfe-made2{ENTER}')
+          $madeLib2 = Join-Path $libsDir 'zfe-made2.library-ms'
+          WaitFor { (Test-Path $madeLib2) -and -not (Test-Path $madeLib) } '在“库”里 F2 给库改名'
+          [System.Windows.Forms.SendKeys]::SendWait('{DELETE}')
+          Start-Sleep -Milliseconds 800
+          if (Test-Path $madeLib2) { [System.Windows.Forms.SendKeys]::SendWait('y') }
+          WaitFor { -not (Test-Path $madeLib2) } '在“库”里 Delete 把库删到回收站'
+          Remove-Item $e2eLib -ErrorAction SilentlyContinue
+          if (-not $p.HasExited) { "✓ 库的写操作：新建文件夹 / 粘贴 / 重命名 / 永久删除都进默认保存位置；新建库、改名、删除" } else { throw "zfe 退出了" }
+
           # 网络：在局域网里找计算机（runner 上多半找不到，只确认不崩、能显示）
           [System.Windows.Forms.SendKeys]::SendWait('^l')
           Start-Sleep -Milliseconds 300

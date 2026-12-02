@@ -14,6 +14,7 @@ const App = @import("App.zig");
 const grid = @import("grid.zig");
 const columns_mod = @import("columns.zig");
 const propcols = @import("propcols.zig");
+const libview = @import("libview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -29,6 +30,7 @@ const id_desc: u32 = 0x8181;
 const id_group: u32 = 0x8200; // + groups.Key
 const id_refresh: u32 = 0x8300;
 const id_show: u32 = 0x8400; // + Show
+const id_manage_lib: u32 = 0x8500;
 /// “查看 → 显示”里的开关（Win11 资源管理器命令栏“查看 → 显示”那几项）
 const Show = enum(u32) { check_boxes, ext, hidden };
 
@@ -86,6 +88,8 @@ fn viewMenus(self: *App, menu: win32.HMENU) void {
     append(menu, win32.MF_POPUP, @intFromPtr(group), L("分组依据"));
 
     append(menu, 0, id_refresh, L("刷新"));
+    // 库里的空白处（菜单是默认保存位置那个文件夹的）：多一项“管理库”
+    if (libview.inLibrary(self)) append(menu, 0, id_manage_lib, L("管理库(&M)..."));
     _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
 }
 
@@ -166,7 +170,7 @@ pub fn show(self: *App, pt: win32.POINT, path: [*:0]const u16) void {
         shell.invokeId(n, self.hwnd, id, new_first, pt, 0) catch |e| return self.shellFailed("新建", e);
         // 新建出来的那一项：选中并进入重命名
         var nb: [260]u16 = undefined;
-        if (newItem(self, path, &nb)) |name| self.keepOnly(name, true);
+        if (newItem(self, path, &nb)) |name| self.keepNew(std.mem.span(path), name, true);
         self.reloadSilent();
         return;
     }
@@ -176,6 +180,7 @@ pub fn show(self: *App, pt: win32.POINT, path: [*:0]const u16) void {
 fn own(self: *App, id: u32) void {
     switch (id) {
         id_refresh => self.refresh() catch |e| self.report(e),
+        id_manage_lib => libview.manageFocused(self),
         id_show...id_show + 0xFF => {
             const sh = std.enums.fromInt(Show, id - id_show) orelse return;
             self.runCommand(switch (sh) {

@@ -24,6 +24,8 @@ pub const Lib = struct {
     /// 包含的文件夹（真实路径），默认保存位置排第一
     folders: [][]u16,
     pinned: bool,
+    /// 名字写在文件的 <name> 里（系统自带的库是资源串）；没有的话名字就是文件名，改文件名就是给库改名
+    named: bool = false,
     /// 自己解析不了，用的是 IShellLibrary
     shell_fallback: bool = false,
 };
@@ -147,7 +149,7 @@ pub fn readOne(a: Allocator, bytes: []const u8, file_name: []const u16) !?Lib {
         const d = try a.dupe(u16, p);
         if (loc.default_save) try folders.insert(a, 0, d) else try folders.append(a, d);
     }
-    return .{ .label = label, .file = &.{}, .folders = if (ok) folders.items else &.{}, .pinned = desc.pinned };
+    return .{ .label = label, .file = &.{}, .folders = if (ok) folders.items else &.{}, .pinned = desc.pinned, .named = desc.name.len > 0 };
 }
 
 /// url → 真实路径：“knownfolder:{GUID}”或者绝对路径（可以带环境变量）。
@@ -178,6 +180,17 @@ fn eqlNoCase(a: []const u16, b: []const u16) bool {
         if (lx != ly) return false;
     }
     return true;
+}
+
+extern "shell32" fn SHShowManageLibraryUI(item: *anyopaque, hwnd: ?win32.HWND, title: ?[*:0]const u16, instruction: ?[*:0]const u16, opts: u32) callconv(.winapi) i32;
+
+/// 系统的“管理库”对话框（添加 / 删除位置、设默认保存位置；shobjidl.h SHShowManageLibraryUI，LMD_DEFAULT = 0）。
+/// 模态，关掉才返回。调用线程要已经初始化过 COM。
+pub fn showManageUI(file: [*:0]const u16, hwnd: win32.HWND) bool {
+    var item_raw: ?*anyopaque = null;
+    if (shell.SHCreateItemFromParsingName(file, null, &shell.IID_IShellItem, &item_raw) < 0) return false;
+    defer com.release(@as(*Obj, @ptrCast(item_raw.?)));
+    return SHShowManageLibraryUI(item_raw.?, hwnd, null, null, 0) >= 0;
 }
 
 // ---------------------------------------------------------------- IShellLibrary（退路和基准对照）

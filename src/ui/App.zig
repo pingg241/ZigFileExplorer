@@ -662,6 +662,25 @@ pub fn keepOnly(self: *App, name: []const u16, rename: bool) void {
     self.rename_after_load = rename;
 }
 
+/// 新建 / 粘贴 / 放进来的东西写到哪个文件夹：普通文件夹就是它自己；在某个库里是库的默认保存位置
+/// （资源管理器的做法：库里“新建”“粘贴”都进默认保存位置）；回收站、最近使用的文件、网络、压缩包里没有。
+pub fn writeDir(self: *const App) ?[]const u16 {
+    if (libview.inLibrary(self)) {
+        const lib = libview.current(self) orelse return null;
+        return if (lib.folders.len > 0) lib.folders[0] else null;
+    }
+    if (self.path.items.len == 0 or self.flatView() or netview.active(self) or zipview.active(self)) return null;
+    return self.path.items;
+}
+
+/// 刚在 `dir` 里新建了 `name`：刷新后选中它（`rename` 时进入重命名）。列表里是完整路径的视图（库）按完整路径找。
+pub fn keepNew(self: *App, dir: []const u16, name: []const u16, rename: bool) void {
+    if (!self.fullNames()) return self.keepOnly(name, rename);
+    var buf: [core.path.max_len]u16 = undefined;
+    const full = core.path.join(&buf, dir, name) catch return;
+    self.keepOnly(full, rename);
+}
+
 fn goUp(self: *App) !void {
     if (self.path.items.len == 0) return;
     // 库：“库\文档”的上一级是“库”（选中“文档”），“库”的上一级是此电脑
@@ -1916,8 +1935,11 @@ pub fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
 ///   * 其余情况（来源分散在几个文件夹、剪贴板里不是文件、复制进自己的子文件夹、跨卷移动、
 ///     移动时文件夹和文件夹同名）：交给 Shell 的 paste 动词，由系统处理。
 fn pasteHere(self: *App) void {
-    if (self.path.items.len == 0 or netview.active(self)) return;
     if (zipview.active(self)) return zipview.readOnly(self);
+    if (self.writeDir() == null) {
+        if (libview.inLibrary(self)) self.setNotice("这个库还没有默认保存位置：先在“管理库”里添加一个文件夹", .{}, true);
+        return;
+    }
     self.endRename(true);
     if (self.tryFastPaste()) return;
     self.shellPaste();
@@ -2010,7 +2032,7 @@ fn readClipboardCopy(self: *App, job: *CopyJob) bool {
         if (n == 0 or n >= buf.len) return false;
         f.* = arena.allocator().dupe(u16, buf[0..n]) catch return false;
     }
-    return self.prepareJob(job, fulls, self.path.items);
+    return self.prepareJob(job, fulls, self.writeDir() orelse return false);
 }
 
 /// 检查能不能自己复制 / 移动 `fulls`（完整路径）到 `dst` 文件夹，能就把任务填好。
@@ -2420,9 +2442,14 @@ fn onCopyDone(self: *App, job: *CopyJob) void {
         }
     }
     // 仍在同一个文件夹：刷新并选中刚粘贴的项目（和资源管理器一样）
-    if (eqlIgnoreCase(self.path.items, job.dst_dir)) {
+    // 库里粘贴进的是默认保存位置：列表里的名字是完整路径
+    const wd = self.writeDir() orelse &.{};
+    const lib = libview.inLibrary(self) and wd.len == job.dst_dir.len and eqlIgnoreCase(wd, job.dst_dir);
+    if (lib or eqlIgnoreCase(self.path.items, job.dst_dir)) {
         self.clearKeep();
-        for (job.dst_names[0..job.dst_count]) |n| {
+        var fb: [core.path.max_len]u16 = undefined;
+        for (job.dst_names[0..job.dst_count]) |n0| {
+            const n = if (lib) (core.path.join(&fb, job.dst_dir, n0) catch continue) else n0;
             const d = self.gpa.dupe(u16, n) catch break;
             self.keep_selected.append(self.gpa, d) catch {
                 self.gpa.free(d);
@@ -2430,7 +2457,7 @@ fn onCopyDone(self: *App, job: *CopyJob) void {
             };
         }
         self.select_after_load.clearRetainingCapacity();
-        if (job.dst_count > 0) self.select_after_load.appendSlice(self.gpa, job.dst_names[0]) catch {};
+        if (self.keep_selected.items.len > 0) self.select_after_load.appendSlice(self.gpa, self.keep_selected.items[0]) catch {};
         self.keep_scroll = self.scroll;
         self.reloadSilent();
     }
@@ -2476,7 +2503,11 @@ pub fn eqlIgnoreCase(a: []const u16, b: []const u16) bool {
 /// Shell 的 paste 动词：对“当前文件夹这个条目”执行，和资源管理器里在文件夹上右键粘贴是同一条路径。
 fn shellPaste(self: *App) void {
     var buf: [core.path.max_len + 1]u16 = undefined;
-    const p = self.currentPathZ(&buf) orelse return;
+    const dir = self.writeDir() orelse return;
+    if (dir.len >= buf.len) return;
+    @memcpy(buf[0..dir.len], dir);
+    buf[dir.len] = 0;
+    const p = buf[0..dir.len :0];
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
     set.add(self.gpa, p) catch |e| return self.shellFailed("粘贴", e);
@@ -2613,7 +2644,8 @@ fn deletePermanently(self: *App) void {
     if (recentview.active(self)) return recentview.forgetSelection(self);
     if (zipview.active(self)) return zipview.readOnly(self);
     if (networkview.active(self)) return;
-    if (libview.active(self)) return self.setNotice("库里暂时只能删到回收站（按 Delete）；要永久删除请到文件所在的文件夹里做", .{}, false);
+    if (libview.active(self) and !libview.inLibrary(self)) return;
+    if (libview.inLibrary(self) and !libview.sameParent(self)) return self.setNotice("选中的项目在不同的文件夹里，永久删除一次只能对同一个文件夹里的项目做", .{}, true);
     const count = self.selected.count();
     if (count == 0) return;
     self.endRename(false);
@@ -2654,7 +2686,15 @@ fn makeDeleteJob(self: *App, count: usize) !*DeleteJob {
     const job = try self.gpa.create(DeleteJob);
     errdefer self.gpa.destroy(job);
     var nt_buf: [core.path.max_len + 8]u16 = undefined;
-    const container = try self.gpa.dupe(u16, core.path.toNt(&nt_buf, self.path.items) catch return error.NameTooLong);
+    // 库里：选中项都在同一个文件夹（调用方查过），容器是那个文件夹，名字去掉文件夹部分
+    var lib_dir: []const u16 = &.{};
+    if (self.fullNames()) {
+        var it0 = self.selected.iterator(.{});
+        const first = self.list.name(@intCast(it0.next() orelse return error.NothingSelected));
+        lib_dir = first[0 .. std.mem.lastIndexOfScalar(u16, first, '\\') orelse return error.NameTooLong];
+        if (lib_dir.len == 2) lib_dir = first[0..3]; // “C:\x” 的父文件夹是 “C:\”
+    }
+    const container = try self.gpa.dupe(u16, core.path.toNt(&nt_buf, if (lib_dir.len > 0) lib_dir else self.path.items) catch return error.NameTooLong);
     errdefer self.gpa.free(container);
     const names = try self.gpa.alloc([]u16, count);
     var filled: usize = 0;
@@ -2664,7 +2704,8 @@ fn makeDeleteJob(self: *App, count: usize) !*DeleteJob {
     }
     var it = self.selected.iterator(.{});
     while (it.next()) |idx| : (filled += 1) {
-        names[filled] = try self.gpa.dupe(u16, self.list.name(@intCast(idx)));
+        const n = self.list.name(@intCast(idx));
+        names[filled] = try self.gpa.dupe(u16, if (lib_dir.len > 0) n[(std.mem.lastIndexOfScalar(u16, n, '\\') orelse 0) + 1 ..] else n);
     }
     job.* = .{ .gpa = self.gpa, .hwnd = self.hwnd, .container_nt = container, .names = names[0..filled] };
     return job;
@@ -2690,8 +2731,12 @@ fn onDeleteDone(self: *App, job: *DeleteJob) void {
 // ---- 新建文件夹（Ctrl+Shift+N）
 
 pub fn newFolder(self: *App) void {
-    if (self.path.items.len == 0 or self.flatView() or netview.active(self)) return;
     if (zipview.active(self)) return zipview.readOnly(self);
+    const dir = self.writeDir() orelse {
+        if (libview.inLibrary(self)) self.setNotice("这个库还没有默认保存位置：先在“管理库”里添加一个文件夹", .{}, true);
+        if (libview.active(self) and !libview.inLibrary(self)) libview.newLibrary(self);
+        return;
+    };
     self.endRename(true);
     var buf: [core.path.max_len + 1]u16 = undefined;
     var name_buf: [64]u16 = undefined;
@@ -2706,15 +2751,15 @@ pub fn newFolder(self: *App) void {
             for (suffix, 0..) |c, i| name_buf[base.len + i] = c;
             name = name_buf[0 .. base.len + suffix.len];
         }
-        const full = core.path.join(buf[0..core.path.max_len], self.path.items, name) catch return;
+        const full = core.path.join(buf[0..core.path.max_len], dir, name) catch return;
         buf[full.len] = 0;
         if (win32.CreateDirectoryW(buf[0..full.len :0], null).toBool()) {
-            if (self.gpa.dupe(u16, self.path.items)) |d| {
+            if (self.gpa.dupe(u16, dir)) |d| {
                 if (self.gpa.dupe(u16, name)) |nm| {
                     self.undo.push(self.gpa, .{ .new_folder = .{ .dir = d, .name = nm } });
                 } else |_| self.gpa.free(d);
             } else |_| {}
-            self.keepOnly(name, true);
+            self.keepNew(dir, name, true);
             self.reloadSilent();
             return;
         }
@@ -2726,7 +2771,9 @@ pub fn newFolder(self: *App) void {
 // ---- 原地重命名（F2）
 
 fn beginRename(self: *App) void {
-    if (self.path.items.len == 0 or self.edit != null or self.flatView() or netview.active(self)) return;
+    // 库里面（完整路径）和“库”这一层（改的是库的名字）可以重命名；其余平铺视图不行
+    const lib_ok = libview.active(self) and (libview.inLibrary(self) or self.libs.items.len > 0);
+    if (self.path.items.len == 0 or self.edit != null or (self.flatView() and !lib_ok) or netview.active(self)) return;
     if (zipview.active(self)) return zipview.readOnly(self);
     const row = self.focus orelse return;
     const idx = self.rowIdx(row);
@@ -2734,7 +2781,7 @@ fn beginRename(self: *App) void {
     const name = self.list.baseName(idx);
     self.clearBatch();
     // 选中了多项、焦点在其中：批量重命名（资源管理器的做法：都改成“新名字 (n)”，各自保留扩展名）
-    if (self.selected.count() > 1 and self.selected.isSet(idx)) {
+    if (self.selected.count() > 1 and self.selected.isSet(idx) and !libview.active(self)) {
         var it = self.selected.iterator(.{});
         while (it.next()) |i| {
             if (i == idx) continue;
@@ -2873,9 +2920,15 @@ fn doRename(self: *App, old: []const u16, new_raw: []const u16) void {
     if (std.mem.indexOfAny(u16, new, L("\\/:*?\"<>|")) != null) {
         return self.setNotice("文件名不能包含下列任何字符：\\ / : * ? \" < > |", .{}, true);
     }
+    if (libview.active(self) and !libview.inLibrary(self)) return libview.renameLibrary(self, old, new);
     var a: [core.path.max_len + 1]u16 = undefined;
     var b: [core.path.max_len + 1]u16 = undefined;
-    const pa = core.path.join(a[0..core.path.max_len], self.path.items, old) catch return;
+    // 库里的名字本身就是完整路径
+    const pa = if (self.fullNames()) blk: {
+        if (old.len > core.path.max_len) return;
+        @memcpy(a[0..old.len], old);
+        break :blk a[0..old.len];
+    } else core.path.join(a[0..core.path.max_len], self.path.items, old) catch return;
     a[pa.len] = 0;
     // 搜索结果里 old 是相对路径：新名字放回同一个文件夹
     const pb = core.path.join(b[0..core.path.max_len], pa[0 .. (std.mem.lastIndexOfScalar(u16, pa, '\\') orelse pa.len) + 1], new) catch return;
@@ -2886,7 +2939,7 @@ fn doRename(self: *App, old: []const u16, new_raw: []const u16) void {
         return self.setNotice("重命名失败（{t}）", .{err}, true);
     }
     recordRename(self, pa, pb);
-    self.keepOnly(new, false);
+    self.keepOnly(if (self.fullNames()) pb else new, false);
     self.reloadSilent();
 }
 
@@ -2935,7 +2988,7 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
                 return p;
             }
         },
-        .list_blank => if (self.path.items.len == 0 or self.flatView() or zipview.active(self) or netview.active(self)) return null,
+        .list_blank => if (self.writeDir() == null) return null,
         // 导航窗格：放到文件夹 / 驱动器上，放到“回收站”上就是删除到回收站（交给回收站自己的放置目标）
         .nav_row => |i| {
             const n = self.nav.nodes.items[i];
@@ -2964,10 +3017,11 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
     }
     // 放进当前文件夹：自己拖出来的又放回原处不算；搜索结果来自很多文件夹，空白处不接收
     if (self.dragging_out or self.search.active) return null;
-    if (self.path.items.len >= buf.len) return null;
-    @memcpy(buf[0..self.path.items.len], self.path.items);
-    buf[self.path.items.len] = 0;
-    return buf[0..self.path.items.len :0];
+    const dir = self.writeDir() orelse return null;
+    if (dir.len >= buf.len) return null;
+    @memcpy(buf[0..dir.len], dir);
+    buf[dir.len] = 0;
+    return buf[0..dir.len :0];
 }
 
 fn dropDone(ctx: *anyopaque, dropped: bool) void {
@@ -3094,7 +3148,7 @@ pub fn recycleSelection(self: *App) void {
     if (binview.active(self)) return binview.deleteSelection(self);
     if (recentview.active(self)) return recentview.forgetSelection(self);
     if (zipview.active(self)) return zipview.readOnly(self);
-    if ((libview.active(self) and !libview.inLibrary(self)) or networkview.active(self)) return;
+    if (networkview.active(self)) return;
     self.endRename(true);
     var paths: std.ArrayList([:0]const u16) = .empty;
     defer {
@@ -3104,8 +3158,10 @@ pub fn recycleSelection(self: *App) void {
     const buf = self.gpa.create([core.path.max_len + 1]u16) catch return;
     defer self.gpa.destroy(buf);
     var it = self.selected.iterator(.{});
+    // “库”这一层：删掉的是库的 .library-ms 文件（库包含的文件夹不动，和资源管理器一样）
+    const lib_root = libview.active(self) and !libview.inLibrary(self);
     while (it.next()) |idx| {
-        const p = self.fullPathZ(buf, @intCast(idx)) orelse continue;
+        const p = (if (lib_root) libview.fileZ(self, buf, @intCast(idx)) else self.fullPathZ(buf, @intCast(idx))) orelse continue;
         const d = self.gpa.dupeSentinel(u16, p, 0) catch return;
         paths.append(self.gpa, d) catch {
             self.gpa.free(d);
@@ -3247,6 +3303,11 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .compress_tar => zipview.compressSelection(self, .tar),
         .compress_tar_gz => zipview.compressSelection(self, .tar_gz),
         .compress_7z => zipview.compressSelection(self, .sevenz),
+        .new_library => {
+            if (!libview.active(self) or libview.inLibrary(self)) try self.navigate(libview.root, .push);
+            libview.newLibrary(self);
+        },
+        .manage_library => if (libview.active(self)) libview.manageFocused(self) else self.setNotice("先打开一个库（或在“库”里选中一个库）", .{}, false),
         .pin_quick => quickpins.pin(self, true),
         .unpin_quick => quickpins.pin(self, false),
     }
