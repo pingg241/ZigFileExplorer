@@ -134,6 +134,38 @@ pub fn isZip(name: []const u16) bool {
     return e[0] == '.' and (e[1] | 0x20) == 'z' and (e[2] | 0x20) == 'i' and (e[3] | 0x20) == 'p';
 }
 
+/// 当文件夹打开的压缩包：返回扩展名（含点）的长度，不是返回 null。
+/// .zip，以及 tar 系列（.tar、.tgz、.tar.gz、.txz、.tar.xz、.tzst、.tar.zst，资源管理器 23H2 起也能打开）。
+pub fn archiveExtLen(name: []const u16) ?usize {
+    const exts = [_][]const u8{ ".tar.gz", ".tar.xz", ".tar.zst", ".zip", ".tar", ".tgz", ".txz", ".tzst" };
+    inline for (exts) |e| {
+        if (name.len > e.len and endsFold(name, e)) return e.len;
+    }
+    return null;
+}
+
+pub fn isArchive(name: []const u16) bool {
+    return archiveExtLen(name) != null;
+}
+
+fn endsFold(name: []const u16, comptime suffix: []const u8) bool {
+    const tail = name[name.len - suffix.len ..];
+    for (tail, suffix) |c, s| {
+        const lc: u16 = if (c >= 'A' and c <= 'Z') c + 32 else c;
+        if (lc != s) return false;
+    }
+    return true;
+}
+
+test archiveExtLen {
+    try std.testing.expectEqual(@as(?usize, 4), archiveExtLen(L("a.ZIP")));
+    try std.testing.expectEqual(@as(?usize, 7), archiveExtLen(L("src.Tar.Gz")));
+    try std.testing.expectEqual(@as(?usize, 8), archiveExtLen(L("x.tar.zst")));
+    try std.testing.expectEqual(@as(?usize, 4), archiveExtLen(L("x.tgz")));
+    try std.testing.expectEqual(@as(?usize, null), archiveExtLen(L("x.gz")));
+    try std.testing.expectEqual(@as(?usize, null), archiveExtLen(L(".tar")));
+}
+
 test isZip {
     try std.testing.expect(isZip(L("C:\\a\\b.ZIP")));
     try std.testing.expect(!isZip(L("b.zipx")));

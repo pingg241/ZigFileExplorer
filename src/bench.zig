@@ -110,6 +110,7 @@ pub fn main(init: std.process.Init) !void {
     try benchFolderSizes(gpa);
     try benchContent(gpa, base_z);
     try benchShares(gpa);
+    try benchTar(gpa, base_z);
 }
 
 fn windowsBuild() u32 {
@@ -2316,29 +2317,47 @@ fn writeFileBytes(path: [:0]const u16, bytes: []const u8) void {
     }
 }
 
-/// Shell 的“发送到 → 压缩(zipped)文件夹”：先放一个空 zip（只有结束记录），再用 IFileOperation 把文件夹里的
-/// 东西复制进这个 zip 文件夹（zipfldr 负责压缩）。
-fn shellCreateZip(src_dir: [:0]const u16, zip_path: [:0]const u16) !void {
+/// Shell 的“发送到 → 压缩(zipped)文件夹”/ 把文件拖到 zip 上：先放一个空 zip（只有结束记录），
+/// 取源文件夹里各项的 IDataObject 和这个 zip 的 IDropTarget（都用 IShellFolder::GetUIObjectOf），
+/// 模拟一次放置（DragEnter + Drop，左键、复制；做法同 Raymond Chen《Simulating a drop》），zipfldr 负责压缩。
+fn shellCreateZip(gpa: std.mem.Allocator, tops: []const []const u16, zip_path: [:0]const u16) !void {
     var empty: [22]u8 = @splat(0);
     empty[0] = 'P';
     empty[1] = 'K';
     empty[2] = 5;
     empty[3] = 6;
     writeFileBytes(zip_path, &empty);
-    const si = try shell.IShellItem.fromPath(src_dir.ptr);
-    defer si.release();
-    var en: ?*anyopaque = null;
-    try com.check(com.call(fn (*shell.IShellItem, ?*anyopaque, *const com.GUID, *const com.GUID, *?*anyopaque) callconv(.winapi) com.HRESULT, si, 3, .{ null, &BHID_EnumItems, &IID_IEnumShellItems, &en }));
-    defer com.release(en.?);
-    const zi = try shell.IShellItem.fromPath(zip_path.ptr);
-    defer zi.release();
-    const op = try shell.IFileOperation.create();
-    defer op.release();
-    try op.setOperationFlags(shell.FOF_NO_UI);
-    try com.check(com.call(fn (*shell.IFileOperation, *anyopaque, *shell.IShellItem) callconv(.winapi) com.HRESULT, op, 17, .{ en.?, zi }));
-    try op.performOperations();
-    if (op.anyOperationsAborted()) return error.Aborted;
+    var srcs: shell.ItemSet = .{};
+    defer srcs.deinit(gpa);
+    for (tops) |t| {
+        var pb: PathBuf = .{};
+        _ = pb.set(t);
+        try srcs.add(gpa, pb.z());
+    }
+    var dst: shell.ItemSet = .{};
+    defer dst.deinit(gpa);
+    try dst.add(gpa, zip_path);
+    const hwnd = win32.GetDesktopWindow() orelse return error.NoWindow;
+    const data = try srcs.uiObject(gpa, hwnd, &IID_IDataObject);
+    defer com.release(data);
+    const target = try dst.uiObject(gpa, hwnd, &IID_IDropTarget);
+    defer com.release(target);
+    const MK_LBUTTON = 1;
+    const DROPEFFECT_COPY = 1;
+    const POINTL = extern struct { x: i32, y: i32 };
+    const pt: POINTL = .{ .x = 0, .y = 0 };
+    var effect: u32 = DROPEFFECT_COPY;
+    try com.check(com.call(fn (*anyopaque, *anyopaque, u32, POINTL, *u32) callconv(.winapi) com.HRESULT, target, 3, .{ data, MK_LBUTTON, pt, &effect }));
+    if (effect & DROPEFFECT_COPY == 0) {
+        _ = com.call(fn (*anyopaque) callconv(.winapi) com.HRESULT, target, 5, .{});
+        return error.DropRefused;
+    }
+    effect = DROPEFFECT_COPY;
+    try com.check(com.call(fn (*anyopaque, *anyopaque, u32, POINTL, *u32) callconv(.winapi) com.HRESULT, target, 6, .{ data, MK_LBUTTON, pt, &effect }));
 }
+
+const IID_IDropTarget = com.GUID.parse("{00000122-0000-0000-c000-000000000046}");
+const IID_IDataObject = com.GUID.parse("{0000010e-0000-0000-c000-000000000046}");
 
 /// zipfldr 的放置目标是在自己的后台线程里写 zip 的（PerformOperations 返回时 zip 可能还是空的）：
 /// 一边处理本线程的消息，一边等到 zip 里的文件条目数够了。返回是否等到。
@@ -2500,7 +2519,7 @@ fn benchZipCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         zp.push(L("new-shell.zip"));
         const t0 = qpc();
         var err: ?anyerror = null;
-        shellCreateZip(src.z(), zp.z()) catch |e| {
+        shellCreateZip(gpa, tops.items, zp.z()) catch |e| {
             err = e;
         };
         const ok = err == null;
@@ -2518,7 +2537,7 @@ fn benchZipCreate(gpa: std.mem.Allocator, base: [:0]const u16) !void {
             ziparchive.extract(gpa, a, &.{}, &.{}, xp.slice(), cpus, &xs) catch {};
             countTree(gpa, xp.slice(), &tc);
         } else |_| {}
-        try out.print("| Shell：空 zip + IFileOperation 复制进 zip 文件夹（“发送到 → 压缩文件夹”的做法；zipfldr 在后台线程写，计到 zip 写完） | {d:.0} ms{s}{s} | {d:.1} MiB | {d} | {d} |\n", .{ ms, etext, if (!ok) "（报错）" else if (!done) "（3 分钟内没写完）" else "", @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024), tc.files, tc.bytes });
+        try out.print("| Shell：空 zip + 把各项放到它上面（zip 的 IDropTarget，“发送到 → 压缩文件夹”的做法；zipfldr 在后台线程写，计到 zip 写完） | {d:.0} ms{s}{s} | {d:.1} MiB | {d} | {d} |\n", .{ ms, etext, if (!ok) "（报错）" else if (!done) "（3 分钟内没写完）" else "", @as(f64, @floatFromInt(fileLen(zp.z()))) / (1024 * 1024), tc.files, tc.bytes });
     }
     // 资源管理器能不能打开我们的 zip：用 zipfldr 列根目录
     var ours: PathBuf = .{};
@@ -2880,5 +2899,126 @@ fn benchShares(gpa: std.mem.Allocator) !void {
         }
     }
     try out.print("\n各 {d} 轮取最快（第一轮预热不计）。zfe 的项数含 C$、ADMIN$ 这类管理共享（列表里标成隐藏项）；Shell 只给普通共享，只取名字。\n", .{rounds});
+    try out.flush();
+}
+
+// ---------------------------------------------------------------- 20. tar.gz
+
+const PROCESS_INFORMATION = extern struct { hProcess: windows.HANDLE, hThread: windows.HANDLE, dwProcessId: u32, dwThreadId: u32 };
+extern "kernel32" fn CreateProcessW(?[*:0]const u16, [*:0]u16, ?*anyopaque, ?*anyopaque, win32.BOOL, u32, ?*anyopaque, ?[*:0]const u16, *windows.STARTUPINFOW, *PROCESS_INFORMATION) callconv(.winapi) win32.BOOL;
+extern "kernel32" fn WaitForSingleObject(windows.HANDLE, u32) callconv(.winapi) u32;
+extern "kernel32" fn GetExitCodeProcess(windows.HANDLE, *u32) callconv(.winapi) win32.BOOL;
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+const INFINITE: u32 = 0xFFFFFFFF;
+
+/// 跑一个命令行（不开窗口），等它结束，返回退出码。
+fn runCmd(cmdline: []const u16) !u32 {
+    var buf: [2048]u16 = undefined;
+    if (cmdline.len >= buf.len) return error.NameTooLong;
+    @memcpy(buf[0..cmdline.len], cmdline);
+    buf[cmdline.len] = 0;
+    var si: windows.STARTUPINFOW = std.mem.zeroes(windows.STARTUPINFOW);
+    si.cb = @sizeOf(windows.STARTUPINFOW);
+    var pi: PROCESS_INFORMATION = undefined;
+    if (!CreateProcessW(null, buf[0..cmdline.len :0], null, null, .FALSE, CREATE_NO_WINDOW, null, null, &si, &pi).toBool()) return error.SpawnFailed;
+    defer windows.CloseHandle(pi.hProcess);
+    windows.CloseHandle(pi.hThread);
+    _ = WaitForSingleObject(pi.hProcess, INFINITE);
+    var code: u32 = 0;
+    _ = GetExitCodeProcess(pi.hProcess, &code);
+    return code;
+}
+
+fn benchTar(gpa: std.mem.Allocator, base: [:0]const u16) !void {
+    try out.print("\n### 20. tar.gz：打开、全部解压\n\n", .{});
+    var envbuf: [1024]u16 = undefined;
+    const n = GetEnvironmentVariableW(L("ZFE_BENCH_TGZ"), &envbuf, envbuf.len);
+    if (n == 0 or n >= envbuf.len) {
+        try out.print("（跳过：没有设置 ZFE_BENCH_TGZ）\n", .{});
+        return;
+    }
+    envbuf[n] = 0;
+    const tp = envbuf[0..n :0];
+
+    var open_best: f64 = std.math.inf(f64);
+    var total: usize = 0;
+    var root_n: usize = 0;
+    for (0..3) |_| {
+        const t0 = qpc();
+        const a = try ziparchive.Archive.open(gpa, tp);
+        var list: core.entries.List = .{};
+        try a.listDir(gpa, &.{}, &list);
+        open_best = @min(open_best, msSince(t0));
+        total = a.entries.len;
+        root_n = list.len();
+        list.deinit(gpa);
+        a.close();
+    }
+    try out.print("压缩包里共 {d} 个条目。\n\n| 打开 tar.gz、列出根文件夹 | 耗时 | 根下条目 |\n|---|---:|---:|\n", .{total});
+    try out.print("| **zfe：整个解到内存（Zig 标准库 gzip）+ std.tar 解析条目头** | {d:.1} ms | {d} |\n", .{ open_best, root_n });
+    {
+        var best: f64 = std.math.inf(f64);
+        var cnt: usize = 0;
+        var err: ?anyerror = null;
+        for (0..3) |_| {
+            var list: core.entries.List = .{};
+            defer list.deinit(gpa);
+            const t0 = qpc();
+            enumShell(gpa, tp, &list) catch |e| {
+                err = e;
+                break;
+            };
+            best = @min(best, msSince(t0));
+            cnt = list.len();
+        }
+        if (err) |e| {
+            try out.print("| Shell：IShellFolder 枚举（Windows 11 23H2 起资源管理器能打开 tar） | 这台系统不支持（{t}） | |\n", .{e});
+        } else {
+            try out.print("| Shell：IShellFolder 枚举（Windows 11 23H2 起资源管理器能打开 tar） | {d:.1} ms | {d} |\n", .{ best, cnt });
+        }
+    }
+    try out.flush();
+
+    try out.print("\n| 全部解压 | 耗时 | 文件 | 字节 |\n|---|---:|---:|---:|\n", .{});
+    const cpus = @min(16, std.Thread.getCpuCount() catch 4);
+    var counts: [3]TreeCount = .{ .{}, .{}, .{} };
+    const Variant = struct { name: []const u8, threads: usize, dir: []const u16 };
+    const variants = [_]Variant{
+        .{ .name = "**zfe：解到内存后多线程写文件**", .threads = cpus, .dir = L("tgz-ours") },
+        .{ .name = "zfe：单线程", .threads = 1, .dir = L("tgz-ours1") },
+    };
+    for (variants, 0..) |v, vi| {
+        var d: PathBuf = .{};
+        _ = d.set(base);
+        d.push(v.dir);
+        const t0 = qpc();
+        const a = try ziparchive.Archive.open(gpa, tp);
+        defer a.close();
+        var stats: ziparchive.Stats = .{};
+        try ziparchive.extract(gpa, a, &.{}, &.{}, d.slice(), v.threads, &stats);
+        const ms = msSince(t0);
+        countTree(gpa, d.slice(), &counts[vi]);
+        try out.print("| {s}（{d} 线程，含打开） | {d:.0} ms | {d} | {d} |\n", .{ v.name, v.threads, ms, counts[vi].files, counts[vi].bytes });
+        try out.flush();
+    }
+    {
+        var d: PathBuf = .{};
+        _ = d.set(base);
+        d.push(L("tgz-bsdtar"));
+        _ = win32.CreateDirectoryW(d.z(), null);
+        var cmd: std.ArrayList(u16) = .empty;
+        defer cmd.deinit(gpa);
+        try cmd.appendSlice(gpa, L("tar.exe -xzf \""));
+        try cmd.appendSlice(gpa, tp);
+        try cmd.appendSlice(gpa, L("\" -C \""));
+        try cmd.appendSlice(gpa, d.slice());
+        try cmd.appendSlice(gpa, L("\""));
+        const t0 = qpc();
+        const code = runCmd(cmd.items) catch 999;
+        const ms = msSince(t0);
+        countTree(gpa, d.slice(), &counts[2]);
+        try out.print("| Windows 自带 tar.exe（bsdtar / libarchive，资源管理器打开 tar 用的同一个库）{s} | {d:.0} ms | {d} | {d} |\n", .{ if (code != 0) "（报错）" else "", ms, counts[2].files, counts[2].bytes });
+    }
+    try out.print("\n检查：解出的文件数和字节数{s}。\n", .{if (counts[0].files == counts[2].files and counts[0].bytes == counts[2].bytes and counts[1].files == counts[0].files) "一致" else "不一致"});
     try out.flush();
 }

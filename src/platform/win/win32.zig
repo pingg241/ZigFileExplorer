@@ -251,6 +251,7 @@ pub fn fileTimeToLocal(ft: i64) ?SYSTEMTIME {
 pub const LOCALE_NAME_MAX_LENGTH = 85;
 pub extern "kernel32" fn GetUserDefaultLocaleName([*]u16, i32) callconv(.winapi) i32;
 pub extern "kernel32" fn GetLocaleInfoEx(?[*:0]const u16, u32, ?[*]u16, i32) callconv(.winapi) i32;
+pub extern "user32" fn GetDesktopWindow() callconv(.winapi) ?HWND;
 pub extern "kernel32" fn FormatMessageW(flags: u32, source: ?*const anyopaque, id: u32, lang: u32, buf: [*]u16, size: u32, args: ?*anyopaque) callconv(.winapi) u32;
 pub const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x00000200;
 pub const FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x00001000;

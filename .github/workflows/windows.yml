@@ -30,7 +30,7 @@ jobs:
 
       # 用户要求：复用系统 API 之前先和自己写的实现实测对比。结果同时写进 Job Summary。
       # 基准第 14 节用的压缩包：2000 个文件（含中文名、子文件夹，内容可压缩），用系统自带的 Compress-Archive 生成
-      - name: 准备基准用的 zip
+      - name: 准备基准用的 zip 和 tar.gz
         shell: pwsh
         run: |
           $src = Join-Path $env:RUNNER_TEMP 'zfe-zipsrc'
@@ -47,6 +47,12 @@ jobs:
           Compress-Archive -Path (Join-Path $src '*') -DestinationPath $zip -Force
           "ZFE_BENCH_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "zip：$((Get-Item $zip).Length) 字节"
+          # 基准第 20 节：同一批文件用系统自带的 tar.exe（bsdtar）打成 tar.gz
+          $tgz = Join-Path $env:RUNNER_TEMP 'zfe-bench.tar.gz'
+          tar.exe -czf $tgz -C $src .
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe 打包失败" }
+          "ZFE_BENCH_TGZ=$tgz" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "tar.gz：$((Get-Item $tgz).Length) 字节"
 
       - name: 基准对比：自研 NT 实现 vs Windows 原生 API
         shell: cmd
@@ -77,7 +83,7 @@ jobs:
           "zfe.exe 运行正常"
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览
+      - name: 端到端：粘贴、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、压缩包（zip / tar.gz）、新建 zip、隐藏项、拖放、框选、快速访问、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -357,6 +363,32 @@ jobs:
           Start-Sleep -Milliseconds 500
           Snap "e2e-zip-extracted"
           if (-not $p.HasExited) { "✓ 压缩包：打开 zip、全部解压" } else { throw "zfe 退出了" }
+
+          # tar.gz：同一批文件用系统的 tar.exe 打包，地址栏打开、键入选中“内层”文件夹、全部解压到 pack2
+          $tgz = Join-Path $root 'pack2.tar.gz'
+          tar.exe -czf $tgz -C (Join-Path $root 'zipsrc') .
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe 打包失败" }
+          [System.Windows.Forms.SendKeys]::SendWait('^l')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait(($tgz -replace '~', '{~}') + '{ENTER}')
+          Start-Sleep -Milliseconds 1200
+          Snap "e2e-tgz"
+          [System.Windows.Forms.SendKeys]::SendWait('t')
+          Start-Sleep -Milliseconds 300
+          Set-Clipboard -Value 'none'
+          [System.Windows.Forms.SendKeys]::SendWait('^+c')
+          Start-Sleep -Milliseconds 400
+          $tsel = (Get-Clipboard -Raw).Trim().Trim('"')
+          "tar.gz 里键入 t → $tsel"
+          if ($tsel -ne (Join-Path $tgz 'top.txt')) { Snap "e2e-fail"; throw "tar.gz 没有像文件夹一样列出 top.txt" }
+          [System.Windows.Forms.SendKeys]::SendWait('^+p')
+          Start-Sleep -Milliseconds 500
+          [System.Windows.Forms.SendKeys]::SendWait('qbjy')
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          WaitFor { Test-Path (Join-Path $root 'pack2\内层\说明.txt') } '命令面板“全部解压”把 pack2.tar.gz 解到 pack2 文件夹（中文名完好）'
+          if ((Get-Content (Join-Path $root 'pack2\内层\说明.txt')) -ne 'hello zip') { Snap "e2e-fail"; throw "tar.gz 解压出来的内容不对" }
+          if (-not $p.HasExited) { "✓ 压缩包：打开 tar.gz、全部解压" } else { throw "zfe 退出了" }
 
           # 压缩为 ZIP 文件（命令面板，英文别名 compress zip）：把刚解出来的 pack 文件夹压成 pack (2).zip，
           # 再用 .NET 的 Expand-Archive 解开核对内容（换一个实现来读，确认格式没问题）

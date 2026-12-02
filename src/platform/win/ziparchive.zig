@@ -1,6 +1,9 @@
-//! 把 zip 当文件夹用：整个文件映射进内存（CreateFileMappingW + MapViewOfFile），中央目录交给 core/zip.zig 解析，
-//! 名字一次性转成 UTF-16（没有 UTF-8 标志的按 OEM 代码页，和资源管理器一样）。
-//! 解压时每个文件一个任务，多线程并行（每个线程自己的 flate 窗口），写完设回修改时间和属性。
+//! 把压缩包当文件夹用：整个文件映射进内存（CreateFileMappingW + MapViewOfFile）。
+//!   * zip：中央目录交给 core/zip.zig 解析，名字没有 UTF-8 标志的按 OEM 代码页（和资源管理器一样）；
+//!   * tar（.tar、.tar.gz / .tgz、.tar.xz / .txz、.tar.zst / .tzst）：压缩的先整个解到内存（core/tar.zig，
+//!     Zig 标准库的解压器），条目记下数据在解开的字节里的偏移，名字按 UTF-8。
+//! 名字一次性转成 UTF-16。解压时每个文件一个任务，多线程并行（zip 每个线程自己的 flate 窗口；
+//! tar 直接切片写出），写完设回修改时间和属性。
 
 const std = @import("std");
 const windows = std.os.windows;
@@ -21,14 +24,23 @@ extern "kernel32" fn SetFileTime(windows.HANDLE, ?*const windows.FILETIME, ?*con
 extern "kernel32" fn CreateDirectoryW([*:0]const u16, ?*anyopaque) callconv(.winapi) win32.BOOL;
 const PAGE_READONLY = 0x02; // winnt.h
 const FILE_MAP_READ = 0x0004; // memoryapi.h：SECTION_MAP_READ
+const CP_ACP = 0;
 const CP_OEMCP = 1;
 const CP_UTF8 = 65001;
 const FILE_SHARE_READ = 1;
 const FILE_SHARE_DELETE = 4;
 const GENERIC_READ: u32 = 0x80000000;
+/// 压缩的 tar 解到内存的上限（再大的请先解压出来）
+pub const max_unpacked: usize = 2 << 30;
 
 pub const Entry = struct {
-    z: zip.Entry,
+    src: union(enum) {
+        zip: zip.Entry,
+        /// 数据在 `Archive.bytes` 里的偏移
+        tar: usize,
+    },
+    /// 解开后的大小
+    size: u64,
     /// 规范化后的相对路径，`\` 分隔
     name: []const u16,
     dir: bool,
@@ -42,7 +54,10 @@ pub const Archive = struct {
     path: []u16,
     file: windows.HANDLE,
     map: windows.HANDLE,
+    /// 映射的文件内容（tar 压缩包是它解开后的内容，在 `unpacked`）
     bytes: []const u8,
+    mapped: []const u8,
+    unpacked: ?[]u8 = null,
     entries: []Entry,
     names: []u16,
 
@@ -60,24 +75,56 @@ pub const Archive = struct {
         const map = CreateFileMappingW(file, null, PAGE_READONLY, 0, 0, null) orelse return error.OpenFailed;
         errdefer windows.CloseHandle(map);
         const view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) orelse return error.OpenFailed;
-        const bytes = view[0..@intCast(size)];
+        const mapped = view[0..@intCast(size)];
         errdefer _ = UnmapViewOfFile(view);
 
-        const a = try zip.Archive.open(bytes);
         var list: std.ArrayList(Entry) = .empty;
         defer list.deinit(gpa);
         var names: std.ArrayList(u16) = .empty;
         defer names.deinit(gpa);
         var offsets: std.ArrayList([2]usize) = .empty;
         defer offsets.deinit(gpa);
-        var it = a.iterator();
-        while (try it.next()) |e| {
-            const clean = zip.cleanName(e.name) orelse continue;
-            if (clean.len == 0) continue;
-            const start = names.items.len;
-            try appendName(gpa, &names, clean, e.utf8);
-            try offsets.append(gpa, .{ start, names.items.len });
-            try list.append(gpa, .{ .z = e, .name = &.{}, .dir = e.isDir(), .mtime = mtimeOf(e), .attrs = e.winAttrs() });
+        var bytes: []const u8 = mapped;
+        var unpacked: ?[]u8 = null;
+        errdefer if (unpacked) |u| std.heap.page_allocator.free(u);
+        if (core.filetype.isZip(path)) {
+            const a = try zip.Archive.open(mapped);
+            var it = a.iterator();
+            while (try it.next()) |e| {
+                const clean = zip.cleanName(e.name) orelse continue;
+                if (clean.len == 0) continue;
+                const start = names.items.len;
+                try appendName(gpa, &names, clean, if (e.utf8) CP_UTF8 else CP_OEMCP);
+                try offsets.append(gpa, .{ start, names.items.len });
+                try list.append(gpa, .{ .src = .{ .zip = e }, .size = e.size, .name = &.{}, .dir = e.isDir(), .mtime = mtimeOf(e), .attrs = e.winAttrs() });
+            }
+        } else {
+            const kind = core.tar.detect(mapped) orelse return error.NotArchive;
+            if (kind != .plain) {
+                unpacked = core.tar.decompress(std.heap.page_allocator, kind, mapped, max_unpacked) catch |e| return switch (e) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.TooBig => error.ArchiveTooBig,
+                    error.BadData => error.BadArchive,
+                };
+                bytes = unpacked.?;
+            }
+            var items: std.ArrayList(core.tar.Item) = .empty;
+            defer items.deinit(gpa);
+            var raw_names: std.ArrayList(u8) = .empty;
+            defer raw_names.deinit(gpa);
+            core.tar.list(gpa, bytes, &items, &raw_names) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.BadArchive,
+            };
+            for (items.items) |e| {
+                const start = names.items.len;
+                // tar 的名字一般是 UTF-8（PAX 头就是）；不是合法 UTF-8 的按系统 ANSI 代码页（Windows 上 bsdtar 写 ustar 头的做法）
+                try appendName(gpa, &names, e.name, if (std.unicode.utf8ValidateSlice(e.name)) CP_UTF8 else CP_ACP);
+                try offsets.append(gpa, .{ start, names.items.len });
+                // 只读：属主没有写权限；文件夹 0x10，文件 0x20（存档）
+                const ro: u32 = if (e.mode != 0 and e.mode & 0o200 == 0) 0x01 else 0;
+                try list.append(gpa, .{ .src = .{ .tar = e.off }, .size = e.size, .name = &.{}, .dir = e.dir, .mtime = core.tar.unixToFiletime(e.mtime), .attrs = (if (e.dir) @as(u32, 0x10) else 0x20) | ro });
+            }
         }
         const self = try gpa.create(Archive);
         errdefer gpa.destroy(self);
@@ -87,6 +134,8 @@ pub const Archive = struct {
             .file = file,
             .map = map,
             .bytes = bytes,
+            .mapped = mapped,
+            .unpacked = unpacked,
             .names = try names.toOwnedSlice(gpa),
             .entries = try list.toOwnedSlice(gpa),
         };
@@ -95,7 +144,8 @@ pub const Archive = struct {
     }
 
     pub fn close(self: *Archive) void {
-        _ = UnmapViewOfFile(self.bytes.ptr);
+        _ = UnmapViewOfFile(self.mapped.ptr);
+        if (self.unpacked) |u| std.heap.page_allocator.free(u);
         windows.CloseHandle(self.map);
         windows.CloseHandle(self.file);
         self.gpa.free(self.entries);
@@ -121,7 +171,7 @@ pub const Archive = struct {
                     const key = std.mem.sliceAsBytes(rest);
                     if ((try seen.getOrPut(gpa, key)).found_existing) continue;
                 }
-                try out.append(gpa, rest, .{ .attrs = @bitCast(e.attrs), .size = if (e.dir) 0 else e.z.size, .mtime = e.mtime });
+                try out.append(gpa, rest, .{ .attrs = @bitCast(e.attrs), .size = if (e.dir) 0 else e.size, .mtime = e.mtime });
             }
         }
     }
@@ -151,11 +201,11 @@ fn eqlFold(a: []const u16, b: []const u16) bool {
     return true;
 }
 
-fn appendName(gpa: Allocator, out: *std.ArrayList(u16), raw: []const u8, utf8: bool) !void {
-    const n = win32.MultiByteToWideChar(if (utf8) CP_UTF8 else CP_OEMCP, 0, raw.ptr, @intCast(raw.len), null, 0);
+fn appendName(gpa: Allocator, out: *std.ArrayList(u16), raw: []const u8, cp: u32) !void {
+    const n = win32.MultiByteToWideChar(cp, 0, raw.ptr, @intCast(raw.len), null, 0);
     if (n <= 0) return error.BadName;
     const dst = try out.addManyAsSlice(gpa, @intCast(n));
-    _ = win32.MultiByteToWideChar(if (utf8) CP_UTF8 else CP_OEMCP, 0, raw.ptr, @intCast(raw.len), dst.ptr, n);
+    _ = win32.MultiByteToWideChar(cp, 0, raw.ptr, @intCast(raw.len), dst.ptr, n);
     for (dst) |*c| {
         if (c.* == '/') c.* = '\\';
     }
@@ -219,7 +269,7 @@ pub fn extract(gpa: Allocator, a: *const Archive, picks: []const []const u16, st
     // 3. 文件：大的先做，多线程
     std.mem.sort(usize, files.items, a, struct {
         fn gt(arc: *const Archive, x: usize, y: usize) bool {
-            return arc.entries[x].z.size > arc.entries[y].z.size;
+            return arc.entries[x].size > arc.entries[y].size;
         }
     }.gt);
     var ctx: Ctx = .{ .a = a, .files = files.items, .strip = strip, .dest = dest, .stats = stats };
@@ -256,7 +306,7 @@ const Ctx = struct {
             switch (writeOne(c.a, e, p, &wbuf)) {
                 .ok => {
                     _ = c.stats.files.fetchAdd(1, .monotonic);
-                    _ = c.stats.bytes.fetchAdd(e.z.size, .monotonic);
+                    _ = c.stats.bytes.fetchAdd(e.size, .monotonic);
                 },
                 .exists => _ = c.stats.skipped.fetchAdd(1, .monotonic),
                 .failed => _ = c.stats.failed.fetchAdd(1, .monotonic),
@@ -274,10 +324,18 @@ fn writeOne(a: *const Archive, e: Entry, path: [:0]const u16, buf: []u8) WriteRe
     }
     defer windows.CloseHandle(h);
     var fw: FileWriter = .init(h, buf);
-    zip.extract(a.bytes, e.z, &fw.writer) catch {
+    const ok = switch (e.src) {
+        .zip => |z| if (zip.extract(a.bytes, z, &fw.writer)) true else |_| false,
+        .tar => |off| blk: {
+            fw.writer.writeAll(a.bytes[off..][0..@intCast(e.size)]) catch break :blk false;
+            fw.writer.flush() catch break :blk false;
+            break :blk true;
+        },
+    };
+    if (!ok) {
         _ = nt.markDelete(h, .posix);
         return .failed;
-    };
+    }
     if (e.mtime != 0) {
         const u: u64 = @bitCast(e.mtime);
         const ft: windows.FILETIME = .{ .dwLowDateTime = @truncate(u), .dwHighDateTime = @truncate(u >> 32) };
@@ -352,14 +410,14 @@ fn mkdirs(buf: *[core.path.max_len + 1]u16, len: usize, from: usize) void {
     }
 }
 
-/// 路径里哪一段是 zip 文件：返回 zip 文件路径的长度（`C:\a\b.zip\c` → `C:\a\b.zip` 的长度）。
-/// 只有以 `.zip` 结尾、而且确实是文件的那一段才算。
+/// 路径里哪一段是压缩包：返回压缩包文件路径的长度（`C:\a\b.zip\c` → `C:\a\b.zip` 的长度）。
+/// 只有压缩包扩展名（.zip、.tar、.tar.gz 等，见 filetype.archiveExtLen）结尾、而且确实是文件的那一段才算。
 pub fn splitPath(path: []const u16) ?usize {
     var i: usize = 0;
     while (i < path.len) : (i += 1) {
         const end = if (std.mem.indexOfScalarPos(u16, path, i, '\\')) |s| s else path.len;
         const seg_end = end;
-        if (seg_end >= 4 and core.filetype.isZip(path[0..seg_end])) {
+        if (seg_end >= 4 and core.filetype.isArchive(path[0..seg_end])) {
             var zb: [core.path.max_len + 1]u16 = undefined;
             if (seg_end < zb.len) {
                 @memcpy(zb[0..seg_end], path[0..seg_end]);

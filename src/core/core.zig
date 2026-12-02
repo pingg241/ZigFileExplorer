@@ -14,6 +14,7 @@ pub const textsniff = @import("textsniff.zig");
 pub const index = @import("index.zig");
 pub const pinyin = @import("pinyin.zig");
 pub const zip = @import("zip.zig");
+pub const tar = @import("tar.zig");
 pub const compare = @import("compare.zig");
 
 test {
@@ -31,5 +32,6 @@ test {
     _ = index;
     _ = pinyin;
     _ = zip;
+    _ = tar;
     _ = compare;
 }

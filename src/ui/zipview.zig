@@ -1,4 +1,5 @@
-//! 压缩包视图：双击 .zip（或在地址栏输入 `…\a.zip\子文件夹`）像文件夹一样打开，和资源管理器一样。
+//! 压缩包视图：双击 .zip、.tar、.tar.gz / .tgz、.tar.xz / .txz、.tar.zst / .tzst
+//! （或在地址栏输入 `…\a.zip\子文件夹`）像文件夹一样打开，和资源管理器一样。
 //!
 //! 路径照常写在 `App.path` 里（`C:\下载\a.zip\docs`），`App.zip` 缓存当前打开的压缩包（映射在内存里），
 //! 在同一个压缩包里进出文件夹不重新读。压缩包是只读的：
@@ -48,7 +49,10 @@ pub fn load(self: *App, zip_len: usize) !void {
         const t0 = App.qpc();
         self.zip = ziparchive.Archive.open(self.gpa, zpath) catch |e| {
             self.status = .{ .ok = .{ .elapsed_ns = 0 } };
-            self.setNotice("无法打开压缩包：{t}", .{e}, true);
+            switch (e) {
+                error.ArchiveTooBig => self.setNotice("这个压缩包解开后超过 {d} GiB，请先解压出来再看", .{ziparchive.max_unpacked >> 30}, true),
+                else => self.setNotice("无法打开压缩包：{t}", .{e}, true),
+            }
             try self.resetSelection();
             self.invalidate();
             return;
@@ -103,7 +107,7 @@ pub fn extractHere(self: *App, selection_only: bool) void {
     }
     // 目标：压缩包所在文件夹\压缩包名（去掉 .zip）
     const zp = z.path;
-    const stem = zp[0 .. zp.len - 4];
+    const stem = zp[0 .. zp.len - (core.filetype.archiveExtLen(zp) orelse 4)];
     var dest: std.ArrayList(u16) = .empty;
     defer dest.deinit(gpa);
     dest.appendSlice(gpa, stem) catch return;
@@ -252,7 +256,7 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
     const z = self.zip orelse return;
-    const base = z.path[(std.mem.lastIndexOfScalar(u16, z.path, '\\') orelse 0) + 1 .. z.path.len - 4];
+    const base = z.path[(std.mem.lastIndexOfScalar(u16, z.path, '\\') orelse 0) + 1 .. z.path.len - (core.filetype.archiveExtLen(z.path) orelse 4)];
     var label: [300:0]u16 = undefined;
     const pre = L("解压到“");
     const post = L("”(&X)");

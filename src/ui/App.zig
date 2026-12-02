@@ -634,7 +634,7 @@ fn openSelected(self: *App) !void {
     if (zipview.active(self) and !attrs.DIRECTORY) return zipview.openEntry(self, idx);
     const full = try core.path.join(buf[0..core.path.max_len], self.path.items, name);
     // 文件夹，以及 .zip（和资源管理器一样当文件夹打开）
-    if (attrs.DIRECTORY or (core.filetype.isZip(name) and !self.search.active)) {
+    if (attrs.DIRECTORY or (core.filetype.isArchive(name) and !self.search.active)) {
         try self.navigate(full, .push);
     } else {
         buf[full.len] = 0;
@@ -1070,6 +1070,12 @@ fn selectAll(self: *App) void {
         self.selected.setRangeValue(.{ .start = 0, .end = self.list.len() }, true);
     } else for (self.list.order.items) |i| self.selected.set(i); // 被隐藏的项不选
 
+    self.invalidate();
+}
+
+/// 反向选择（资源管理器“主页”里的命令）：只翻转看得见的项，被隐藏的项保持不选。
+fn invertSelection(self: *App) void {
+    for (self.list.order.items) |i| self.selected.toggle(i);
     self.invalidate();
 }
 
@@ -2544,6 +2550,11 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .close_tab => tabs_mod.close(self, self.tabs.active),
         .refresh => try self.refresh(),
         .select_all => self.selectAll(),
+        .select_none => {
+            self.selected.unsetAll();
+            self.invalidate();
+        },
+        .invert_selection => self.invertSelection(),
         .copy => self.invokeOnSelection("copy"),
         .cut => self.invokeOnSelection("cut"),
         .paste => self.pasteHere(),
