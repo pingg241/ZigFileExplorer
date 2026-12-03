@@ -2611,6 +2611,55 @@ fn benchTypeNames(gpa: std.mem.Allocator) !void {
         try out.print("| **zfe：每种扩展名问一次，之后查哈希表** | {d:.1} ms | {d:.2} µs |\n", .{ ms, ms * 1000 / n });
         std.mem.doNotOptimizeAway(sum);
     }
+    // 每个文件的“扩展名”都不一样（日志轮转、按日期备份，Arke 基准用的 10 万项文件夹也是这样：`notes-5.md.100000-5`）
+    var uniq: std.ArrayList([:0]u16) = .empty;
+    defer {
+        for (uniq.items) |x| gpa.free(x);
+        uniq.deinit(gpa);
+    }
+    for (0..20_000) |i| {
+        const s = try std.fmt.bufPrint(&buf, "notes-{d}.md.20000-{d}", .{ i, i });
+        try uniq.append(gpa, try std.unicode.utf8ToUtf16LeAllocZ(gpa, s));
+    }
+    {
+        const t0 = qpc();
+        for (uniq.items) |nm| {
+            var sfi: win32.SHFILEINFOW = .{};
+            _ = win32.SHGetFileInfoW(nm.ptr, 0x80, &sfi, @sizeOf(win32.SHFILEINFOW), 0x400 | win32.SHGFI_USEFILEATTRIBUTES);
+            std.mem.doNotOptimizeAway(sfi.szTypeName[0]);
+        }
+        const ms = msSince(t0);
+        try out.print("| 2 万个各不相同的扩展名：每个调一次 SHGetFileInfoW | {d:.1} ms | {d:.2} µs |\n", .{ ms, ms * 1000 / @as(f64, @floatFromInt(uniq.items.len)) });
+    }
+    {
+        var c: typename.Cache = .{};
+        defer c.deinit();
+        var sum: usize = 0;
+        const t0 = qpc();
+        for (uniq.items) |nm| sum += c.get(nm, false).len;
+        const ms = msSince(t0);
+        try out.print("| **2 万个各不相同的扩展名：zfe（没登记的照系统写法自己拼）** | {d:.1} ms | {d:.2} µs |\n", .{ ms, ms * 1000 / @as(f64, @floatFromInt(uniq.items.len)) });
+        std.mem.doNotOptimizeAway(sum);
+    }
+    // 逐项核对：和每个文件都问系统得到的一模一样
+    {
+        var c: typename.Cache = .{};
+        defer c.deinit();
+        var bad: usize = 0;
+        for ([_][]const [:0]u16{ names.items, uniq.items }) |set| for (set) |nm| {
+            var sfi: win32.SHFILEINFOW = .{};
+            _ = win32.SHGetFileInfoW(nm.ptr, 0x80, &sfi, @sizeOf(win32.SHFILEINFOW), 0x400 | win32.SHGFI_USEFILEATTRIBUTES);
+            const want = std.mem.sliceTo(&sfi.szTypeName, 0);
+            const got = c.get(nm, false);
+            if (want.len > 0 and !std.mem.eql(u16, want, got)) {
+                if (bad < 5) try out.print("\n不一致：{f} → 系统 “{f}”，zfe “{f}”\n", .{ std.unicode.fmtUtf16Le(nm), std.unicode.fmtUtf16Le(want), std.unicode.fmtUtf16Le(got) });
+                bad += 1;
+            }
+        };
+        try out.print("\n逐项核对 {d} 个文件名：和系统给的类型名{s}\n", .{ names.items.len + uniq.items.len, if (bad == 0) "完全一致" else "有不一致" });
+        try out.flush();
+        if (bad > 0) return error.TypeNameMismatch;
+    }
     try out.flush();
 }
 
