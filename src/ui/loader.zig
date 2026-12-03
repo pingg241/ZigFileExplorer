@@ -109,8 +109,12 @@ pub const Loader = struct {
         _ = self.generation.fetchAdd(1, .monotonic);
     }
 
+    pub fn currentGeneration(self: *const Loader) u32 {
+        return self.generation.load(.monotonic);
+    }
+
     pub fn isCurrent(self: *const Loader, gen: u32) bool {
-        return self.generation.load(.monotonic) == gen;
+        return self.currentGeneration() == gen;
     }
 
     fn run(self: *Loader, r: *Result) void {

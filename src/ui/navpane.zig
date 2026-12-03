@@ -474,8 +474,9 @@ fn nodeTop(self: *const App, i: usize) f32 {
 pub fn hitTest(self: *const App, x: f32, y: f32) App.Hit {
     var ny = top() + 4 - self.nav.scroll;
     for (self.nav.nodes.items, 0..) |n, i| {
+        if (y < ny) break;
         const h = nodeHeight(n);
-        if (y >= ny and y < ny + h) {
+        if (y < ny + h) {
             if (n.kind == .separator) return .nav_blank;
             const tx = 6 + @as(f32, @floatFromInt(n.depth)) * indent;
             if (canExpand(n) and x >= tx and x < tx + toggle_w) return .{ .nav_toggle = @intCast(i) };
@@ -542,9 +543,10 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
     const cur = self.nav.current(self.path.items);
     var y = t + 4 - self.nav.scroll;
     for (self.nav.nodes.items, 0..) |n, i| {
+        if (y > b) break;
         const h = nodeHeight(n);
         defer y += h;
-        if (y + h < t or y > b) continue;
+        if (y + h < t) continue;
         if (n.kind == .separator) {
             p.hline(12, w - 12, y + h / 2, pal.line);
             continue;

@@ -272,6 +272,12 @@ pub const IContextMenu = opaque {
 
 pub extern "shell32" fn SHBindToParent(*const ITEMIDLIST, *const GUID, *?*anyopaque, ?*?*const ITEMIDLIST) callconv(.winapi) HRESULT;
 
+/// 绝对 PIDL 末项之前的字节就是父文件夹身份。严格比较可避免把另一目录的相对项交给错误的 IShellFolder。
+fn parentBytes(absolute: *const ITEMIDLIST, last: *const ITEMIDLIST) []const u8 {
+    const bytes: [*]const u8 = @ptrCast(absolute);
+    return bytes[0 .. @intFromPtr(last) - @intFromPtr(absolute)];
+}
+
 /// 一组同一文件夹下条目的绝对 PIDL（菜单用完之前必须一直活着）。
 pub const ItemSet = struct {
     pidls: std.ArrayList(*ITEMIDLIST) = .empty,
@@ -305,8 +311,12 @@ pub const ItemSet = struct {
         defer folder.release();
         const children = try gpa.alloc(*const ITEMIDLIST, s.pidls.items.len);
         defer gpa.free(children);
-        children[0] = last.?;
-        for (s.pidls.items[1..], children[1..]) |p, *c| c.* = ILFindLastID(p);
+        children[0] = last orelse return error.ComCallFailed;
+        const parent = parentBytes(s.pidls.items[0], children[0]);
+        for (s.pidls.items[1..], children[1..]) |p, *c| {
+            c.* = ILFindLastID(p);
+            if (!std.mem.eql(u8, parent, parentBytes(p, c.*))) return error.MixedFolders;
+        }
         var out: ?*anyopaque = null;
         try com.check(com.call(
             fn (*IShellFolder, ?HWND, u32, [*]const *const ITEMIDLIST, *const GUID, ?*u32, *?*anyopaque) callconv(.winapi) HRESULT,

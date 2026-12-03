@@ -404,11 +404,13 @@ pub const CF_HDROP = 15;
 pub const DROPEFFECT_MOVE = 2;
 pub extern "user32" fn OpenClipboard(?HWND) callconv(.winapi) BOOL;
 pub extern "user32" fn CloseClipboard() callconv(.winapi) BOOL;
+pub extern "user32" fn GetClipboardSequenceNumber() callconv(.winapi) u32;
 pub extern "user32" fn GetClipboardData(u32) callconv(.winapi) ?windows.HANDLE;
 pub extern "user32" fn IsClipboardFormatAvailable(u32) callconv(.winapi) BOOL;
 pub extern "user32" fn RegisterClipboardFormatW([*:0]const u16) callconv(.winapi) u32;
 pub extern "kernel32" fn GlobalLock(windows.HANDLE) callconv(.winapi) ?*anyopaque;
 pub extern "kernel32" fn GlobalUnlock(windows.HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn CompareStringOrdinal([*]const u16, i32, [*]const u16, i32, BOOL) callconv(.winapi) i32;
 pub extern "shell32" fn DragQueryFileW(windows.HANDLE, u32, ?[*]u16, u32) callconv(.winapi) u32;
 // ---- 基准模式用：墙上时间和峰值内存
 pub const WM_CLOSE = 0x0010;

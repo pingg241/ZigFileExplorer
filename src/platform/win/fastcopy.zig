@@ -21,7 +21,7 @@ const core = @import("core");
 const win32 = @import("win32.zig");
 const nt = @import("nt.zig");
 
-/// 目标里已经有同名文件时（同名文件夹总是合并进去，和资源管理器一样）。
+/// 目标里已经有同名文件时。
 pub const Exists = enum {
     /// 记为失败（ERROR_FILE_EXISTS），不覆盖
     fail,
@@ -35,6 +35,8 @@ pub const Options = struct {
     /// 0 = 自动（CPU 核数，最多 8）。1 = 只用调用线程。
     threads: u32 = 0,
     exists: Exists = .fail,
+    /// 只有允许合并的任务才进入已经存在的目标目录。
+    merge_existing_dirs: bool = true,
     /// 额外的 CopyFile2 标志（比如 COPY_FILE_NO_BUFFERING）。
     copy_flags: u32 = 0,
     cancel: ?*const std.atomic.Value(u32) = null,
@@ -389,7 +391,7 @@ const Ctx = struct {
         // CreateDirectoryExW 以源目录为模板：属性位（隐藏、压缩等）和备用数据流一起带过去
         if (!win32.CreateDirectoryExW(win32Form(a[0..src.len :0]), win32Form(b[0..dst.len :0]), null).toBool()) {
             const err = windows.GetLastError();
-            if (err != .ALREADY_EXISTS) return c.stats.fail(@backingInt(err));
+            if (err != .ALREADY_EXISTS or !c.opts.merge_existing_dirs) return c.stats.fail(@backingInt(err));
         } else {
             _ = c.stats.dirs.fetchAdd(1, .monotonic);
         }

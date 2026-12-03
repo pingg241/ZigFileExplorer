@@ -153,7 +153,9 @@ foreach ($k in 1..3) {
   Set-Content -Path (Join-Path $src "e$k.txt") -Value "new$k"
   Set-Content -Path (Join-Path $dst "e$k.txt") -Value "old$k"
 }
-$eachList = (1..3 | ForEach-Object { "'" + (Join-Path $src "e$_.txt") + "'" }) -join ','
+# e3 (2).txt 也在同一次操作中，哪怕它排在 e3.txt 后面也不能被“保留两者”的新名字覆盖。
+Set-Content -Path (Join-Path $src 'e3 (2).txt') -Value 'keep numbered input'
+$eachList = (('e1.txt', 'e2.txt', 'e3.txt', 'e3 (2).txt') | ForEach-Object { "'" + (Join-Path $src $_) + "'" }) -join ','
 powershell.exe -NoProfile -Command "Set-Clipboard -Path $eachList"
 if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
 Start-Sleep -Milliseconds 300
@@ -165,11 +167,15 @@ Start-Sleep -Milliseconds 600
 Start-Sleep -Milliseconds 400
 Snap "e2e-conflict-each"
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-WaitFor { Test-Path (Join-Path $dst 'e3 (2).txt') } '让我决定每个文件：e3 两边都留，新的叫 e3 (2).txt'
+WaitFor {
+  (Test-Path (Join-Path $dst 'e3 (2).txt')) -and (Test-Path (Join-Path $dst 'e3 (3).txt'))
+} '保留两者避开随后原样复制的 e3 (2).txt，改用 e3 (3).txt'
 Start-Sleep -Milliseconds 500
 if ((Get-Content (Join-Path $dst 'e1.txt')) -ne 'new1') { Snap "e2e-fail"; throw "只勾左边的 e1.txt 没被替换" }
 if ((Get-Content (Join-Path $dst 'e2.txt')) -ne 'old2') { Snap "e2e-fail"; throw "只勾右边的 e2.txt 被改了" }
-if ((Get-Content (Join-Path $dst 'e3.txt')) -ne 'old3' -or (Get-Content (Join-Path $dst 'e3 (2).txt')) -ne 'new3') { Snap "e2e-fail"; throw "两边都勾的 e3 不对" }
+if ((Get-Content (Join-Path $dst 'e3.txt')) -ne 'old3' -or
+    (Get-Content (Join-Path $dst 'e3 (2).txt')) -ne 'keep numbered input' -or
+    (Get-Content (Join-Path $dst 'e3 (3).txt')) -ne 'new3') { Snap "e2e-fail"; throw "两边都勾的 e3 不对" }
 "✓ 让我决定每个文件：替换 / 跳过 / 保留两者 各一个"
 if ($p.HasExited) { throw "zfe.exe 处理同名冲突后退出，代码 $($p.ExitCode)" }
 
@@ -1380,8 +1386,11 @@ Set-Content -Path (Join-Path $sr.FullName 'mv.txt') -Value 'mv'
 Start-Sleep -Milliseconds 1200
 [System.Windows.Forms.SendKeys]::SendWait('mv')
 Start-Sleep -Milliseconds 300
+Set-Clipboard -Value 'zfe keep unrelated clipboard text'
 [System.Windows.Forms.SendKeys]::SendWait('+{F6}')
 WaitFor { (Test-Path (Join-Path $sl.FullName 'mv.txt')) -and -not (Test-Path (Join-Path $sr.FullName 'mv.txt')) } '双栏：Shift+F6 把 mv.txt 移到左栏'
+Start-Sleep -Milliseconds 500
+if ((Get-Clipboard -Raw) -ne 'zfe keep unrelated clipboard text') { throw "双栏移动清空了不相关的剪贴板内容" }
 [System.Windows.Forms.SendKeys]::SendWait('{TAB}')
 Start-Sleep -Milliseconds 1000
 [System.Windows.Forms.SendKeys]::SendWait('mv')

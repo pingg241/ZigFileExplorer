@@ -516,6 +516,16 @@ fn copyTreeCase(threads: u32, tag: []const u8) !void {
     try t.expectEqual(@as(u64, 0), both.failed.load(.monotonic));
     try t.expect(existsAt(out, L("single (2).txt")));
     try t.expect(existsAt(out, L("src (2)\\a\\b\\readonly.txt")));
+
+    // 预留的新目录名被别的操作占用时，不能把文件写进那个目录。
+    nt.close(try mkdirAt(out, L("occupied")));
+    var occupied: fastcopy.Stats = .{};
+    try fastcopy.copyItemsAs(t.allocator, base, dst, &.{L("src")}, &.{L("occupied")}, .{
+        .threads = threads,
+        .merge_existing_dirs = false,
+    }, &occupied);
+    try t.expectEqual(@as(u64, 1), occupied.failed.load(.monotonic));
+    try t.expect(!existsAt(out, L("occupied\\a")));
 }
 
 test "并行复制：批次拆分、只读文件、联接按链接复制、不覆盖已有文件" {
@@ -558,6 +568,42 @@ test "IFileOperation / IShellFolder 能创建（核对 CLSID、IID 和 vtable �
     const n = e.next(&pidls);
     try t.expect(n > 0);
     for (pidls[0..n]) |p| win32.CoTaskMemFree(p);
+}
+
+test "Shell batch rejects selections from different parents before invoking any action" {
+    const co = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
+    try t.expect(co >= 0);
+    defer win32.CoUninitialize();
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, "shell-parents");
+    var nbuf: [700]u16 = undefined;
+    const root = try mkdirAt(null, try core.path.toNt(&nbuf, base));
+    defer removeTestDir(base);
+    defer nt.close(root);
+    const left = try mkdirAt(root, L("left"));
+    defer nt.close(left);
+    const right = try mkdirAt(root, L("right"));
+    defer nt.close(right);
+    try touchAt(left, L("first.txt"), false);
+    try touchAt(left, L("same-parent.txt"), false);
+    try touchAt(right, L("second.txt"), false);
+
+    const gpa = t.allocator;
+    var set: shell.ItemSet = .{};
+    defer set.deinit(gpa);
+    const a_path = try std.mem.concatWithSentinel(gpa, u16, &.{ base, L("\\left\\first.txt") }, 0);
+    defer gpa.free(a_path);
+    const b_path = try std.mem.concatWithSentinel(gpa, u16, &.{ base, L("\\right\\second.txt") }, 0);
+    defer gpa.free(b_path);
+    const c_path = try std.mem.concatWithSentinel(gpa, u16, &.{ base, L("\\left\\same-parent.txt") }, 0);
+    defer gpa.free(c_path);
+    const hwnd = win32.GetDesktopWindow() orelse return error.SkipZigTest;
+    try set.add(gpa, a_path);
+    try set.add(gpa, c_path);
+    const menu = try set.contextMenu(gpa, hwnd);
+    menu.release();
+    try set.add(gpa, b_path);
+    try t.expectError(error.MixedFolders, set.contextMenu(gpa, hwnd));
 }
 
 // ---------------------------------------------------------------- 新建 tar / tar.gz
