@@ -72,6 +72,8 @@ pub var icon_ticks: i64 = 0;
 /// 整个文件列表（paintRows，含文字、图标、背景）和 EndDraw（Direct2D 提交、光栅化、Present）
 pub var rows_ticks: i64 = 0;
 pub var present_ticks: i64 = 0;
+/// 详细信息视图各列的文字内容（日期换算、类型名、大小格式化）
+pub var cell_ticks: i64 = 0;
 /// 这一帧文字排版缓存没命中、新排版的条数
 pub var text_misses: u32 = 0;
 pub var t0_unix_ms: f64 = 0;
@@ -249,6 +251,7 @@ pub const Startup = struct {
     scroll_misses: std.ArrayList(f64) = .empty,
     scroll_rows: std.ArrayList(f64) = .empty,
     scroll_present: std.ArrayList(f64) = .empty,
+    scroll_cells: std.ArrayList(f64) = .empty,
 
     /// 记一帧：frame_t0 是开始画的时刻，cpu_end 是画完、交给 Direct2D 提交之前。
     pub fn onFrame(s: *Startup, frame_t0: i64, cpu_end: i64) void {
@@ -264,8 +267,10 @@ pub const Startup = struct {
                 s.scroll_present.append(s.gpa, msBetween(0, present_ticks)) catch {};
                 text_ticks = 0;
                 icon_ticks = 0;
+                s.scroll_cells.append(s.gpa, msBetween(0, cell_ticks)) catch {};
                 rows_ticks = 0;
                 present_ticks = 0;
+                cell_ticks = 0;
             } else s.loading_frames.append(s.gpa, interval) catch {};
         }
         s.last_frame = frame_t0;
@@ -320,6 +325,7 @@ pub const Startup = struct {
         statsLine(&text, a, "text_layouts_built", s.scroll_misses.items);
         statsLine(&text, a, "frame_rows", s.scroll_rows.items);
         statsLine(&text, a, "frame_present", s.scroll_present.items);
+        statsLine(&text, a, "frame_cells", s.scroll_cells.items);
         // 单值键：脚本直接读
         const iv = s.scroll_frames.items;
         const cpu = s.scroll_cpu.items;
@@ -335,6 +341,9 @@ pub const Startup = struct {
         const pr = s.scroll_present.items;
         std.mem.sort(f64, rw, {}, std.sort.asc(f64));
         std.mem.sort(f64, pr, {}, std.sort.asc(f64));
+        const ce = s.scroll_cells.items;
+        std.mem.sort(f64, ce, {}, std.sort.asc(f64));
+        if (ce.len > 0) text.print(a, "frame_cells_ms: {d:.2}\n", .{pct(ce, 0.5)}) catch {};
         if (tx.len > 0 and ic.len > 0 and ms.len > 0 and rw.len > 0 and pr.len > 0) text.print(a,
             \\frame_text_ms: {d:.2}
             \\frame_icon_ms: {d:.2}

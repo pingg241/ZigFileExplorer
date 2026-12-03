@@ -127,6 +127,7 @@ pub const WM_SIZE = 0x0005;
 pub const WM_SETFOCUS = 0x0007;
 pub const WM_KILLFOCUS = 0x0008;
 pub const WM_SETTINGCHANGE = 0x001A; // = WM_WININICHANGE
+pub const WM_TIMECHANGE = 0x001E;
 pub const WM_SETCURSOR = 0x0020;
 pub const WM_PAINT = 0x000F;
 pub const WM_ERASEBKGND = 0x0014;
@@ -286,6 +287,42 @@ pub inline fn yParam(l: LPARAM) i32 {
 }
 
 /// FILETIME 刻度 → 本地时间（考虑该日期当时的夏令时规则）。
+/// 本地时间相对 UTC 的偏移（100ns 刻度，本地 = UTC + 偏移），按 15 分钟一档缓存。
+///
+/// SystemTimeToTzSpecificLocalTime 每次都要取一遍当前时区和它的夏令时规则，详细信息视图每画一行就调一次，
+/// 滚动大文件夹时这是每帧最贵的一步。偏移只在夏令时切换时变，而切换时刻都落在整刻钟上
+/// （包括 +5:45、+8:45 这类时区），所以同一个 15 分钟档里的偏移一定相同。
+/// 时区或系统时间变了（WM_TIMECHANGE / WM_SETTINGCHANGE）调 resetLocalBias。每个线程一份缓存，不用加锁。
+pub fn localBias(ft: i64) ?i64 {
+    const quarter: i64 = 15 * 60 * 10_000_000;
+    const gen = tz_gen.load(.acquire);
+    if (tz_seen != gen) {
+        tz_slots = @splat(.{});
+        tz_seen = gen;
+    }
+    const bucket = @divFloor(ft, quarter);
+    const slot = &tz_slots[@intCast(@mod(bucket, tz_slots.len))];
+    if (slot.bucket != bucket) {
+        const start = bucket * quarter;
+        if (start < 0) return null;
+        const st = fileTimeToLocal(start) orelse return null;
+        var lf: windows.FILETIME = undefined;
+        if (!SystemTimeToFileTime(&st, &lf).toBool()) return null;
+        const local: i64 = @bitCast(@as(u64, lf.dwHighDateTime) << 32 | lf.dwLowDateTime);
+        slot.* = .{ .bucket = bucket, .bias = local - start };
+    }
+    return slot.bias;
+}
+
+pub fn resetLocalBias() void {
+    _ = tz_gen.fetchAdd(1, .release);
+}
+
+const TzSlot = struct { bucket: i64 = std.math.minInt(i64), bias: i64 = 0 };
+var tz_gen: std.atomic.Value(u32) = .init(0);
+threadlocal var tz_seen: u32 = 0;
+threadlocal var tz_slots: [256]TzSlot = @splat(.{});
+
 pub fn fileTimeToLocal(ft: i64) ?SYSTEMTIME {
     const u: u64 = @bitCast(ft);
     const f: windows.FILETIME = .{ .dwLowDateTime = @truncate(u), .dwHighDateTime = @truncate(u >> 32) };

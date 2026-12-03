@@ -4327,7 +4327,13 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.applyFrame(self.mica);
             return 0;
         },
+        win32.WM_TIMECHANGE => {
+            win32.resetLocalBias();
+            self.invalidate();
+        },
         win32.WM_SETTINGCHANGE, win32.WM_THEMECHANGED => {
+            // 改时区也会广播 WM_SETTINGCHANGE
+            win32.resetLocalBias();
             // FileIconInit 的文档：系统图像列表要在 SPI_SETNONCLIENTMETRICS 变了时重新初始化
             if (msg == win32.WM_SETTINGCHANGE and wp == 0x002A) _ = @import("../platform/win/overlays.zig").fileIconInit(false);
             // 用户在“设置”里切换深浅色时会广播 WM_SETTINGCHANGE；重读一次注册表很便宜
@@ -4976,6 +4982,7 @@ fn benchAfterPaint(self: *App, b: *benchmode.Startup, frame_t0: i64, cpu_end: i6
                 benchmode.icon_ticks = 0;
                 benchmode.rows_ticks = 0;
                 benchmode.present_ticks = 0;
+                benchmode.cell_ticks = 0;
                 if (b.mode == .@"scroll-grid") grid.setView(self, .large);
                 self.jumpTo(0);
             } else if (self.scroll >= self.maxScroll() - 0.5 or self.list.rows() == 0) {
@@ -5229,7 +5236,9 @@ const DetailRows = struct {
                 if (!drives_view) cloudview.paintStatus(self, p, r.left + pad + 8, y + row_h / 2, a);
                 continue;
             }
+            const cell_t0 = if (benchmode.profile) benchmode.qpc() else 0;
             const t = self.cellText(col.kind, idx, a, drives_view, tbuf);
+            if (benchmode.profile) benchmode.cell_ticks += benchmode.qpc() - cell_t0;
             if (t.len == 0) continue;
             const right_align = columns_mod.rightAligned(col.kind);
             const cell: d2d.RectF = .{ .left = r.left + pad, .top = y, .right = @min(r.right, cr) - (if (right_align) pad else 8), .bottom = y + row_h };
@@ -5492,6 +5501,8 @@ pub fn drawDriveIcon(p: Painter, pal: *const theme.Palette, x: f32, cy: f32) voi
 }
 
 pub fn localDateTime(ft: i64) ?core.format.DateTime {
+    // 常见情况：缓存的时区偏移（win32.localBias），不必每行都问一遍系统
+    if (win32.localBias(ft)) |bias| if (core.format.fileTimeToUtc(ft + bias)) |dt| return dt;
     const st = win32.fileTimeToLocal(ft) orelse return core.format.fileTimeToUtc(ft);
     return .{
         .year = st.wYear,

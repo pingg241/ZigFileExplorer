@@ -79,6 +79,25 @@ test "本地时间换算" {
     try t.expectEqual(@as(u16, 12), st.wMonth);
 }
 
+test "本地时间换算：缓存的时区偏移和逐次问系统的结果一致" {
+    win32.resetLocalBias();
+    // 2024-01-01 起三年，每隔 7 小时 13 分取一个点（会跨过夏令时切换，如果本机时区有的话）
+    var ft: i64 = 133_485_408_000_000_000;
+    const step: i64 = (7 * 60 + 13) * 60 * 10_000_000;
+    var i: usize = 0;
+    while (i < 3 * 365 * 24 / 7) : (i += 1) {
+        const st = win32.fileTimeToLocal(ft) orelse return error.TestUnexpectedResult;
+        const bias = win32.localBias(ft) orelse return error.TestUnexpectedResult;
+        const dt = core.format.fileTimeToUtc(ft + bias) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(st.wYear, dt.year);
+        try t.expectEqual(st.wMonth, dt.month);
+        try t.expectEqual(st.wDay, dt.day);
+        try t.expectEqual(st.wHour, dt.hour);
+        try t.expectEqual(st.wMinute, dt.minute);
+        ft += step;
+    }
+}
+
 test "DirectWrite：工厂、TextFormat、省略号（核对 vtable 槽位）" {
     const dw = try dwrite.Factory.create();
     defer dw.release();
