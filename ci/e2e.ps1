@@ -428,6 +428,63 @@ WaitFor { Test-Path (Join-Path $ud.FullName '新建文件夹') } '新建文件�
 Start-Sleep -Milliseconds 300
 [System.Windows.Forms.SendKeys]::SendWait('^z')
 WaitFor { -not (Test-Path (Join-Path $ud.FullName '新建文件夹')) } 'Ctrl+Z 撤销新建文件夹'
+# 外部程序在同一路径放了另一个文件时，撤销/重做不应删它。
+$idRoot = New-Item -ItemType Directory -Force (Join-Path $root ('undo-identity-' + $p.Id))
+$idFrom = New-Item -ItemType Directory -Force (Join-Path $idRoot.FullName 'source')
+$idTo = New-Item -ItemType Directory -Force (Join-Path $idRoot.FullName 'target')
+$idSource = Join-Path $idFrom.FullName 'identity.txt'
+$idCopy = Join-Path $idTo.FullName 'identity.txt'
+Set-Content -LiteralPath $idSource -Value 'copy-original'
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($idTo.FullName -replace '~', '{~}') + '{ENTER}')
+Start-Sleep -Milliseconds 800
+powershell.exe -NoProfile -Command "Set-Clipboard -Path '$idSource'"
+if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+WaitFor { Test-Path -LiteralPath $idCopy } '复制撤销测试：先创建副本'
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('^z')
+WaitFor { -not (Test-Path -LiteralPath $idCopy) } 'Ctrl+Z 能撤销未被替换的副本'
+if ((Get-Content -LiteralPath $idSource) -ne 'copy-original') { throw "撤销复制动到了源文件" }
+powershell.exe -NoProfile -Command "Set-Clipboard -Path '$idSource'"
+if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+WaitFor { Test-Path -LiteralPath $idCopy } '创建第二份副本以测试路径替换'
+Start-Sleep -Milliseconds 500
+# 留着旧文件以避免文件系统立刻复用它的身份。
+$idArchived = Join-Path $idFrom.FullName 'old-copy.txt'
+Move-Item -LiteralPath $idCopy -Destination $idArchived
+Set-Content -LiteralPath $idCopy -Value 'leave-this-replacement'
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('^z')
+Start-Sleep -Milliseconds 700
+if (-not (Test-Path -LiteralPath $idCopy) -or (Get-Content -LiteralPath $idCopy) -ne 'leave-this-replacement') {
+  throw "撤销复制动了同路径的替换文件"
+}
+"✓ 撤销复制时保留了外部放入的替换文件"
+
+SelectByName 'identity.txt'
+[System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+Start-Sleep -Milliseconds 1200
+if (Test-Path -LiteralPath $idCopy) { [System.Windows.Forms.SendKeys]::SendWait('y') }
+WaitFor { -not (Test-Path -LiteralPath $idCopy) } '重做安全测试：先把文件送进回收站'
+[System.Windows.Forms.SendKeys]::SendWait('^z')
+WaitFor { Test-Path -LiteralPath $idCopy } '重做安全测试：还原原文件'
+Start-Sleep -Milliseconds 500
+Move-Item -LiteralPath $idCopy -Destination (Join-Path $idFrom.FullName 'restored-original.txt')
+Set-Content -LiteralPath $idCopy -Value 'leave-this-redo-replacement'
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('^y')
+Start-Sleep -Milliseconds 700
+if (-not (Test-Path -LiteralPath $idCopy) -or (Get-Content -LiteralPath $idCopy) -ne 'leave-this-redo-replacement') {
+  throw "重做删除动了同路径的替换文件"
+}
+"✓ 重做删除时保留了外部放入的替换文件"
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($ud.FullName -replace '~', '{~}') + '{ENTER}')
+Start-Sleep -Milliseconds 800
 if (-not $p.HasExited) { "✓ 撤销 / 重做" } else { throw "zfe 退出了" }
 } catch { Fail $__test $_ }
 

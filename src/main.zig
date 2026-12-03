@@ -77,6 +77,7 @@ test {
     _ = @import("platform/win/dirscan.zig");
     _ = @import("platform/win/wsl.zig");
     _ = @import("ui/icons.zig");
+    _ = @import("ui/navpane.zig");
     _ = @import("platform/win/tests.zig");
     _ = @import("platform/win/fastdelete.zig");
     _ = @import("platform/win/fastcopy.zig");

@@ -11,7 +11,7 @@ const std = @import("std");
 const core = @import("core");
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
-const dirscan = @import("../platform/win/dirscan.zig");
+const folderscan = @import("folderscan.zig");
 const App = @import("App.zig");
 const binview = @import("binview.zig");
 const recentview = @import("recentview.zig");
@@ -42,6 +42,8 @@ const glyph_chevron_right: u16 = 0xE76C;
 
 /// 路径变了以后重算每段文字的宽度。
 pub fn rebuild(self: *App) void {
+    cancelChild(self);
+    self.nav.reveal_waiting = null;
     self.crumbs.clearRetainingCapacity();
     const dw = self.gfx.dw;
     const f = self.gfx.address;
@@ -239,11 +241,25 @@ fn overflowMenu(self: *App) void {
 }
 
 /// 段后的箭头：列出这一级下面的子文件夹（“此电脑”列出驱动器），选中就进去。
-/// 用和列表相同的 NtQueryDirectoryFile 扫描，按自然顺序排序，跳过隐藏文件夹。
+/// 文件系统扫描在后台；完成时只有仍然对应同一个地址栏的选择才会弹菜单。
 fn childMenu(self: *App, i: usize) void {
+    const toggled = self.menu_crumb_job != null and (if (self.menu_crumb) |current| current == i else false);
+    cancelChild(self);
+    if (toggled) return;
     const c = self.crumbs.items[i];
-    const dir = self.gpa.dupe(u16, self.path.items[0..c.prefix_end]) catch return;
-    defer self.gpa.free(dir);
+    const dir = self.path.items[0..c.prefix_end];
+    if (dir.len != 0 and !wsl.isRoot(dir)) {
+        if (core.path.kind(dir) == null) return;
+        const scans = self.nav.scans orelse return;
+        self.menu_crumb_job = scans.start(.address, dir, .{ .visibility = .{ .hide_hidden = true } }) catch |e|
+            return self.setNotice("无法列出子文件夹（{t}）", .{e}, true);
+        self.menu_crumb = @intCast(i);
+        self.invalidate();
+        return;
+    }
+    // 原生菜单消息循环可以重入；WSL 根路径在菜单返回前要保留自己的副本。
+    const dir_copy = self.gpa.dupe(u16, dir) catch return;
+    defer self.gpa.free(dir_copy);
 
     var list: entries.List = .{};
     defer list.deinit(self.gpa);
@@ -263,19 +279,30 @@ fn childMenu(self: *App, i: usize) void {
                 list.append(self.gpa, name, .{ .attrs = .{ .DIRECTORY = true }, .size = 0, .mtime = 0 }) catch return;
             }
         }
-    } else {
-        const nt_buf = self.gpa.alloc(u16, core.path.max_len + 8) catch return;
-        defer self.gpa.free(nt_buf);
-        const nt = core.path.toNt(nt_buf, dir) catch return;
-        const buf = self.gpa.alignedAlloc(u8, .@"8", dirscan.buffer_size) catch return;
-        defer self.gpa.free(buf);
-        var never: std.atomic.Value(u32) = .init(0);
-        dirscan.scan(self.gpa, nt, &list, buf[0..dirscan.buffer_size], .{ .current = &never, .mine = 0 }) catch |e| {
-            return self.setNotice("无法打开这个文件夹（{t}）", .{e}, true);
-        };
     }
     list.sort(self.gpa, .name, .asc) catch return;
+    showChild(self, i, dir_copy, &list);
+}
 
+pub fn cancelChild(self: *App) void {
+    if (self.menu_crumb_job == null) return;
+    self.menu_crumb_job = null;
+    self.menu_crumb = null;
+    self.invalidate();
+}
+
+pub fn onChildDone(self: *App, job: *const folderscan.Job) void {
+    if (self.menu_crumb_job != job.id) return;
+    const i = self.menu_crumb orelse return cancelChild(self);
+    cancelChild(self);
+    if (i >= self.crumbs.items.len or self.edit != null or i < firstVisible(self)) return;
+    const end = self.crumbs.items[i].prefix_end;
+    if (end > self.path.items.len or !std.mem.eql(u16, self.path.items[0..end], job.path)) return;
+    if (job.failure) |e| return self.setNotice("无法打开这个文件夹（{t}）", .{e}, true);
+    showChild(self, i, job.path, &job.list);
+}
+
+fn showChild(self: *App, i: usize, dir: []const u16, list: *const entries.List) void {
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
     // 下一级（当前路径里的下一段）在菜单里加粗不好做，改成把它排在原位、用勾号标出
@@ -312,7 +339,7 @@ fn childMenu(self: *App, i: usize) void {
     const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_LEFTALIGN | win32.TPM_TOPALIGN, pt.x, pt.y, self.hwnd, null);
     self.menu_crumb = null;
     self.invalidate();
-    if (cmd <= 0) return;
+    if (cmd <= 0 or self.nav.scans == null) return;
 
     const name = list.name(@intCast(cmd - 1));
     const out = self.gpa.alloc(u16, core.path.max_len) catch return;
@@ -329,6 +356,7 @@ fn childMenu(self: *App, i: usize) void {
 // ---------------------------------------------------------------- 路径输入
 
 pub fn beginEdit(self: *App) void {
+    cancelChild(self);
     if (self.edit != null) {
         if (self.edit_kind == .address) _ = win32.SetFocus(self.edit.?);
         return;

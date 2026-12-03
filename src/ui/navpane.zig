@@ -20,7 +20,7 @@ const std = @import("std");
 const core = @import("core");
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
-const dirscan = @import("../platform/win/dirscan.zig");
+const folderscan = @import("folderscan.zig");
 const App = @import("App.zig");
 const drivesview = @import("drivesview.zig");
 const icons = @import("icons.zig");
@@ -64,6 +64,7 @@ pub const Node = struct {
     /// “显示所有文件夹”加出来的顶层节点（关掉时连同子树删掉）
     extra: bool = false,
     custom_folder_icon: bool = false,
+    pending_scan: ?u64 = null,
 };
 
 pub const Pane = struct {
@@ -78,8 +79,16 @@ pub const Pane = struct {
     show_all: bool = false,
     /// “隐藏空的驱动器”（文件夹选项）
     hide_empty: bool = true,
+    scans: ?*folderscan.Mailbox = null,
+    reveal_waiting: ?u64 = null,
+
+    pub fn stopScans(pane: *Pane) void {
+        if (pane.scans) |scans| scans.close();
+        pane.scans = null;
+    }
 
     pub fn deinit(pane: *Pane, gpa: Allocator) void {
+        pane.stopScans();
         for (pane.nodes.items) |n| freeNode(gpa, n);
         pane.nodes.deinit(gpa);
     }
@@ -123,12 +132,16 @@ pub const Pane = struct {
         if (n.icon_path.len > 0) gpa.free(n.icon_path);
     }
 
-    pub fn toggle(pane: *Pane, gpa: Allocator, i: usize) void {
-        if (pane.nodes.items[i].expanded) pane.collapse(gpa, i) else pane.expand(gpa, i) catch {};
+    pub fn toggle(pane: *Pane, gpa: Allocator, i: usize) !void {
+        pane.reveal_waiting = null;
+        const node = pane.nodes.items[i];
+        if (node.expanded or node.pending_scan != null) pane.collapse(gpa, i) else try pane.expand(gpa, i);
     }
 
     pub fn collapse(pane: *Pane, gpa: Allocator, i: usize) void {
         const node = &pane.nodes.items[i];
+        if (node.pending_scan != null and pane.reveal_waiting == node.pending_scan) pane.reveal_waiting = null;
+        node.pending_scan = null;
         node.expanded = false;
         var end = i + 1;
         while (end < pane.nodes.items.len and pane.nodes.items[end].depth > node.depth) : (end += 1) {
@@ -140,7 +153,7 @@ pub const Pane = struct {
     /// 展开第 i 个节点：列出它下面的子文件夹（“此电脑”列出驱动器），插在它后面。
     pub fn expand(pane: *Pane, gpa: Allocator, i: usize) !void {
         const node = pane.nodes.items[i];
-        if (node.expanded or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .gallery or node.kind == .library or node.kind == .network or node.kind == .control) return;
+        if (node.expanded or node.pending_scan != null or node.depth == std.math.maxInt(u8) or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .gallery or node.kind == .library or node.kind == .network or node.kind == .control) return;
         const depth = node.depth + 1;
         var at = i + 1;
         if (node.kind == .libraries) {
@@ -175,35 +188,47 @@ pub const Pane = struct {
                 at += 1;
             }
         } else {
-            var list: core.entries.List = .{};
-            defer list.deinit(gpa);
-            const nt_buf = try gpa.alloc(u16, core.path.max_len + 8);
-            defer gpa.free(nt_buf);
-            const nt = try core.path.toNt(nt_buf, node.path);
-            const buf = try gpa.alignedAlloc(u8, .@"8", dirscan.buffer_size);
-            defer gpa.free(buf);
-            var never: std.atomic.Value(u32) = .init(0);
-            dirscan.scan(gpa, nt, &list, buf[0..dirscan.buffer_size], .{ .current = &never, .mine = 0 }) catch {
-                pane.nodes.items[i].has_children = false;
-                return;
-            };
-            try list.sort(gpa, .name, .asc);
-            const attrs = list.items.items(.attrs);
-            const out = try gpa.alloc(u16, core.path.max_len);
-            defer gpa.free(out);
-            for (list.order.items) |idx| {
-                const a = attrs[idx];
-                // 默认和资源管理器一样不列隐藏、系统文件夹；“显示所有文件夹”时按列表的隐藏设置来（排序已经筛过）
-                if (!a.DIRECTORY or (!pane.show_all and (a.HIDDEN or a.SYSTEM))) continue;
-                const name = list.name(idx);
-                const child = core.path.join(out, node.path, name) catch continue;
-                try pane.add(gpa, at, .folder, depth, child, name);
-                pane.nodes.items[at].custom_folder_icon = a.READONLY or a.SYSTEM;
-                at += 1;
-            }
+            const scans = pane.scans orelse return;
+            var visibility = core.entries.getVisibility();
+            if (!pane.show_all) visibility.hide_hidden = true;
+            pane.nodes.items[i].pending_scan = try scans.start(.sidebar, node.path, .{ .visibility = visibility, .hide_system = !pane.show_all });
+            return;
         }
         pane.nodes.items[i].expanded = true;
         pane.nodes.items[i].has_children = at > i + 1;
+    }
+
+    fn insertFolders(pane: *Pane, gpa: Allocator, i: usize, list: *const core.entries.List) !void {
+        const node = pane.nodes.items[i];
+        if (list.order.items.len == 0) {
+            pane.nodes.items[i].expanded = true;
+            pane.nodes.items[i].has_children = false;
+            return;
+        }
+        const out = try gpa.alloc(u16, core.path.max_len);
+        defer gpa.free(out);
+        var children: std.ArrayList(Node) = .empty;
+        defer children.deinit(gpa);
+        errdefer for (children.items) |child| freeNode(gpa, child);
+        try children.ensureTotalCapacity(gpa, list.order.items.len);
+        const attrs = list.items.items(.attrs);
+        for (list.order.items) |idx| {
+            const name = list.name(idx);
+            const path = core.path.join(out, node.path, name) catch continue;
+            const child_path = try gpa.dupe(u16, path);
+            errdefer gpa.free(child_path);
+            const label = try gpa.dupe(u16, name);
+            children.appendAssumeCapacity(.{
+                .kind = .folder,
+                .depth = node.depth + 1,
+                .path = child_path,
+                .label = label,
+                .custom_folder_icon = attrs[idx].READONLY or attrs[idx].SYSTEM,
+            });
+        }
+        try pane.nodes.insertSlice(gpa, i + 1, children.items);
+        pane.nodes.items[i].expanded = true;
+        pane.nodes.items[i].has_children = children.items.len != 0;
     }
 
     /// 和当前路径相同的节点（高亮用）。优先找树里的，找不到再用上面的已知文件夹。
@@ -283,14 +308,19 @@ pub const Pane = struct {
                 freeNode(gpa, pane.nodes.orderedRemove(i));
             } else i += 1;
         }
-        // 已展开的普通文件夹：收起再展开，按新规则重列
-        i = pane.nodes.items.len;
-        while (i > 0) {
-            i -= 1;
+        // 已展开的普通文件夹按新规则重列；从父节点开始，不再扫描即将移除的子节点。
+        i = 0;
+        while (i < pane.nodes.items.len) : (i += 1) {
             const n = pane.nodes.items[i];
-            if (n.expanded and (n.kind == .folder or n.kind == .drive or n.kind == .known or n.kind == .pinned or n.kind == .profile)) {
-                pane.collapse(gpa, i);
-                pane.expand(gpa, i) catch {};
+            switch (n.kind) {
+                .folder, .drive, .known, .pinned, .profile, .cloud, .distro => {
+                    pane.nodes.items[i].has_children = null;
+                    if (n.expanded or n.pending_scan != null) {
+                        pane.collapse(gpa, i);
+                        pane.expand(gpa, i) catch {};
+                    }
+                },
+                else => {},
             }
         }
         if (!on) return;
@@ -352,6 +382,7 @@ pub const Pane = struct {
     /// 展开到 `path`（“此电脑”→ 驱动器 → 一层层文件夹），返回它的节点；中途某一层不在树里
     /// （隐藏 / 系统文件夹不列）就停在最深的那一层。只认盘符路径。
     pub fn reveal(pane: *Pane, gpa: Allocator, path: []const u16) ?usize {
+        pane.reveal_waiting = null;
         if (path.len < 2 or path[1] != ':') return null;
         var i: usize = blk: {
             for (pane.nodes.items, 0..) |n, k| if (n.kind == .computer) break :blk k;
@@ -375,6 +406,10 @@ pub const Pane = struct {
             const end = start + (std.mem.indexOfScalar(u16, rest, '\\') orelse rest.len);
             const want = path[0..end];
             pane.expand(gpa, i) catch return i;
+            if (pane.nodes.items[i].pending_scan) |id| {
+                pane.reveal_waiting = id;
+                return i;
+            }
             const d = pane.nodes.items[i].depth;
             var k = i + 1;
             const next: ?usize = while (k < pane.nodes.items.len and pane.nodes.items[k].depth > d) : (k += 1) {
@@ -391,6 +426,40 @@ pub const Pane = struct {
         return h + 8;
     }
 };
+
+fn pendingIndex(pane: *const Pane, id: u64) ?usize {
+    for (pane.nodes.items, 0..) |n, i| {
+        if (n.pending_scan == id) return i;
+    }
+    return null;
+}
+
+test "navigation scan follows the token, not the old row index" {
+    const gpa = std.testing.allocator;
+    var pane: Pane = .{};
+    defer pane.deinit(gpa);
+    try pane.add(gpa, 0, .folder, 0, L("C:\\old"), L("old"));
+    pane.nodes.items[0].pending_scan = 7;
+    try pane.add(gpa, 0, .folder, 0, L("C:\\other"), L("other"));
+    try std.testing.expectEqual(@as(?usize, 1), pendingIndex(&pane, 7));
+    pane.collapse(gpa, 1);
+    pane.nodes.items[1].pending_scan = 8;
+    try std.testing.expectEqual(@as(?usize, null), pendingIndex(&pane, 7));
+    try std.testing.expectEqual(@as(?usize, 1), pendingIndex(&pane, 8));
+}
+
+pub fn onScanDone(self: *App, job: *const folderscan.Job) void {
+    const pane = &self.nav;
+    const i = pendingIndex(pane, job.id) orelse return; // 节点已收起、删除或重新展开。
+    pane.nodes.items[i].pending_scan = null;
+    const resume_reveal = pane.reveal_waiting == job.id;
+    if (resume_reveal) pane.reveal_waiting = null;
+    defer self.invalidate();
+    if (job.failure) |e| return self.setNotice("无法展开文件夹（{t}）", .{e}, true);
+    pane.insertFolders(self.gpa, i, &job.list) catch |e| return self.report(e);
+    clampScroll(self);
+    if (resume_reveal) self.expandNavToCurrent();
+}
 
 fn nodeHeight(n: Node) f32 {
     return if (n.kind == .separator) 13 else row_h;
@@ -494,7 +563,7 @@ fn canExpand(n: Node) bool {
 pub fn onMouseDown(self: *App, hit: App.Hit) void {
     switch (hit) {
         .nav_toggle => |i| {
-            self.nav.toggle(self.gpa, i);
+            self.nav.toggle(self.gpa, i) catch |e| return self.setNotice("无法展开文件夹（{t}）", .{e}, true);
             clampScroll(self);
         },
         .nav_row => |i| {
@@ -518,7 +587,7 @@ pub fn onMouseDown(self: *App, hit: App.Hit) void {
 /// 双击节点文字：展开或收起（和资源管理器一样）。
 pub fn onDoubleClick(self: *App, hit: App.Hit) void {
     if (hit == .nav_row and canExpand(self.nav.nodes.items[hit.nav_row])) {
-        self.nav.toggle(self.gpa, hit.nav_row);
+        self.nav.toggle(self.gpa, hit.nav_row) catch |e| return self.setNotice("无法展开文件夹（{t}）", .{e}, true);
         clampScroll(self);
         self.invalidate();
     }
@@ -564,7 +633,9 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
         if (canExpand(n)) {
             const tr: d2d.RectF = .{ .left = x0, .top = y, .right = x0 + toggle_w, .bottom = y + h };
             if (hit == .nav_toggle and hit.nav_toggle == i) p.fillRound(App.insetRect(tr, 3), App.corner, pal.press);
-            if (self.gfx.chevron) |f| {
+            if (n.pending_scan != null) {
+                p.text(L("…"), self.gfx.text, tr, pal.text2);
+            } else if (self.gfx.chevron) |f| {
                 // ChevronRight E76C / ChevronDown E70D（Segoe Fluent Icons / MDL2 Assets）
                 const g = [1]u16{if (n.expanded) 0xE70D else 0xE76C};
                 p.text(&g, f, tr, pal.text2);

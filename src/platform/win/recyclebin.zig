@@ -22,6 +22,7 @@ const win32 = @import("win32.zig");
 const nt = @import("nt.zig");
 const dirscan = @import("dirscan.zig");
 const fastdelete = @import("fastdelete.zig");
+const Identity = @import("fileidentity.zig").Identity;
 
 const Allocator = std.mem.Allocator;
 
@@ -34,6 +35,7 @@ pub const Item = struct {
     /// 删除时间（FILETIME 刻度）
     deleted: i64,
     attrs: windows.FILE.ATTRIBUTE,
+    identity: ?Identity = null,
 
     /// `$R…` 所在的回收站文件夹（Win32 路径）
     pub fn binDir(it: Item) []const u16 {
@@ -588,6 +590,7 @@ pub fn moveToBin(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
             try giveUp(&res, fallback, gpa, pi, "读不到属性");
             continue;
         };
+        const identity = Identity.fromHandle(h);
         const attrs: windows.FILE.ATTRIBUTE = @bitCast(tag.FileAttributes);
         const size: u64 = if (attrs.DIRECTORY and !attrs.REPARSE_POINT) treeSize(gpa, ntp, buf) else fileSize(h);
         if (size > v.free) {
@@ -648,7 +651,7 @@ pub fn moveToBin(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
         @memcpy(r_path[0..v.bin.len], v.bin);
         r_path[v.bin.len] = '\\';
         @memcpy(r_path[v.bin.len + 1 ..], nm);
-        try out.append(gpa, .{ .original = original, .r_path = r_path, .size = size, .deleted = deleted, .attrs = attrs });
+        try out.append(gpa, .{ .original = original, .r_path = r_path, .size = size, .deleted = deleted, .attrs = attrs, .identity = identity });
         var zb: [core.path.max_len + 1]u16 = undefined;
         if (p.len < zb.len) {
             @memcpy(zb[0..p.len], p);

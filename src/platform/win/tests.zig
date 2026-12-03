@@ -536,6 +536,31 @@ test "复制：单线程" {
     try copyTreeCase(1, "copy-one");
 }
 
+test "文件身份：改名仍是原项目，同名替代项目不是" {
+    const Identity = @import("fileidentity.zig").Identity;
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, "file-id");
+    var nbuf: [700]u16 = undefined;
+    const base_nt = try core.path.toNt(&nbuf, base);
+    const root = try mkdirAt(null, base_nt);
+    defer nt.close(root);
+    defer removeTestDir(base);
+    const original = L("history.txt");
+    const relocated = L("history-old.txt");
+    try touchAt(root, original, false);
+    var a: [700]u16 = undefined;
+    var b: [700]u16 = undefined;
+    const old = try core.path.join(&a, base, original);
+    const moved = try core.path.join(&b, base, relocated);
+    const id = Identity.at(old) orelse return error.SkipZigTest;
+    try t.expect(Identity.matches(id, old));
+    try t.expectEqual(std.os.windows.NTSTATUS.SUCCESS, nt.renameAt(root, original, relocated));
+    try touchAt(root, original, false);
+    try t.expect(Identity.matches(id, moved));
+    try t.expect(!Identity.matches(id, old));
+    try t.expect(!Identity.matches(null, moved));
+}
+
 test "NT 同目录重命名：成功、目标已存在时不覆盖" {
     var wbuf: [600]u16 = undefined;
     const base = tempDir(&wbuf, "rename");
