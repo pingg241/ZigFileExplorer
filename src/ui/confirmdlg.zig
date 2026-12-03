@@ -107,6 +107,8 @@ const footer_h: f32 = 80;
 const btn_h: f32 = 32;
 const icon_box: f32 = 64;
 const line_h: f32 = 20;
+/// 单项时右边文字的总高：名称 + 类型、大小、日期三行
+const item_text_h: f32 = 2 + line_h + 2 + 3 * line_h;
 
 fn hasItem() bool {
     return st.spec.idx != null or st.spec.first != null;
@@ -116,8 +118,9 @@ fn dialogRect(self: *const App) d2d.RectF {
     const w = @min(448, self.width - 32);
     var h: f32 = pad + 28 + 12 + 40; // 标题 + 间距 + 问题（最多两行）
     if (st.spec.note.len > 0) h += 22;
-    if (hasItem()) h += 16 + @max(icon_box, 4 * line_h);
-    h += pad + footer_h - pad;
+    if (hasItem()) h += 16 + @max(icon_box, item_text_h);
+    h += 20 + footer_h; // 内容和按钮区之间留白
+
     const cx = self.width / 2;
     const cy = self.height / 2;
     return .{ .left = cx - w / 2, .top = @max(8, cy - h / 2), .right = cx + w / 2, .bottom = @max(8, cy - h / 2) + h };
@@ -344,10 +347,32 @@ fn drawIcon(self: *App, p: App.Painter, idx: u32, name: []const u16, a: core.ent
     var ebuf: [core.filetype.icon_ext_max]u16 = undefined;
     const ask_ = self.iconAsk(self.list.name(idx), name, a, false, &ebuf);
     if (self.icons_big.drawBox(p.rt, gen, scale, ask_, x, y, icon_box, 1)) return;
-    // 大图标还没取到：画小号矢量占位
-    const cx = x + icon_box / 2 - 8;
-    const cy = y + icon_box / 2;
-    if (a.DIRECTORY) App.drawFolderIcon(p, self.pal, cx, cy) else App.drawFileIcon(p, self.pal, cx, cy, theme.kindColor(core.filetype.classify(name)));
+    // 大图标还没取到：画个同样大小的占位（取到后会重画）
+    bigPlaceholder(p, self.pal, a.DIRECTORY, theme.kindColor(core.filetype.classify(name)), x, y);
+}
+
+/// 64×64 的占位图标：文件是折角的纸，文件夹是带标签的夹子。
+fn bigPlaceholder(p: App.Painter, pal: anytype, dir: bool, accent: ?d2d.ColorF, x: f32, y: f32) void {
+    if (dir) {
+        const body = d2d.ColorF.rgb(0xF2C14E);
+        const back = d2d.ColorF.rgb(0xD9A12C);
+        p.fillRound(.{ .left = x + 6, .top = y + 12, .right = x + 30, .bottom = y + 24 }, 3, back);
+        p.fillRound(.{ .left = x + 6, .top = y + 16, .right = x + 58, .bottom = y + 54 }, 4, back);
+        p.fillRound(.{ .left = x + 6, .top = y + 22, .right = x + 58, .bottom = y + 56 }, 4, body);
+        return;
+    }
+    const paper = if (pal.dark) d2d.ColorF.rgb(0x3A3A3A) else d2d.ColorF.rgb(0xFFFFFF);
+    const edge = if (pal.dark) d2d.ColorF.rgb(0x5C5C5C) else d2d.ColorF.rgb(0xBDBDBD);
+    const page: d2d.RectF = .{ .left = x + 12, .top = y + 4, .right = x + 52, .bottom = y + 60 };
+    p.fillRound(page, 3, paper);
+    p.strokeRound(page, 3, edge, 1);
+    // 折角
+    p.fill(.{ .left = page.right - 12, .top = page.top, .right = page.right + 1, .bottom = page.top + 12 }, if (pal.dark) d2d.ColorF.rgb(0x2B2B2B) else d2d.ColorF.rgb(0xFFFFFF)); // 卡片底色
+    p.fillRound(.{ .left = page.right - 12, .top = page.top, .right = page.right, .bottom = page.top + 12 }, 2, edge);
+    // 几行“字”和一条类型色
+    var ly = page.top + 22;
+    while (ly < page.bottom - 8) : (ly += 7) p.fill(.{ .left = page.left + 8, .top = ly, .right = page.right - 8, .bottom = ly + 2 }, edge);
+    if (accent) |c| p.fill(.{ .left = page.left + 8, .top = page.top + 12, .right = page.left + 22, .bottom = page.top + 16 }, c);
 }
 
 const W16 = struct {

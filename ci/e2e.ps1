@@ -1581,7 +1581,8 @@ $cols = (Get-ItemProperty -Path 'HKCU:\Software\zfe' -Name Columns).Columns
 $kinds = for ($i = 0; $i -lt $cols.Length; $i += 2) { $cols[$i] }
 if (-not (($kinds -contains 7) -and ($kinds -contains 8))) { Snap "e2e-fail"; throw "列菜单没有加上「尺寸」「时长」列（$($kinds -join ',')）" }
 if ($p.HasExited) { throw "zfe.exe 加上属性列后退出，代码 $($p.ExitCode)" }
-# 按尺寸排序：放一张小图、一张大图；升序时文件夹 sub 之后第一个是 tiny.png，降序时是 big.png
+# 按尺寸排序：放一张小图、一张大图；升序时文件夹 sub 在最前、之后第一个是 tiny.png，
+# 降序时整体倒过来（和资源管理器一样文件夹排到最后），第一行就是 big.png
 foreach ($sz in @(@('tiny', 16, 12), @('big', 1280, 960))) {
   $bmp = New-Object System.Drawing.Bitmap $sz[1], $sz[2]
   $bmp.Save((Join-Path $pics "$($sz[0]).png"), [System.Drawing.Imaging.ImageFormat]::Png)
@@ -1595,7 +1596,8 @@ foreach ($want in 'tiny.png', 'big.png') {
   Start-Sleep -Milliseconds 300
   [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
   $wantPath = '"' + (Join-Path $pics.FullName $want) + '"'
-  WaitFor { [System.Windows.Forms.SendKeys]::SendWait('{HOME}{DOWN}^+c'); Start-Sleep -Milliseconds 200; (Get-Clipboard -Raw) -eq $wantPath } "按尺寸排序后第一个文件是 $want"
+  $keys = if ($want -eq 'tiny.png') { '{HOME}{DOWN}^+c' } else { '{HOME}^+c' }
+  WaitFor { [System.Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep -Milliseconds 200; (Get-Clipboard -Raw) -eq $wantPath } "按尺寸排序后第一个文件是 $want"
 }
 Snap "e2e-sort-dimensions"
 # 选着 big.png 打开详细信息窗格：应该有“尺寸 1280 × 960”一行

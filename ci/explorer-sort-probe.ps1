@@ -4,7 +4,8 @@
 # 只打印，不判定成败。
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$dir = Join-Path $env:TEMP 'zfe-sort-probe'
+# 不放 TEMP：Runner 上的 TEMP 是 8.3 短路径（RUNNER~1），和 Shell 报的长路径对不上
+$dir = Join-Path $env:USERPROFILE 'zfe-sort-probe'
 Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $dir | Out-Null
 # 两个文件夹、三个文件：修改日期、大小、类型各不相同，文件夹的日期夹在文件中间
@@ -24,11 +25,16 @@ foreach ($it in $items) {
 $shell = New-Object -ComObject Shell.Application
 Start-Process explorer.exe $dir
 $win = $null
-for ($i = 0; $i -lt 50 -and -not $win; $i++) {
+for ($i = 0; $i -lt 100 -and -not $win; $i++) {
   Start-Sleep -Milliseconds 200
-  $win = @($shell.Windows() | Where-Object { try { $_.Document.Folder.Self.Path -eq $dir } catch { $false } })[0]
+  # 按文件夹名认（路径写法可能不同：长短路径、大小写）
+  $win = @($shell.Windows() | Where-Object { try { $_.Document.Folder.Self.Name -eq 'zfe-sort-probe' } catch { $false } })[0]
 }
-if (-not $win) { "没找到资源管理器窗口，跳过"; exit 0 }
+if (-not $win) {
+  "没找到资源管理器窗口，跳过。现有的 Shell 窗口："
+  foreach ($w in $shell.Windows()) { try { "  $($w.FullName) | $($w.LocationName) | $($w.Document.Folder.Self.Path)" } catch { "  （读不出）" } }
+  exit 0
+}
 $view = $win.Document
 try { $view.CurrentViewMode = 4 } catch { "切换详细信息视图失败：$($_.Exception.Message)" } # FVM_DETAILS
 try { $view.GroupBy = 'System.Null' } catch { "取消分组失败：$($_.Exception.Message)" }
@@ -50,3 +56,4 @@ foreach ($col in 'System.ItemNameDisplay', 'System.DateModified', 'System.Size',
   }
 }
 $win.Quit()
+Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
