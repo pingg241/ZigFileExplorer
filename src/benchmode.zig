@@ -10,14 +10,35 @@
 //!            list_total_ms、first_frame_unix_ms、first_listing_unix_ms
 //! *_ms 从 main() 开始算（Arke 从它的 app_main 开始算）；*_unix_ms 是墙上时间，
 //! CI 脚本用它减去进程创建时间，得到两边口径完全相同的“从启动进程开始”的数字。
+//!
+//! 另外三种也照着 Arke 的同名模式做（Arke 源码 crates/app/src/bench.rs、bench_index.rs）：
+//!   zfe.exe <文件夹> --bench scroll       打开窗口，列出后每帧往下滚 40 行直到底部
+//!   zfe.exe <文件夹> --bench scroll-grid  同上，但切到大图标、每帧滚 2 排（边滚边出缩略图）
+//!   zfe.exe --bench index                 无窗口：给每个本地 NTFS 卷从头建整卷文件名索引
+//! scroll 的报告和 Arke 一样有 loading_frames / scroll_frames（帧间隔，n avg p50 p95 p99 max）、
+//! scroll_frames_over_33ms；另有每帧 CPU 时间（开始画到提交给 Direct2D 之前，对应 Arke 的
+//! ARKE_FRAME_LOG 里“从 render 开始到 paint 结束”），以及便于脚本读的单值键。
+//! index 的报告先按 Arke 的格式写人读的几行（items、time、memory、private），再写单值键。
 
 const std = @import("std");
 const core = @import("core");
 const win32 = @import("platform/win/win32.zig");
 const dirscan = @import("platform/win/dirscan.zig");
+const mft = @import("platform/win/mft.zig");
 const ntdll = std.os.windows.ntdll;
 
-pub const Mode = enum { list, startup };
+pub const Mode = enum {
+    list,
+    startup,
+    scroll,
+    @"scroll-grid",
+    index,
+
+    /// 打开窗口的模式
+    pub fn windowed(m: Mode) bool {
+        return m == .startup or m == .scroll or m == .@"scroll-grid";
+    }
+};
 
 pub const Args = struct {
     mode: Mode,
@@ -76,9 +97,82 @@ fn unixMs() f64 {
 }
 
 pub fn peakWorkingSet() ?u64 {
+    const c = memoryCounters() orelse return null;
+    return c.PeakWorkingSetSize;
+}
+
+fn memoryCounters() ?win32.PROCESS_MEMORY_COUNTERS {
     var c: win32.PROCESS_MEMORY_COUNTERS = .{};
     if (!win32.K32GetProcessMemoryInfo(win32.GetCurrentProcess(), &c, @sizeOf(win32.PROCESS_MEMORY_COUNTERS)).toBool()) return null;
-    return c.PeakWorkingSetSize;
+    return c;
+}
+
+/// 本地固定盘、NTFS（和 mft.zig 建索引时的条件一样）。
+fn localNtfs(letter: u16) bool {
+    var root = [_:0]u16{ letter, ':', '\\' };
+    if (win32.GetDriveTypeW(&root) != win32.DRIVE_FIXED) return false;
+    var fs: [16]u16 = undefined;
+    if (!win32.GetVolumeInformationW(&root, null, 0, null, null, null, &fs, fs.len).toBool()) return false;
+    const n = std.mem.indexOfScalar(u16, &fs, 0) orelse return false;
+    return std.mem.eql(u16, fs[0..n], &[_]u16{ 'N', 'T', 'F', 'S' });
+}
+
+/// `--bench index`：和后台建索引同一套代码（mft.build + Index.finish），每个本地 NTFS 卷从头建一遍。
+/// 索引留在内存里再量“建完以后”的内存（和 Arke 一样：建完的索引就是要常驻的那份）。
+pub fn runIndex(io: std.Io, gpa: std.mem.Allocator, out: ?[]const u8) !void {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    const w = struct {
+        fn print(t: *std.ArrayList(u8), a: std.mem.Allocator, comptime f: []const u8, args: anytype) void {
+            t.print(a, f, args) catch {};
+        }
+    }.print;
+    w(&text, gpa, "== zfe bench index\n", .{});
+    var indexes: [26]?*core.index.Index = @splat(null);
+    defer for (indexes) |mi| if (mi) |ix| {
+        ix.deinit(gpa);
+        gpa.destroy(ix);
+    };
+    var items: usize = 0;
+    var volumes: usize = 0;
+    const t0 = qpc();
+    const mask = win32.GetLogicalDrives();
+    for (0..26) |k| {
+        if (mask & (@as(u32, 1) << @intCast(k)) == 0) continue;
+        const letter: u16 = @intCast('A' + k);
+        if (!localNtfs(letter)) continue;
+        const vol = switch (mft.openVolume(letter)) {
+            .ok => |h| h,
+            .err => |e| {
+                w(&text, gpa, "  {c}:\\  打不开卷（Win32 错误 {d}，要管理员权限）\n", .{ @as(u8, @intCast(letter)), e });
+                continue;
+            },
+        };
+        defer std.os.windows.CloseHandle(vol);
+        const high: i64 = switch (mft.queryJournal(vol)) {
+            .ok => |j| j.next_usn,
+            .err => std.math.maxInt(i64),
+        };
+        const ix = try gpa.create(core.index.Index);
+        ix.* = .{};
+        indexes[k] = ix;
+        const v0 = qpc();
+        _ = try mft.build(gpa, vol, ix, high);
+        try ix.finish(gpa);
+        w(&text, gpa, "  {c}:\\  NTFS master file table，{d} 项，{d:.1} s\n", .{ @as(u8, @intCast(letter)), ix.len(), msBetween(v0, qpc()) / 1000 });
+        items += ix.len();
+        volumes += 1;
+    }
+    const total_ms = msBetween(t0, qpc());
+    const c = memoryCounters() orelse win32.PROCESS_MEMORY_COUNTERS{};
+    const mb = 1024.0 * 1024.0;
+    w(&text, gpa, "  items      {d}\n  time       {d:.1} s\n", .{ items, total_ms / 1000 });
+    w(&text, gpa, "  memory     peak {d:.0} MB, after {d:.0} MB (working set)\n", .{ @as(f64, @floatFromInt(c.PeakWorkingSetSize)) / mb, @as(f64, @floatFromInt(c.WorkingSetSize)) / mb });
+    w(&text, gpa, "  private    peak {d:.0} MB, after {d:.0} MB\n", .{ @as(f64, @floatFromInt(c.PeakPagefileUsage)) / mb, @as(f64, @floatFromInt(c.PagefileUsage)) / mb });
+    w(&text, gpa, "volumes: {d}\nindex_items: {d}\nindex_ms: {d:.1}\npeak_working_set_bytes: {d}\nworking_set_bytes: {d}\npeak_private_bytes: {d}\nprivate_bytes: {d}\n\n", .{
+        volumes, items, total_ms, c.PeakWorkingSetSize, c.WorkingSetSize, c.PeakPagefileUsage, c.PagefileUsage,
+    });
+    writeReport(io, out, text.items);
 }
 
 /// 把报告追加到 --bench-out（GUI 程序没有控制台，所以只写文件）。
@@ -126,12 +220,32 @@ pub fn runList(io: std.Io, gpa: std.mem.Allocator, folder: []const u16, out: ?[]
     writeReport(io, out, text);
 }
 
-/// `--bench startup` 的状态，由界面在第一帧和第一次完整列出后填写。
+/// 打开窗口的几种模式（startup / scroll / scroll-grid）的状态，界面每画完一帧调一次 onFrame。
 pub const Startup = struct {
     io: std.Io,
+    gpa: std.mem.Allocator,
     out: ?[]const u8,
+    mode: Mode = .startup,
     first_frame_ms: ?f64 = null,
     done: bool = false,
+    /// scroll：列表已经完整列出，正在滚
+    scrolling: bool = false,
+    last_frame: ?i64 = null,
+    loading_frames: std.ArrayList(f64) = .empty,
+    scroll_frames: std.ArrayList(f64) = .empty,
+    scroll_cpu: std.ArrayList(f64) = .empty,
+
+    /// 记一帧：frame_t0 是开始画的时刻，cpu_end 是画完、交给 Direct2D 提交之前。
+    pub fn onFrame(s: *Startup, frame_t0: i64, cpu_end: i64) void {
+        if (s.last_frame) |last| {
+            const interval = msBetween(last, frame_t0);
+            if (s.scrolling) {
+                s.scroll_frames.append(s.gpa, interval) catch {};
+                s.scroll_cpu.append(s.gpa, msBetween(frame_t0, cpu_end)) catch {};
+            } else s.loading_frames.append(s.gpa, interval) catch {};
+        }
+        s.last_frame = frame_t0;
+    }
 
     pub fn report(s: *Startup, entries: usize, enumerate_ms: f64, sort_ms: f64) void {
         const listing_ms = msBetween(t0_qpc, qpc());
@@ -162,4 +276,62 @@ pub const Startup = struct {
         writeReport(s.io, s.out, text);
         s.done = true;
     }
+
+    /// scroll / scroll-grid 滚到底以后：写报告（格式见文件开头）。
+    pub fn reportScroll(s: *Startup, entries: usize) void {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(s.gpa);
+        const a = s.gpa;
+        text.print(a, "== zfe bench {t}\nentries: {d}\nmode: {s}\n", .{ s.mode, entries, if (s.mode == .scroll) "Scroll" else "ScrollGrid" }) catch {};
+        statsLine(&text, a, "loading_frames", s.loading_frames.items);
+        statsLine(&text, a, "scroll_frames", s.scroll_frames.items);
+        var over: usize = 0;
+        for (s.scroll_frames.items) |f| {
+            if (f > 33.4) over += 1;
+        }
+        text.print(a, "scroll_frames_over_33ms: {d}\n", .{over}) catch {};
+        statsLine(&text, a, "frame_cpu", s.scroll_cpu.items);
+        // 单值键：脚本直接读
+        const iv = s.scroll_frames.items;
+        const cpu = s.scroll_cpu.items;
+        std.mem.sort(f64, iv, {}, std.sort.asc(f64));
+        std.mem.sort(f64, cpu, {}, std.sort.asc(f64));
+        if (iv.len > 0 and cpu.len > 0) text.print(a,
+            \\scroll_frame_count: {d}
+            \\scroll_interval_p50_ms: {d:.2}
+            \\scroll_interval_p95_ms: {d:.2}
+            \\scroll_interval_p99_ms: {d:.2}
+            \\scroll_interval_max_ms: {d:.2}
+            \\scroll_over_33ms: {d}
+            \\frame_cpu_ms: {d:.2}
+            \\frame_cpu_p90_ms: {d:.2}
+            \\peak_working_set_bytes: {d}
+            \\
+        , .{ iv.len, pct(iv, 0.5), pct(iv, 0.95), pct(iv, 0.99), iv[iv.len - 1], over, pct(cpu, 0.5), pct(cpu, 0.9), peakWorkingSet() orelse 0 }) catch {};
+        text.append(a, '\n') catch {};
+        writeReport(s.io, s.out, text.items);
+        s.done = true;
+    }
 };
+
+/// 已排好序的样本取百分位（和 Arke 的 stats 一样：下标 round((n - 1) × p)）。
+fn pct(sorted: []const f64, p: f64) f64 {
+    const i: usize = @intFromFloat(@round(@as(f64, @floatFromInt(sorted.len - 1)) * p));
+    return sorted[i];
+}
+
+/// 和 Arke 的 stats() 同一格式：`name: n=… avg=… p50=… p95=… p99=… max=…`
+fn statsLine(text: *std.ArrayList(u8), a: std.mem.Allocator, name: []const u8, samples: []const f64) void {
+    if (samples.len == 0) {
+        text.print(a, "{s}: n=0\n", .{name}) catch {};
+        return;
+    }
+    const v = a.dupe(f64, samples) catch return;
+    defer a.free(v);
+    std.mem.sort(f64, v, {}, std.sort.asc(f64));
+    var sum: f64 = 0;
+    for (v) |x| sum += x;
+    text.print(a, "{s}: n={d} avg={d:.2} p50={d:.2} p95={d:.2} p99={d:.2} max={d:.2}\n", .{
+        name, v.len, sum / @as(f64, @floatFromInt(v.len)), pct(v, 0.5), pct(v, 0.95), pct(v, 0.99), v[v.len - 1],
+    }) catch {};
+}

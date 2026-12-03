@@ -82,7 +82,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
 - Windows 11 风格外观：跟随系统深色 / 浅色、圆角悬停与选中、细滚动条、平滑滚动；
   CI 每次都在真实 Windows 上跑端到端测试并截图（Actions 运行页的 screenshots 附件）
 
-和系统 API、资源管理器、[Arke](https://github.com/Koimsurai/Arke) 的实测对比见 CI 的“基准对比”步骤输出。
+和系统 API、资源管理器的实测对比见 CI 的“基准对比”步骤输出；和 [Arke](https://github.com/Koimsurai/Arke) 的实测与功能对照见 [docs/ARKE.md](docs/ARKE.md)。
 
 | 操作 | 按键 |
 |---|---|

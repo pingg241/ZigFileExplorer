@@ -4887,6 +4887,7 @@ pub const Painter = struct {
 };
 
 fn paint(self: *App) void {
+    const frame_t0 = if (self.bench != null) benchmode.qpc() else 0;
     const rt = self.gfx.ensureTarget(self.hwnd, self.dpi) catch return;
     const p: Painter = .{ .rt = rt, .brush = self.gfx.brush.? };
     const pal = self.pal;
@@ -4920,8 +4921,9 @@ fn paint(self: *App) void {
     tabs_mod.paintTear(self, p);
     confirmdlg.paint(self, p);
 
+    const cpu_end = if (self.bench != null) benchmode.qpc() else 0;
     const hr = rt.endDraw();
-    if (self.bench) |b| self.benchAfterPaint(b);
+    if (self.bench) |b| self.benchAfterPaint(b, frame_t0, cpu_end);
     if (hr == d2d.ERR_RECREATE_TARGET) {
         self.gfx.discardTarget();
         self.invalidate();
@@ -4930,16 +4932,34 @@ fn paint(self: *App) void {
     }
 }
 
-fn benchAfterPaint(self: *App, b: *benchmode.Startup) void {
+fn benchAfterPaint(self: *App, b: *benchmode.Startup, frame_t0: i64, cpu_end: i64) void {
     if (b.done) return;
     if (b.first_frame_ms == null) b.first_frame_ms = benchmode.msBetween(benchmode.t0_qpc, benchmode.qpc());
+    b.onFrame(frame_t0, cpu_end);
     switch (self.status) {
         // 这一帧已经画出了完整列表
         .ok => |ok| {
-            const total = @as(f64, @floatFromInt(ok.elapsed_ns)) / std.time.ns_per_ms;
-            const sort = @as(f64, @floatFromInt(ok.sort_ns)) / std.time.ns_per_ms;
-            b.report(self.list.len(), total - sort, sort);
-            _ = win32.PostMessageW(self.hwnd, win32.WM_CLOSE, 0, 0);
+            if (b.mode == .startup) {
+                const total = @as(f64, @floatFromInt(ok.elapsed_ns)) / std.time.ns_per_ms;
+                const sort = @as(f64, @floatFromInt(ok.sort_ns)) / std.time.ns_per_ms;
+                b.report(self.list.len(), total - sort, sort);
+                _ = win32.PostMessageW(self.hwnd, win32.WM_CLOSE, 0, 0);
+                return;
+            }
+            // scroll / scroll-grid（和 Arke 一样）：列出后每帧往下滚 40 行（大图标 2 排），滚到底结束
+            if (!b.scrolling) {
+                b.scrolling = true;
+                if (b.mode == .@"scroll-grid") grid.setView(self, .large);
+                self.jumpTo(0);
+            } else if (self.scroll >= self.maxScroll() - 0.5 or self.list.rows() == 0) {
+                b.reportScroll(self.list.len());
+                _ = win32.PostMessageW(self.hwnd, win32.WM_CLOSE, 0, 0);
+                return;
+            } else {
+                const rows: f32 = if (b.mode == .scroll) 40 else 2;
+                self.jumpTo(self.scroll + rows * self.lineH());
+            }
+            self.invalidate();
         },
         .failed => _ = win32.PostMessageW(self.hwnd, win32.WM_CLOSE, 0, 0),
         else => {},

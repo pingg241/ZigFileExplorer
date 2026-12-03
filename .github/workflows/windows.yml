@@ -159,13 +159,14 @@ jobs:
           Get-Content bench.md -Encoding utf8
           Get-Content bench.md -Encoding utf8 | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
 
-      # 用户要求：和 Arke（另一个 Windows 文件管理器）比速度。同机、同一个 10 万项文件夹、交替运行。
-      - name: 对比 Arke：10 万项文件夹的枚举、排序、冷启动和内存
+      # 用户要求：和 Arke（另一个 Windows 文件管理器）做全面的基准对比。同机、同一份数据、交替运行。
+      - name: 对比 Arke：枚举排序、冷启动、滚动帧时间、缩略图滚动、全盘索引、内存和体积
         if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.benchmarks)) }}
         continue-on-error: true
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
+        timeout-minutes: 60
         run: ./ci/compare-arke.ps1 -Zfe zig-out\bin\zfe.exe -Runs 5
 
       - name: 冒烟：启动 zfe.exe 并确认窗口活着

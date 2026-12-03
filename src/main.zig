@@ -31,7 +31,11 @@ pub fn main(init: std.process.Init) !void {
     const start = try startPath(arena, init);
     const args = try init.minimal.args.toSlice(arena);
     const bench = benchmode.parse(args);
-    if (bench) |b| if (b.mode == .list) return benchmode.runList(init.io, gpa, start orelse &.{}, b.out);
+    if (bench) |b| switch (b.mode) {
+        .list => return benchmode.runList(init.io, gpa, start orelse &.{}, b.out),
+        .index => return benchmode.runIndex(init.io, gpa, b.out),
+        else => {},
+    };
 
     var startup: benchmode.Startup = undefined;
     const app = App.create(gpa, start) catch |e| {
@@ -39,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
         return e;
     };
     if (bench) |b| {
-        startup = .{ .io = init.io, .out = b.out };
+        startup = .{ .io = init.io, .gpa = gpa, .out = b.out, .mode = b.mode };
         app.bench = &startup;
     } else {
         // 以管理员运行时给本地 NTFS 卷建文件名索引（搜索用）；不是管理员什么也不做。启动计时时不建，免得干扰。
