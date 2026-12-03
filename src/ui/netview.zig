@@ -10,7 +10,9 @@ const std = @import("std");
 const core = @import("core");
 const win32 = @import("../platform/win/win32.zig");
 const netshare = @import("../platform/win/netshare.zig");
+const wsl = @import("../platform/win/wsl.zig");
 const split_mod = @import("split.zig");
+const Loader = @import("loader.zig").Loader;
 const App = @import("App.zig");
 
 pub const WM_NET_DONE = win32.WM_APP + 14;
@@ -22,6 +24,7 @@ pub fn active(self: *const App) bool {
 
 /// 路径是 `\\server` 或 `\\server\` 时返回去掉结尾反斜杠的写法。
 pub fn normalize(p: []const u16) ?[]const u16 {
+    if (wsl.isRoot(p)) return wsl.root();
     const n = core.path.server(p) orelse return null;
     return p[0..n];
 }
@@ -29,6 +32,8 @@ pub fn normalize(p: []const u16) ?[]const u16 {
 const Job = struct {
     gpa: std.mem.Allocator,
     hwnd: win32.HWND,
+    owner: *const Loader,
+    generation: u32,
     arena: std.heap.ArenaAllocator,
     server: [:0]const u16,
     shares: std.ArrayList(netshare.Share) = .empty,
@@ -38,11 +43,22 @@ const Job = struct {
 
     fn run(j: *Job) void {
         const t0 = App.qpc();
-        netshare.list(j.arena.allocator(), j.server, &j.shares, &j.code) catch {
+        j.list() catch {
             j.failed = true;
         };
         j.ns = App.nsSince(t0);
         if (!win32.PostMessageW(j.hwnd, WM_NET_DONE, 0, @bitCast(@intFromPtr(j))).toBool()) j.destroy();
+    }
+
+    fn list(j: *Job) !void {
+        const a = j.arena.allocator();
+        if (!wsl.isRoot(j.server)) return netshare.list(a, j.server, &j.shares, &j.code);
+        var reader = wsl.Reader.open() orelse return;
+        defer reader.close();
+        var buf: [256]u16 = undefined;
+        while (reader.next(&buf)) |name| {
+            try j.shares.append(a, .{ .name = try a.dupe(u16, name), .special = false });
+        }
     }
 
     fn destroy(j: *Job) void {
@@ -57,11 +73,22 @@ pub fn load(self: *App) !void {
     self.list.deinit(self.gpa);
     self.list = .{};
     self.status = .loading;
+    errdefer {
+        self.status = .idle;
+        self.invalidate();
+    }
     try self.resetSelection();
     self.invalidate();
 
     const j = try self.gpa.create(Job);
-    j.* = .{ .gpa = self.gpa, .hwnd = self.hwnd, .arena = .init(self.gpa), .server = undefined };
+    j.* = .{
+        .gpa = self.gpa,
+        .hwnd = self.hwnd,
+        .owner = self.loader,
+        .generation = self.loader.currentGeneration(),
+        .arena = .init(self.gpa),
+        .server = undefined,
+    };
     j.server = j.arena.allocator().dupeSentinel(u16, self.path.items, 0) catch |e| {
         j.destroy();
         return e;
@@ -73,7 +100,7 @@ pub fn load(self: *App) !void {
     t.detach();
 }
 
-/// 取完了：交给正在等这台服务器的那一栏（用户可能已经去别处了，那就丢掉）。
+/// 只交给发起该次请求的栏；切换标签页、刷新或再次打开同一服务器，都不接受旧结果。
 pub fn onDone(self: *App, lp: win32.LPARAM) void {
     const j: *Job = @ptrFromInt(@as(usize, @bitCast(lp)));
     defer j.destroy();
@@ -86,7 +113,8 @@ pub fn onDone(self: *App, lp: win32.LPARAM) void {
 }
 
 fn waiting(self: *const App, j: *const Job) bool {
-    return self.status == .loading and active(self) and App.eqlIgnoreCase(self.path.items, j.server);
+    return self.loader == j.owner and self.loader.isCurrent(j.generation) and
+        self.status == .loading and active(self) and App.eqlIgnoreCase(self.path.items, j.server);
 }
 
 fn apply(self: *App, j: *Job) void {

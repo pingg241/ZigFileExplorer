@@ -109,6 +109,19 @@ pub fn appendAll(list: *entries.List, gpa: std.mem.Allocator, buf: []const u8) P
     }
 }
 
+pub const DirectoryFilter = struct {
+    visibility: entries.Visibility = .{},
+    hide_system: bool = false,
+};
+
+pub fn appendDirectories(list: *entries.List, gpa: std.mem.Allocator, buf: []const u8, filter: DirectoryFilter) ParseError!void {
+    var it: Iterator = .init(buf);
+    while (try it.next()) |e| {
+        if (!e.attrs.DIRECTORY or (e.attrs.SYSTEM and filter.hide_system) or !filter.visibility.shows(e.attrs)) continue;
+        try list.append(gpa, e.name, .{ .attrs = e.attrs, .size = 0, .mtime = 0 });
+    }
+}
+
 fn isDotOrDotDot(name: []align(1) const u16) bool {
     return switch (name.len) {
         1 => name[0] == '.',
@@ -168,4 +181,21 @@ test "截断或损坏的缓冲区返回 Corrupt 而不是越界" {
     defer list.deinit(t.allocator);
     try t.expectError(error.Corrupt, appendAll(&list, t.allocator, buf[0 .. buf.len - 8]));
     try t.expectError(error.Corrupt, appendAll(&list, t.allocator, buf[0..10]));
+}
+
+test "directory batch filtering skips files and excluded directories before append" {
+    var storage: [1024]u8 align(8) = undefined;
+    const buf = buildBuffer(&storage, &.{
+        .{ .name = L("."), .attrs = .{ .DIRECTORY = true }, .size = 0 },
+        .{ .name = L("file.txt"), .attrs = .{}, .size = 19 },
+        .{ .name = L("hidden"), .attrs = .{ .DIRECTORY = true, .HIDDEN = true }, .size = 0 },
+        .{ .name = L("system"), .attrs = .{ .DIRECTORY = true, .SYSTEM = true }, .size = 0 },
+        .{ .name = L("visible"), .attrs = .{ .DIRECTORY = true, .READONLY = true }, .size = 0 },
+    });
+    var list: entries.List = .{};
+    defer list.deinit(t.allocator);
+    try appendDirectories(&list, t.allocator, buf, .{ .visibility = .{ .hide_hidden = true }, .hide_system = true });
+    try t.expectEqual(@as(usize, 1), list.len());
+    try t.expectEqualSlices(u16, L("visible"), list.name(0));
+    try t.expect(list.items.items(.attrs)[0].READONLY);
 }

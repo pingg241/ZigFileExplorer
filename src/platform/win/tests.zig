@@ -516,6 +516,16 @@ fn copyTreeCase(threads: u32, tag: []const u8) !void {
     try t.expectEqual(@as(u64, 0), both.failed.load(.monotonic));
     try t.expect(existsAt(out, L("single (2).txt")));
     try t.expect(existsAt(out, L("src (2)\\a\\b\\readonly.txt")));
+
+    // 预留的新目录名被别的操作占用时，不能把文件写进那个目录。
+    nt.close(try mkdirAt(out, L("occupied")));
+    var occupied: fastcopy.Stats = .{};
+    try fastcopy.copyItemsAs(t.allocator, base, dst, &.{L("src")}, &.{L("occupied")}, .{
+        .threads = threads,
+        .merge_existing_dirs = false,
+    }, &occupied);
+    try t.expectEqual(@as(u64, 1), occupied.failed.load(.monotonic));
+    try t.expect(!existsAt(out, L("occupied\\a")));
 }
 
 test "并行复制：批次拆分、只读文件、联接按链接复制、不覆盖已有文件" {
@@ -524,6 +534,31 @@ test "并行复制：批次拆分、只读文件、联接按链接复制、不�
 
 test "复制：单线程" {
     try copyTreeCase(1, "copy-one");
+}
+
+test "文件身份：改名仍是原项目，同名替代项目不是" {
+    const Identity = @import("fileidentity.zig").Identity;
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, "file-id");
+    var nbuf: [700]u16 = undefined;
+    const base_nt = try core.path.toNt(&nbuf, base);
+    const root = try mkdirAt(null, base_nt);
+    defer nt.close(root);
+    defer removeTestDir(base);
+    const original = L("history.txt");
+    const relocated = L("history-old.txt");
+    try touchAt(root, original, false);
+    var a: [700]u16 = undefined;
+    var b: [700]u16 = undefined;
+    const old = try core.path.join(&a, base, original);
+    const moved = try core.path.join(&b, base, relocated);
+    const id = Identity.at(old) orelse return error.SkipZigTest;
+    try t.expect(Identity.matches(id, old));
+    try t.expectEqual(std.os.windows.NTSTATUS.SUCCESS, nt.renameAt(root, original, relocated));
+    try touchAt(root, original, false);
+    try t.expect(Identity.matches(id, moved));
+    try t.expect(!Identity.matches(id, old));
+    try t.expect(!Identity.matches(null, moved));
 }
 
 test "NT 同目录重命名：成功、目标已存在时不覆盖" {
@@ -545,6 +580,40 @@ test "NT 同目录重命名：成功、目标已存在时不覆盖" {
     try t.expectEqual(std.os.windows.NTSTATUS.SUCCESS, nt.renameAt(root, L("c.txt"), L("C.txt")));
 }
 
+test "checked local recycle rejects a different file ID and retains restore record" {
+    const recyclebin = @import("recyclebin.zig");
+    const Identity = @import("fileidentity.zig").Identity;
+    const gpa = t.allocator;
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, "checked-recycle");
+    var nbuf: [700]u16 = undefined;
+    const root = try mkdirAt(null, try core.path.toNt(&nbuf, base));
+    defer removeTestDir(base);
+    defer nt.close(root);
+    try touchAt(root, L("file.txt"), false);
+    try touchAt(root, L("other.txt"), false);
+    const path = try std.mem.concatWithSentinel(gpa, u16, &.{ base, L("\\file.txt") }, 0);
+    defer gpa.free(path);
+    const other = try std.mem.concatWithSentinel(gpa, u16, &.{ base, L("\\other.txt") }, 0);
+    defer gpa.free(other);
+    const expected = Identity.at(path) orelse return error.SkipZigTest;
+    const wrong = Identity.at(other) orelse return error.SkipZigTest;
+    var items: std.ArrayList(recyclebin.Item) = .empty;
+    defer recyclebin.freeItems(gpa, &items);
+    var fallback: std.ArrayList(usize) = .empty;
+    defer fallback.deinit(gpa);
+    var done: [1]bool = undefined;
+
+    _ = try recyclebin.moveToBinChecked(gpa, &.{path}, &.{wrong}, &done, &items, &fallback);
+    try t.expect(!done[0] and items.items.len == 0 and Identity.matches(expected, path));
+    fallback.clearRetainingCapacity();
+    _ = try recyclebin.moveToBinChecked(gpa, &.{path}, &.{expected}, &done, &items, &fallback);
+    if (!done[0]) return error.SkipZigTest; // 无本地回收站的主机
+    try t.expectEqual(@as(usize, 1), items.items.len);
+    try t.expectEqual(@as(usize, 1), recyclebin.restore(items.items).restored);
+    try t.expect(Identity.matches(expected, path));
+}
+
 test "IFileOperation / IShellFolder 能创建（核对 CLSID、IID 和 vtable 槽位）" {
     _ = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
     const op = try shell.IFileOperation.create();
@@ -558,6 +627,42 @@ test "IFileOperation / IShellFolder 能创建（核对 CLSID、IID 和 vtable �
     const n = e.next(&pidls);
     try t.expect(n > 0);
     for (pidls[0..n]) |p| win32.CoTaskMemFree(p);
+}
+
+test "Shell batch rejects selections from different parents before invoking any action" {
+    const co = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
+    try t.expect(co >= 0);
+    defer win32.CoUninitialize();
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, "shell-parents");
+    var nbuf: [700]u16 = undefined;
+    const root = try mkdirAt(null, try core.path.toNt(&nbuf, base));
+    defer removeTestDir(base);
+    defer nt.close(root);
+    const left = try mkdirAt(root, L("left"));
+    defer nt.close(left);
+    const right = try mkdirAt(root, L("right"));
+    defer nt.close(right);
+    try touchAt(left, L("first.txt"), false);
+    try touchAt(left, L("same-parent.txt"), false);
+    try touchAt(right, L("second.txt"), false);
+
+    const gpa = t.allocator;
+    var set: shell.ItemSet = .{};
+    defer set.deinit(gpa);
+    const a_path = try std.mem.concatWithSentinel(gpa, u16, &.{ base, L("\\left\\first.txt") }, 0);
+    defer gpa.free(a_path);
+    const b_path = try std.mem.concatWithSentinel(gpa, u16, &.{ base, L("\\right\\second.txt") }, 0);
+    defer gpa.free(b_path);
+    const c_path = try std.mem.concatWithSentinel(gpa, u16, &.{ base, L("\\left\\same-parent.txt") }, 0);
+    defer gpa.free(c_path);
+    const hwnd = win32.GetDesktopWindow() orelse return error.SkipZigTest;
+    try set.add(gpa, a_path);
+    try set.add(gpa, c_path);
+    const menu = try set.contextMenu(gpa, hwnd);
+    menu.release();
+    try set.add(gpa, b_path);
+    try t.expectError(error.MixedFolders, set.contextMenu(gpa, hwnd));
 }
 
 // ---------------------------------------------------------------- 新建 tar / tar.gz

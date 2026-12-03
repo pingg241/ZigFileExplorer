@@ -30,6 +30,7 @@ const colfilter = @import("colfilter.zig");
 const watcher_mod = @import("../platform/win/watcher.zig");
 const benchmode = @import("../benchmode.zig");
 const addressbar = @import("address.zig");
+const folderscan = @import("folderscan.zig");
 const navpane = @import("navpane.zig");
 const tabs_mod = @import("tabs.zig");
 const icons_mod = @import("icons.zig");
@@ -45,6 +46,7 @@ const recycle = @import("../platform/win/recycle.zig");
 const dragdrop = @import("../platform/win/dragdrop.zig");
 const binview = @import("binview.zig");
 const netview = @import("netview.zig");
+const wsl = @import("../platform/win/wsl.zig");
 const zipview = @import("zipview.zig");
 const marquee = @import("marquee.zig");
 const typename = @import("typename.zig");
@@ -266,6 +268,7 @@ gallery: galleryview.State = .{},
 crumbs: std.ArrayList(addressbar.Crumb) = .empty,
 /// 正在显示子文件夹菜单的那一段（菜单弹出期间保持高亮）
 menu_crumb: ?u16 = null,
+menu_crumb_job: ?u64 = null,
 /// 左侧导航窗格（见 navpane.zig）
 nav: navpane.Pane = .{},
 /// 标签页（见 tabs.zig）：当前标签页的状态就是上面那些字段
@@ -404,6 +407,7 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
     self.libs = libraries.list(gpa, true) catch .{ .arena = .init(gpa) };
     self.nav.setLibraries(gpa, &self.libs);
     self.nav.addNetwork(gpa);
+    self.nav.refreshLinux(gpa);
     self.nav.setShowAll(gpa, self.view_opts.nav_all);
     self.nav.hide_empty = self.view_opts.hide_empty_drives;
     try self.tabs.init(gpa);
@@ -450,6 +454,8 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
     self.icons_big.setSize(grid.cell(.medium).icon, self.dpi / 96.0);
     self.fitToWorkArea();
     self.syncClientSize();
+    self.nav.scans = folderscan.Mailbox.create(gpa, self.hwnd) catch null;
+    errdefer self.nav.stopScans();
     try self.navigate(start_path, .no_history);
     self.drop_target = dragdrop.Target.register(gpa, self.hwnd, .{ .ctx = self, .resolve = resolveDrop, .done = dropDone });
     // 让 WM_NCCALCSIZE 立刻生效（文档：处理结果要到客户区需要重算大小时才看得到）
@@ -814,6 +820,8 @@ fn goForward(self: *App) !void {
 }
 
 pub fn refresh(self: *App) !void {
+    self.nav.refreshLinux(self.gpa);
+    navpane.clampScroll(self);
     // 主文件夹：快速访问 / 收藏可能在资源管理器里改过，重新读一遍（读完会再列一次主文件夹）
     if (recentview.home(self)) quickpins.refresh(self, true);
     var name_buf: [256]u16 = undefined;
@@ -1794,6 +1802,7 @@ fn dragThumbTo(self: *App, thumb_top: f32) void {
 }
 
 fn onMouseDown(self: *App, x: f32, y: f32) void {
+    if (self.menu_crumb_job != null and self.hitTest(x, y) != .crumb_chev) addressbar.cancelChild(self);
     if (palette_mod.onMouseDown(self, x, y)) return;
     if (searchsuggest.onMouseDown(self, x, y)) return;
     if (transfer.onMouseDown(self, x, y)) return;
@@ -1891,6 +1900,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
 
 /// 右键按下：点在未选中的行上就只选它（和资源管理器一致），点在空白处清空选择。
 fn onRightDown(self: *App, x: f32, y: f32) void {
+    addressbar.cancelChild(self);
     if (self.hitTest(x, y) == .pane_other) split_mod.focusOther(self);
     switch (self.hitTest(x, y)) {
         .row => |row| {
@@ -2224,6 +2234,11 @@ fn readClipboardCopy(self: *App, job: *CopyJob) bool {
         if (n == 0 or n >= buf.len) return false;
         f.* = arena.allocator().dupe(u16, buf[0..n]) catch return false;
     }
+    // 必须在剪贴板仍被锁住、且这些数据已经读完时记录序号（延迟呈现也可能更新序号）。
+    if (job.move) {
+        const seq = win32.GetClipboardSequenceNumber();
+        if (seq != 0) job.cut_clipboard_seq = seq;
+    }
     return self.prepareJob(job, fulls, self.writeDir() orelse return false);
 }
 
@@ -2289,7 +2304,7 @@ fn resolveDstNames(job: *CopyJob) bool {
     var full: [core.path.max_len + 1]u16 = undefined;
     for (job.names, 0..) |name, i| {
         const f = job.flags[i];
-        const style: ?core.copyname.Style = if (job.same_folder) .copy else if (f.conflict and (job.keep_both or f.both)) .numbered else null;
+        const style = job.nameStyle(i);
         const chosen: []const u16 = if (style) |st| blk: {
             var n: u32 = if (st == .copy) 1 else 2;
             while (n < 10000) : (n += 1) {
@@ -2297,10 +2312,18 @@ fn resolveDstNames(job: *CopyJob) bool {
                 const p = core.path.join(full[0..core.path.max_len], job.dst_dir, c) catch return false;
                 full[p.len] = 0;
                 if (win32.GetFileAttributesW(full[0..p.len :0]) != win32.INVALID_FILE_ATTRIBUTES) continue;
-                // 这一批里前面已经起过同样的名字
+                // 原样落地的文件名提前保留，不论它出现在这批文件的哪里。
                 var taken = false;
-                for (job.dst_names[0..job.dst_count]) |d| if (eqlIgnoreCase(d, c)) {
+                if (!job.same_folder) for (job.names, 0..) |d, j| {
+                    if (job.nameStyle(j) == null and sameDestinationName(d, c)) {
+                        taken = true;
+                        break;
+                    }
+                };
+                if (taken) continue;
+                for (job.dst_names[0..job.dst_count]) |d| if (sameDestinationName(d, c)) {
                     taken = true;
+                    break;
                 };
                 if (!taken) break :blk c;
             }
@@ -2311,6 +2334,11 @@ fn resolveDstNames(job: *CopyJob) bool {
         if (style != null) job.flags[i].renamed = true;
     }
     return true;
+}
+
+fn sameDestinationName(a: []const u16, b: []const u16) bool {
+    // Windows 文件名不只 ASCII；按系统的序数比较忽略大小写。
+    return a.len == b.len and win32.CompareStringOrdinal(a.ptr, @intCast(a.len), b.ptr, @intCast(b.len), .TRUE) == 2; // CSTR_EQUAL
 }
 
 /// 启动一个已经填好的复制 / 移动任务（后台线程）。失败时释放任务并返回 false。
@@ -2453,6 +2481,8 @@ pub const CopyJob = struct {
     /// 和 names 一一对应：在目标里的名字（开始前由 resolveDstNames 填，前 dst_count 个有效）
     dst_names: [][]u16 = &.{},
     dst_count: usize = 0,
+    /// 在工作线程中核对历史用的身份；不让 UI 在复制结束后重新查整批文件。
+    history_ids: []?undo_mod.Identity = &.{},
     /// 和 names_buf 一样长
     flags: []Flags = &.{},
     /// 目标里有几项同名（第一项是 names[first_conflict]），其中几项是文件夹对文件夹
@@ -2469,6 +2499,8 @@ pub const CopyJob = struct {
     err: ?fastcopy.Error = null,
     /// 剪切粘贴（同一个卷）：逐个 MoveFileExW，不复制数据
     move: bool = false,
+    /// 只有剪贴板发起的移动才可能清除剪切状态。
+    cut_clipboard_seq: ?u32 = null,
     /// 进度面板上的“取消”“暂停”
     cancel: std.atomic.Value(u32) = .init(0),
     pause: std.atomic.Value(u32) = .init(0),
@@ -2491,11 +2523,27 @@ pub const CopyJob = struct {
     /// both / skip：冲突对话框“让我决定每个文件”里这一项选了保留两者 / 跳过
     pub const Flags = packed struct(u8) { dir: bool = false, conflict: bool = false, renamed: bool = false, both: bool = false, skip: bool = false, _: u3 = 0 };
 
+    fn nameStyle(j: *const CopyJob, i: usize) ?core.copyname.Style {
+        if (j.same_folder) return .copy;
+        const f = j.flags[i];
+        return if (f.conflict and (j.keep_both or f.both)) .numbered else null;
+    }
+
+    fn replacesExisting(j: *const CopyJob, i: usize) bool {
+        return j.exists == .overwrite and j.usesConflictPolicy(i);
+    }
+
+    fn usesConflictPolicy(j: *const CopyJob, i: usize) bool {
+        const f = j.flags[i];
+        return f.conflict and !f.renamed;
+    }
+
     pub fn destroy(j: *CopyJob) void {
         for (j.names) |n| j.gpa.free(n);
         if (j.names_buf.len > 0) j.gpa.free(j.names_buf);
         for (j.dst_names[0..j.dst_count]) |n| j.gpa.free(n);
         if (j.dst_names.len > 0) j.gpa.free(j.dst_names);
+        j.gpa.free(j.history_ids);
         if (j.flags.len > 0) j.gpa.free(j.flags);
         j.gpa.free(j.src_dir);
         j.gpa.free(j.dst_dir);
@@ -2504,21 +2552,60 @@ pub const CopyJob = struct {
 
     fn run(j: *CopyJob) void {
         const t0 = qpc();
+        j.history_ids = j.gpa.alloc(?undo_mod.Identity, j.names.len) catch &.{};
+        @memset(j.history_ids, null);
         // 复制时另开一个线程统计总量（进度条和剩余时间要用），不耽误复制本身
         const counter: ?std.Thread = if (j.move) null else std.Thread.spawn(.{ .stack_size = 128 * 1024 }, countAll, .{j}) catch null;
-        if (j.move) j.moveAll() else fastcopy.copyItemsAs(j.gpa, j.src_dir, j.dst_dir, @ptrCast(j.names), @ptrCast(j.dst_names), .{
-            .exists = j.exists,
-            .cancel = &j.cancel,
-            .pause = &j.pause,
-        }, &j.stats) catch |e| {
+        if (j.move) j.moveAll() else j.copyAll() catch |e| {
             j.err = e;
         };
+        if (!j.move and j.err == null and j.stats.failed.load(.monotonic) == 0 and j.cancel.load(.monotonic) == 0) {
+            for (j.history_ids, 0..) |*id, i| {
+                if (j.flags[i].conflict and !j.flags[i].renamed) continue;
+                id.* = undo_mod.childIdentity(j.dst_dir, j.dst_names[i]);
+            }
+        }
         j.count_stop.store(1, .monotonic);
         if (counter) |t| t.join();
         var freq: i64 = 1;
         _ = ntdll.RtlQueryPerformanceFrequency(&freq);
         j.elapsed_ms = @as(f64, @floatFromInt(qpc() - t0)) * 1000 / @as(f64, @floatFromInt(freq));
         if (!win32.PostMessageW(j.hwnd, WM_COPY_DONE, 0, @bitCast(@intFromPtr(j))).toBool()) j.destroy();
+    }
+
+    fn copyBatch(j: *CopyJob, names: []const []const u16, dst_names: []const []const u16, exists: fastcopy.Exists) fastcopy.Error!void {
+        if (names.len == 0 or j.cancel.load(.monotonic) != 0) return;
+        try fastcopy.copyItemsAs(j.gpa, j.src_dir, j.dst_dir, names, dst_names, .{
+            .exists = exists,
+            .merge_existing_dirs = exists != .fail,
+            .cancel = &j.cancel,
+            .pause = &j.pause,
+        }, &j.stats);
+    }
+
+    fn copyAll(j: *CopyJob) fastcopy.Error!void {
+        if (j.exists == .fail) return j.copyBatch(@ptrCast(j.names), @ptrCast(j.dst_names), .fail);
+
+        // 替换、跳过及合并只适用于已经确认的冲突。新名字在操作期间被占用时必须报错，
+        // 而不是静默跳过后把占用它的项目登记成这次复制的副本。
+        var n_old: usize = 0;
+        for (0..j.names.len) |i| n_old += @intFromBool(j.usesConflictPolicy(i));
+        if (n_old == 0 or n_old == j.names.len)
+            return j.copyBatch(@ptrCast(j.names), @ptrCast(j.dst_names), if (n_old == 0) .fail else j.exists);
+        const pairs = try j.gpa.alloc([]const u16, 2 * j.names.len);
+        defer j.gpa.free(pairs);
+        const names = pairs[0..j.names.len];
+        const dst_names = pairs[j.names.len..];
+        var old_at: usize = 0;
+        var new_at = n_old;
+        for (j.names, j.dst_names, 0..) |name, dst, i| {
+            const at = if (j.usesConflictPolicy(i)) &old_at else &new_at;
+            names[at.*] = name;
+            dst_names[at.*] = dst;
+            at.* += 1;
+        }
+        try j.copyBatch(names[0..n_old], dst_names[0..n_old], j.exists);
+        try j.copyBatch(names[n_old..], dst_names[n_old..], .fail);
     }
 
     /// 统计要复制的总字节数和文件数：文件夹交给 foldersize（多线程 NtQueryDirectoryFile），顶层文件直接查大小。
@@ -2584,9 +2671,11 @@ pub const CopyJob = struct {
             b[pb.len] = 0;
             const src_z = a[0..pa.len :0];
             const dst_z = b[0..pb.len :0];
-            const flags: u32 = if (j.exists == .overwrite) win32.MOVEFILE_REPLACE_EXISTING else 0;
+            const replace = j.replacesExisting(i);
+            const flags: u32 = if (replace) win32.MOVEFILE_REPLACE_EXISTING else 0;
+            const id = if (i < j.history_ids.len and !j.flags[i].conflict) undo_mod.Identity.at(src_z) else null;
             var ok = win32.MoveFileExW(src_z, dst_z, flags).toBool();
-            if (!ok and j.exists == .overwrite and std.os.windows.GetLastError() == .ACCESS_DENIED) {
+            if (!ok and replace and std.os.windows.GetLastError() == .ACCESS_DENIED) {
                 const da = win32.GetFileAttributesW(dst_z);
                 const sticky: u32 = 0x1 | 0x2 | 0x4; // READONLY | HIDDEN | SYSTEM
                 if (da != win32.INVALID_FILE_ATTRIBUTES and da & win32.FILE_ATTRIBUTE_DIRECTORY == 0 and da & sticky != 0 and
@@ -2596,6 +2685,7 @@ pub const CopyJob = struct {
                 }
             }
             if (ok) {
+                if (i < j.history_ids.len) j.history_ids[i] = id;
                 _ = (if (j.flags[i].dir) &j.stats.dirs else &j.stats.files).fetchAdd(1, .monotonic);
             } else {
                 j.stats.fail(@backingInt(std.os.windows.GetLastError()));
@@ -2628,9 +2718,11 @@ fn onCopyDone(self: *App, job: *CopyJob) void {
         self.setNotice("已{s} {d} 个文件、{d} 个文件夹{s}，用时 {d:.0} ms", .{ verb, files, dirs, skip_txt, job.elapsed_ms }, false);
         if (!canceled) recordCopy(self, job);
         // 剪切的东西粘贴完就清空剪贴板（资源管理器的行为），避免再粘贴一次时找不到源文件
-        if (job.move and win32.OpenClipboard(self.hwnd).toBool()) {
-            _ = win32.EmptyClipboard();
-            _ = win32.CloseClipboard();
+        if (job.cut_clipboard_seq) |seq| {
+            if (win32.OpenClipboard(self.hwnd).toBool()) {
+                defer _ = win32.CloseClipboard();
+                if (win32.GetClipboardSequenceNumber() == seq) _ = win32.EmptyClipboard();
+            }
         }
     }
     // 仍在同一个文件夹：刷新并选中刚粘贴的项目（和资源管理器一样）
@@ -2661,12 +2753,15 @@ fn recordCopy(self: *App, job: *const CopyJob) void {
     const gpa = self.gpa;
     var keep: std.ArrayList([]const u16) = .empty;
     defer keep.deinit(gpa);
+    var keep_ids: std.ArrayList(?undo_mod.Identity) = .empty;
+    defer keep_ids.deinit(gpa);
     for (job.dst_names[0..job.dst_count], 0..) |n, i| {
         const f = job.flags[i];
         if (f.conflict and !f.renamed) continue;
         // 移动撤销是按同名搬回去：改过名的不记
         if (job.move and f.renamed) continue;
         keep.append(gpa, n) catch return;
+        keep_ids.append(gpa, if (i < job.history_ids.len) job.history_ids[i] else null) catch return;
     }
     if (keep.items.len == 0) return;
     const names = undo_mod.dupeNames(gpa, keep.items) catch return;
@@ -2675,16 +2770,23 @@ fn recordCopy(self: *App, job: *const CopyJob) void {
         gpa.free(names);
         return;
     };
+    const ids = keep_ids.toOwnedSlice(gpa) catch {
+        gpa.free(dst);
+        for (names) |n| gpa.free(n);
+        gpa.free(names);
+        return;
+    };
     if (job.move) {
         const src = gpa.dupe(u16, job.src_dir) catch {
             gpa.free(dst);
+            gpa.free(ids);
             for (names) |n| gpa.free(n);
             gpa.free(names);
             return;
         };
-        self.undo.push(gpa, .{ .move = .{ .src_dir = src, .dst_dir = dst, .names = names } });
+        self.undo.push(gpa, .{ .move = .{ .src_dir = src, .dst_dir = dst, .names = names, .ids = ids } });
     } else {
-        self.undo.push(gpa, .{ .copy = .{ .dst_dir = dst, .names = names } });
+        self.undo.push(gpa, .{ .copy = .{ .dst_dir = dst, .names = names, .ids = ids } });
     }
 }
 
@@ -2708,13 +2810,13 @@ fn shellPaste(self: *App) void {
     shell.invokeVerb(cm, self.hwnd, "paste", 0) catch |e| self.shellFailed("粘贴", e);
 }
 
-/// 弹出系统右键菜单。`on_selection` = 对选中项，否则是文件夹空白处的菜单。
+/// 对选中项或文件夹空白处弹出对应的菜单；完整 Shell 扩展菜单按需加载。
 fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     self.endRename(true);
     if (binview.active(self)) return binview.contextMenu(self, pt, on_selection);
     if (recentview.active(self)) return recentview.contextMenu(self, pt, on_selection);
     if ((libview.active(self) or galleryview.active(self)) and libview.contextMenu(self, pt, on_selection)) return;
-    if (networkview.active(self) and !on_selection) return; // “网络”不是文件夹，没有空白处菜单
+    if (!on_selection and (networkview.active(self) or netview.active(self))) return; // 网络 / UNC 服务器根不是普通文件夹
     if (zipview.active(self)) return zipview.contextMenu(self, pt, on_selection);
     var buf: [core.path.max_len + 1]u16 = undefined;
     if (!on_selection) {
@@ -2722,6 +2824,71 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
         return bgmenu.show(self, pt, p);
     }
     if (self.selected.count() == 0) return;
+    if (keyDown(win32.VK_SHIFT)) return self.showClassicItemMenu(pt);
+    self.showQuickItemMenu(pt);
+}
+
+fn showQuickItemMenu(self: *App, pt: win32.POINT) void {
+    const Item = enum(u32) {
+        open = 1,
+        open_tab,
+        cut,
+        copy,
+        rename,
+        recycle,
+        copy_path,
+        properties,
+        more,
+    };
+    const add = struct {
+        fn item(menu: win32.HMENU, id: Item, label: [*:0]const u16, flags: u32) void {
+            _ = win32.AppendMenuW(menu, flags, @backingInt(id), label);
+        }
+    }.item;
+
+    const menu = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(menu);
+    const focus = self.focus;
+    const single = self.selected.count() == 1;
+    const can_open = single and focus != null and focus.? < self.list.rows() and self.selected.isSet(self.rowIdx(focus.?));
+    if (can_open) {
+        add(menu, .open, L("打开(&O)"), win32.MF_DEFAULT);
+        if (!self.flatView() and self.list.items.items(.attrs)[self.rowIdx(focus.?)].DIRECTORY)
+            add(menu, .open_tab, L("在新标签页中打开(&T)"), 0);
+        _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    }
+    const allow_edit = self.path.items.len != 0 and !netview.active(self) and !networkview.active(self);
+    if (allow_edit) add(menu, .cut, L("剪切(&X)"), 0);
+    add(menu, .copy, L("复制(&C)"), 0);
+    if (allow_edit) {
+        if (!self.flatView() or libview.inLibrary(self) or galleryview.active(self)) add(menu, .rename, L("重命名(&R)"), 0);
+        add(menu, .recycle, L("删除(&D)"), 0);
+    }
+    _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    add(menu, .copy_path, L("复制文件地址(&A)"), 0);
+    add(menu, .properties, L("属性(&P)"), 0);
+    _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    add(menu, .more, L("显示更多选项(&S)"), 0);
+
+    const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
+    if (cmd <= 0) return;
+    switch (std.enums.fromInt(Item, @as(u32, @intCast(cmd))) orelse return) {
+        .open => self.openFocused(),
+        .open_tab => {
+            const row = self.focus orelse return;
+            if (row < self.list.rows() and self.selected.isSet(self.rowIdx(row))) self.openRowInNewTab(row);
+        },
+        .cut => self.invokeOnSelection("cut"),
+        .copy => self.invokeOnSelection("copy"),
+        .rename => self.beginRename(),
+        .recycle => if (keyDown(win32.VK_SHIFT)) self.deletePermanently() else self.recycleSelection(),
+        .copy_path => self.copyPath(),
+        .properties => self.invokeOnSelection("properties"),
+        .more => self.showClassicItemMenu(pt),
+    }
+}
+
+fn showClassicItemMenu(self: *App, pt: win32.POINT) void {
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
     self.collectSelection(&set) catch |e| return self.shellFailed("右键菜单", e);
@@ -3134,11 +3301,12 @@ fn doRename(self: *App, old: []const u16, new_raw: []const u16) void {
     const pb = core.path.join(b[0..core.path.max_len], pa[0 .. (std.mem.lastIndexOfScalar(u16, pa, '\\') orelse pa.len) + 1], new) catch return;
     b[pb.len] = 0;
     // MoveFileExW 不带 REPLACE_EXISTING：目标已存在时失败，不会覆盖
+    const identity = undo_mod.Identity.at(pa);
     if (!win32.MoveFileExW(a[0..pa.len :0], b[0..pb.len :0], 0).toBool()) {
         const err = std.os.windows.GetLastError();
         return self.setNotice("重命名失败（{t}）", .{err}, true);
     }
-    recordRename(self, pa, pb);
+    recordRename(self, pa, pb, identity);
     self.keepOnly(if (self.fullNames()) pb else new, false);
     self.reloadSilent();
 }
@@ -3193,8 +3361,8 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
         .nav_row => |i| {
             const n = self.nav.nodes.items[i];
             const p: []const u16 = switch (n.kind) {
-                .cloud, .known, .pinned, .drive, .folder, .profile => n.path,
-                .recent, .gallery, .libraries, .library, .network => return null,
+                .cloud, .known, .pinned, .drive, .folder, .distro, .profile => n.path,
+                .recent, .gallery, .libraries, .library, .network, .linux => return null,
                 .bin => L("::{645FF040-5081-101B-9F08-00AA002F954E}"),
                 .separator, .computer, .control => return null,
             };
@@ -3263,11 +3431,13 @@ fn doBatchRename(self: *App, new_raw: []const u16) void {
 
     var from: std.ArrayList([]u16) = .empty;
     var to: std.ArrayList([]u16) = .empty;
+    var ids: std.ArrayList(?undo_mod.Identity) = .empty;
     defer {
         for (from.items) |x| gpa.free(x);
         for (to.items) |x| gpa.free(x);
         from.deinit(gpa);
         to.deinit(gpa);
+        ids.deinit(gpa);
     }
     var nb: [300]u16 = undefined;
     var k: usize = 0;
@@ -3297,6 +3467,7 @@ fn doBatchRename(self: *App, new_raw: []const u16) void {
         const dir_end = std.mem.lastIndexOfScalar(u16, pa, '\\').? + 1;
         const pb = core.path.join(b[0..core.path.max_len], pa[0..dir_end], new_leaf) catch continue;
         b[pb.len] = 0;
+        const identity = undo_mod.Identity.at(pa);
         if (!win32.MoveFileExW(a[0..pa.len :0], b[0..pb.len :0], 0).toBool()) {
             failed += 1;
             continue;
@@ -3315,6 +3486,11 @@ fn doBatchRename(self: *App, new_raw: []const u16) void {
             gpa.free(from.pop().?);
             continue;
         };
+        ids.append(gpa, identity) catch {
+            gpa.free(from.pop().?);
+            gpa.free(to.pop().?);
+            continue;
+        };
         if (k == 1) first_new = t[t.len - new_leaf.len ..];
     }
     if (from.items.len > 0) {
@@ -3324,7 +3500,16 @@ fn doBatchRename(self: *App, new_raw: []const u16) void {
             gpa.free(f);
             return;
         };
-        self.undo.push(gpa, .{ .rename = .{ .from = f, .to = t } });
+        const captured = ids.toOwnedSlice(gpa) catch {
+            for (f, t) |old, new| {
+                gpa.free(old);
+                gpa.free(new);
+            }
+            gpa.free(f);
+            gpa.free(t);
+            return;
+        };
+        self.undo.push(gpa, .{ .rename = .{ .from = f, .to = t, .ids = captured } });
     }
     if (failed > 0) self.setNotice("{d} 个项目没有重命名（同名项目已存在或名字太长）", .{failed}, true);
     if (self.search.active) return searchbox.rerun(self);
@@ -3332,14 +3517,20 @@ fn doBatchRename(self: *App, new_raw: []const u16) void {
     self.reloadSilent();
 }
 
-fn recordRename(self: *App, from_full: []const u16, to_full: []const u16) void {
-    const f = undo_mod.dupeNames(self.gpa, &.{from_full}) catch return;
+fn recordRename(self: *App, from_full: []const u16, to_full: []const u16, identity: ?undo_mod.Identity) void {
+    const ids = self.gpa.alloc(?undo_mod.Identity, 1) catch return;
+    ids[0] = identity;
+    const f = undo_mod.dupeNames(self.gpa, &.{from_full}) catch {
+        self.gpa.free(ids);
+        return;
+    };
     const t = undo_mod.dupeNames(self.gpa, &.{to_full}) catch {
         self.gpa.free(f[0]);
         self.gpa.free(f);
+        self.gpa.free(ids);
         return;
     };
-    self.undo.push(self.gpa, .{ .rename = .{ .from = f, .to = t } });
+    self.undo.push(self.gpa, .{ .rename = .{ .from = f, .to = t, .ids = ids } });
 }
 
 /// Delete：删到回收站（可以 Ctrl+Z 还原）。按用户在回收站属性里的设置决定要不要确认框。
@@ -3594,7 +3785,7 @@ pub fn restoreFolderOptions(self: *App) void {
 
 /// 导航窗格展开到当前文件夹并滚到它（Ctrl+Shift+E；开了“展开到打开的文件夹”时每次换文件夹都做）。
 fn revealInNav(self: *App) void {
-    if (self.path.items.len == 0) return;
+    if (self.split.other_in or self.path.items.len == 0) return;
     const i = self.nav.reveal(self.gpa, self.path.items) orelse return;
     navpane.scrollTo(self, i);
     self.invalidate();
@@ -3995,6 +4186,20 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             galleryview.onResults(self, wp);
             return 0;
         },
+        folderscan.WM_DONE => {
+            const scans = self.nav.scans orelse return 0;
+            var done = scans.takeDone();
+            while (done) |job| {
+                done = job.next;
+                defer job.destroy();
+                if (self.nav.scans == null) continue;
+                switch (job.kind) {
+                    .sidebar => navpane.onScanDone(self, job),
+                    .address => addressbar.onChildDone(self, job),
+                }
+            }
+            return 0;
+        },
         galleryview.WM_GALLERY_DONE => {
             galleryview.onDone(self, @ptrFromInt(@as(usize, @bitCast(lp))));
             return 0;
@@ -4036,6 +4241,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_ACTIVATEAPP => {
+            if (wp == 0) addressbar.cancelChild(self);
             if (wp != 0) quickpins.refresh(self, false); // 可能在资源管理器里改过固定项
         },
         drivesview.WM_VOLINFO => {
@@ -4108,12 +4314,16 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 1; // 文档要求处理后返回 TRUE
         },
         win32.WM_KEYDOWN => {
+            addressbar.cancelChild(self);
             infotip.hide(self);
             // 和系统一样：用过键盘才画焦点框（鼠标用户看不到那个虚框）
             if (!self.kb_cues) {
                 self.kb_cues = true;
                 self.invalidate();
             }
+            // 保留系统的菜单键和 Shift+F10 → WM_CONTEXTMENU 转换。
+            if (wp == win32.VK_APPS or (wp == win32.VK_F10 and keyDown(win32.VK_SHIFT)))
+                return win32.DefWindowProcW(hwnd, msg, wp, lp);
             self.onKey(wp) catch |e| self.report(e);
             return 0;
         },
@@ -4167,6 +4377,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             return 0;
         },
         win32.WM_DESTROY => {
+            self.nav.stopScans();
             // 剪贴板上如果是我们复制的文件，退出前渲染出来（不是我们的数据对象时它什么也不做）
             _ = win32.OleFlushClipboard();
             self.stopWatcher();
@@ -4574,7 +4785,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         else switch (self.status) {
             .loading => L("正在读取…"),
             .failed => |e| errorText(e),
-            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.home(self)) L("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (galleryview.active(self)) L("“图片”里还没有照片和视频") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机和设备（对方要打开“网络发现”）") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
+            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.home(self)) L("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (galleryview.active(self)) L("“图片”里还没有照片和视频") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机和设备（对方要打开“网络发现”）") else if (wsl.isRoot(self.path.items)) L("没有已注册的 WSL 发行版") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
             .idle => null,
         };
         if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = pr, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
@@ -4752,7 +4963,7 @@ pub fn flatView(self: *const App) bool {
 
 /// 不是文件系统路径的视图（回收站、最近使用的文件、库、网络）。
 pub fn isVirtualPath(p: []const u16) bool {
-    return binview.isBinPath(p) or recentview.isRecentPath(p) or recentview.isHomePath(p) or libview.isLibPath(p) or networkview.isNetworkPath(p) or galleryview.isGalleryPath(p);
+    return binview.isBinPath(p) or recentview.isRecentPath(p) or recentview.isHomePath(p) or libview.isLibPath(p) or networkview.isNetworkPath(p) or galleryview.isGalleryPath(p) or wsl.isRoot(p);
 }
 
 /// 名称列再分出一列（搜索结果的“所在文件夹”、回收站的“原位置”、最近使用的文件和库里的“所在文件夹”）。

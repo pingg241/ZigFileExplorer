@@ -5,7 +5,19 @@ name: windows
 # 推送 milestone-* 标签也会跑。
 on:
   workflow_dispatch:
+    inputs:
+      # 用户要求：每次手动跑出来的版本都发布到 Releases（不然白跑了），基准结果也一起放进压缩包。
+      # 只想快速验证时可以在手动运行时把这两项取消勾选。
+      benchmarks:
+        description: "运行性能基准"
+        type: boolean
+        default: true
+      publish:
+        description: "发布到 GitHub Releases"
+        type: boolean
+        default: true
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
   push:
     tags: ['milestone-*']
 
@@ -19,17 +31,22 @@ permissions:
 
 jobs:
   build-and-test:
+    # 草稿 PR 首次打开时验证里程碑；草稿上的后续推送不重复跑。
+    if: github.event_name != 'pull_request' || github.event.action != 'synchronize' || !github.event.pull_request.draft
     runs-on: windows-latest
     # 最后一步要把构建出来的程序发布到 GitHub Releases
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
 
       - name: 检查脚本里的弯引号（PowerShell 会把它们当成引号）
         run: python ci/check-ps-quotes.py .github/workflows/windows.yml ci/compare-arke.ps1 ci/e2e.ps1
 
       - name: 安装锁定版本的 Zig（sha256 校验）
+        id: zig
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: pwsh
         run: |
           python -m pip install --disable-pip-version-check --require-hashes --no-deps -r ci/zig-requirements.txt
@@ -41,6 +58,7 @@ jobs:
       # 登记法照 https://learn.microsoft.com/en-us/windows/win32/shell/how-to-register-icon-overlay-handlers ；
       # 键名前面加空格排在前面（只有排在前面的 15 个处理程序会被加载）
       - name: 登记测试用的覆盖图标处理程序
+        if: ${{ !cancelled() && steps.zig.outcome == 'success' }}
         shell: pwsh
         run: |
           python -m ziglang build overlay-test
@@ -57,15 +75,23 @@ jobs:
           Get-ChildItem $ids | ForEach-Object { '  [' + $_.PSChildName + '] ' + $_.GetValue('') }
 
       - name: 测试（核心 + 真实 NT / Direct2D / DirectWrite 调用）
-        run: python -m ziglang build test --summary all
+        if: ${{ !cancelled() && steps.zig.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ci-results | Out-Null
+          python -m ziglang build test --summary all 2>&1 | Tee-Object ci-results/unit-tests.log
+          exit $LASTEXITCODE
 
       - name: 构建 ReleaseFast
         id: build
+        if: ${{ !cancelled() && steps.zig.outcome == 'success' }}
         run: python -m ziglang build -Doptimize=ReleaseFast
 
       # 用户要求：复用系统 API 之前先和自己写的实现实测对比。结果同时写进 Job Summary。
       # 基准第 14 节用的压缩包：2000 个文件（含中文名、子文件夹，内容可压缩），用系统自带的 Compress-Archive 生成
       - name: 准备基准用的 zip 和 tar.gz
+        id: bench-fixtures
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.benchmarks)) }}
         shell: pwsh
         run: |
           $src = Join-Path $env:RUNNER_TEMP 'zfe-zipsrc'
@@ -122,11 +148,12 @@ jobs:
           New-SmbShare -Name zfebench -Path $src -ReadAccess Everyone | Out-Null
 
       - name: 基准对比：自研 NT 实现 vs Windows 原生 API
+        if: ${{ !cancelled() && steps.bench-fixtures.outcome == 'success' }}
         shell: cmd
         run: zig-out\bin\zfe-bench.exe > bench.md
 
       - name: 基准结果
-        if: always()
+        if: ${{ !cancelled() && hashFiles('bench.md') != '' }}
         shell: pwsh
         run: |
           Get-Content bench.md -Encoding utf8
@@ -134,6 +161,7 @@ jobs:
 
       # 用户要求：和 Arke（另一个 Windows 文件管理器）比速度。同机、同一个 10 万项文件夹、交替运行。
       - name: 对比 Arke：10 万项文件夹的枚举、排序、冷启动和内存
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.benchmarks)) }}
         continue-on-error: true
         shell: pwsh
         env:
@@ -141,6 +169,7 @@ jobs:
         run: ./ci/compare-arke.ps1 -Zfe zig-out\bin\zfe.exe -Runs 5
 
       - name: 冒烟：启动 zfe.exe 并确认窗口活着
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           $p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList 'C:\Windows' -PassThru
@@ -151,11 +180,22 @@ jobs:
 
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
       - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络、文件夹选项、主文件夹收藏、第三方覆盖图标
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
-        run: ./ci/e2e.ps1
+        run: |
+          New-Item -ItemType Directory -Force ci-results | Out-Null
+          pwsh -NoProfile -File ci/e2e.ps1 2>&1 | ForEach-Object {
+            $line = "$_"
+            $line
+            # 图片仍由截图工件保留，短日志不重复存 base64。
+            if ($line -notmatch '^[A-Za-z0-9+/=]{200,}$') {
+              Add-Content -Path ci-results/e2e.log -Value $line -Encoding utf8
+            }
+          }
+          exit $LASTEXITCODE
 
       - name: 截图：浅色和深色主题各一张
-        if: always()
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -193,6 +233,7 @@ jobs:
           }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:
           name: zfe-x86_64-windows
           path: |
@@ -206,10 +247,16 @@ jobs:
           name: screenshots
           path: shots/*.png
 
-      # 每次手动跑出来的 ReleaseFast 版都发布到 GitHub Releases（不然跑完只留在 Actions 里 90 天就没了）。
-      # 测试全过的是正式版；没全过的标成预发布，说明里写清楚，程序本身照样能下载试用。PR 不发布。
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && hashFiles('ci-results/*.log') != '' }}
+        with:
+          name: windows-test-logs
+          path: ci-results/*.log
+
+      # 手动运行默认就发布（publish 默认勾选），推 milestone-* 标签也发布。
+      # 测试全过的是正式版，其他已构建版本标为预发布。PR 从不发布。
       - name: 发布到 GitHub Releases
-        if: always() && steps.build.outcome == 'success' && github.event_name != 'pull_request'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

@@ -100,6 +100,7 @@ pub const Tabs = struct {
 /// 标签页的标题：文件夹名（根目录显示 “C:”，UNC 显示 “\\server\share”）。
 fn titleOf(path: []const u16) []const u16 {
     if (path.len == 0) return L("此电脑");
+    if (@import("../platform/win/wsl.zig").isRoot(path)) return @import("../platform/win/wsl.zig").label;
     var it = core.path.crumbs(path);
     var last: []const u16 = path;
     while (it.next()) |c| last = path[c.label_start..c.label_end];
@@ -427,7 +428,7 @@ pub fn paintTear(self: *App, p: App.Painter) void {
     while (k <= 4) : (k += 1) p.fillRound(.{ .left = r.left - k, .top = r.top - k + 2, .right = r.right + k, .bottom = r.bottom + k + 2 }, 8 + k, .{ .r = 0, .g = 0, .b = 0, .a = if (pal.dark) 0.10 else 0.035 });
     p.fillRound(r, 8, pal.toolbar);
     p.strokeRound(App.insetRect(r, 0.5), 8, pal.accent, 1);
-    App.drawFolderIcon(p, pal, r.left + 12, (r.top + r.bottom) / 2);
+    paintIcon(self, p, tabPath(self, i), r.left + 12, (r.top + r.bottom) / 2);
     p.text(titleOf(tabPath(self, i)), self.gfx.text, .{ .left = r.left + 36, .top = r.top, .right = r.right - 8, .bottom = r.bottom }, pal.text);
 }
 
@@ -467,7 +468,7 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
             const next_active = i + 1 == self.tabs.active;
             if (i + 1 < count(self) and !next_active) p.vline(r.right - 0.5, r.top + 9, r.bottom - 9, pal.line);
         }
-        App.drawFolderIcon(p, pal, r.left + 12, (r.top + r.bottom) / 2);
+        paintIcon(self, p, tabPath(self, i), r.left + 12, (r.top + r.bottom) / 2);
         const cr = closeRect(r);
         p.text(titleOf(tabPath(self, i)), self.gfx.text, .{ .left = r.left + 36, .top = r.top, .right = cr.left - 2, .bottom = r.bottom }, pal.text);
         if (active or hovered) {
@@ -478,6 +479,12 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
     const nr = newRect(self);
     if (hit == .tab_new) p.fillRound(nr, App.corner, pal.hover);
     glyph(self, p, 0xE710, L("+"), nr, pal.text2); // Add
+}
+
+/// 标签页上显示这个位置自己的图标：虚拟位置用 Shell 节点的图标，驱动器、文件夹（含桌面、下载这类有专门图标的）按路径取。
+fn paintIcon(self: *App, p: App.Painter, path: []const u16, x: f32, y: f32) void {
+    if (self.drawSystemIcon(p, @import("address.zig").locationAsk(path), x, y, 1)) return;
+    App.drawFolderIcon(p, self.pal, x, y);
 }
 
 fn glyph(self: *App, p: App.Painter, code: u16, fallback: []const u16, r: d2d.RectF, c: d2d.ColorF) void {

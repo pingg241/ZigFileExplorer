@@ -11,16 +11,17 @@ const win32 = @import("../platform/win/win32.zig");
 const recycle = @import("../platform/win/recycle.zig");
 const recyclebin = @import("../platform/win/recyclebin.zig");
 const App = @import("App.zig");
+pub const Identity = @import("../platform/win/fileidentity.zig").Identity;
 
 const Allocator = std.mem.Allocator;
 const max_depth = 100;
 
 pub const Op = union(enum) {
     /// 完整路径，一一对应（批量重命名时有多个）
-    rename: struct { from: [][]u16, to: [][]u16 },
+    rename: struct { from: [][]u16, to: [][]u16, ids: []?Identity },
     new_folder: struct { dir: []u16, name: []u16 },
-    move: struct { src_dir: []u16, dst_dir: []u16, names: [][]u16 },
-    copy: struct { dst_dir: []u16, names: [][]u16 },
+    move: struct { src_dir: []u16, dst_dir: []u16, names: [][]u16, ids: []?Identity },
+    copy: struct { dst_dir: []u16, names: [][]u16, ids: []?Identity },
     recycle: []recycle.Entry,
     /// 自己删到回收站的条目（撤销就是把 `$R` 改名回原处）
     bin: []recyclebin.Item,
@@ -30,6 +31,7 @@ pub const Op = union(enum) {
             .rename => |r| {
                 freeNames(gpa, r.from);
                 freeNames(gpa, r.to);
+                gpa.free(r.ids);
             },
             .new_folder => |n| {
                 gpa.free(n.dir);
@@ -39,10 +41,12 @@ pub const Op = union(enum) {
                 gpa.free(m.src_dir);
                 gpa.free(m.dst_dir);
                 freeNames(gpa, m.names);
+                gpa.free(m.ids);
             },
             .copy => |c| {
                 gpa.free(c.dst_dir);
                 freeNames(gpa, c.names);
+                gpa.free(c.ids);
             },
             .recycle => |e| recycle.freeEntries(gpa, e),
             .bin => |items| {
@@ -82,29 +86,104 @@ pub fn dupeNames(gpa: Allocator, names: []const []const u16) ![][]u16 {
     return out;
 }
 
+const Slot = struct {
+    active: bool = true,
+    id: ?Identity,
+};
+
+/// 部分撤销/重做时两边共享路径，分别记下仍可操作的项目。
+const Shared = struct {
+    op: Op,
+    refs: usize = 1,
+    parent: ?Identity = null,
+};
+
+const Record = struct {
+    data: *Shared,
+    slots: []Slot,
+
+    fn create(gpa: Allocator, op: Op) !Record {
+        const n = switch (op) {
+            .rename => |r| r.to.len,
+            .new_folder => 1,
+            .move => |m| m.names.len,
+            .copy => |c| c.names.len,
+            .recycle => |entries| entries.len,
+            .bin => |items| items.len,
+        };
+        const data = try gpa.create(Shared);
+        errdefer gpa.destroy(data);
+        const slots = try gpa.alloc(Slot, n);
+        data.* = .{ .op = op };
+        for (slots, 0..) |*slot, i| {
+            slot.* = .{ .id = switch (op) {
+                .rename => |r| r.ids[i],
+                .new_folder => |d| childIdentity(d.dir, d.name),
+                .move => |m| m.ids[i],
+                .copy => |c| c.ids[i],
+                .recycle => |entries| entries[i].identity,
+                .bin => |items| items[i].identity,
+            } };
+        }
+        switch (data.op) {
+            .rename => |*r| {
+                gpa.free(r.ids);
+                r.ids = &.{};
+            },
+            .copy => |*c| {
+                gpa.free(c.ids);
+                c.ids = &.{};
+            },
+            .move => |*m| {
+                gpa.free(m.ids);
+                m.ids = &.{};
+            },
+            else => {},
+        }
+        if (op == .new_folder) data.parent = Identity.at(op.new_folder.dir);
+        return .{ .data = data, .slots = slots };
+    }
+
+    fn deinit(r: Record, gpa: Allocator) void {
+        gpa.free(r.slots);
+        r.data.refs -= 1;
+        if (r.data.refs == 0) {
+            r.data.op.deinit(gpa);
+            gpa.destroy(r.data);
+        }
+    }
+};
+
 pub const Stack = struct {
-    undo: std.ArrayList(Op) = .empty,
-    redo: std.ArrayList(Op) = .empty,
+    undo: std.ArrayList(Record) = .empty,
+    redo: std.ArrayList(Record) = .empty,
+    busy: bool = false,
+    revision: u64 = 0,
 
     pub fn deinit(s: *Stack, gpa: Allocator) void {
-        for (s.undo.items) |*op| op.deinit(gpa);
-        for (s.redo.items) |*op| op.deinit(gpa);
+        for (s.undo.items) |r| r.deinit(gpa);
+        for (s.redo.items) |r| r.deinit(gpa);
         s.undo.deinit(gpa);
         s.redo.deinit(gpa);
     }
 
-    /// 记一次刚做完的操作（拿走 `op` 的内存；失败时释放）。
     pub fn push(s: *Stack, gpa: Allocator, op: Op) void {
-        var o = op;
-        for (s.redo.items) |*r| r.deinit(gpa);
+        s.revision +%= 1;
+        for (s.redo.items) |r| r.deinit(gpa);
         s.redo.clearRetainingCapacity();
-        if (s.undo.items.len >= max_depth) {
-            var oldest = s.undo.orderedRemove(0);
-            oldest.deinit(gpa);
-        }
-        s.undo.append(gpa, o) catch o.deinit(gpa);
+        pushRecord(&s.undo, gpa, op);
     }
 };
+
+fn pushRecord(list: *std.ArrayList(Record), gpa: Allocator, op: Op) void {
+    const r = Record.create(gpa, op) catch {
+        var abandoned = op;
+        abandoned.deinit(gpa);
+        return;
+    };
+    if (list.items.len >= max_depth) list.orderedRemove(0).deinit(gpa);
+    list.append(gpa, r) catch r.deinit(gpa);
+}
 
 // ---------------------------------------------------------------- 执行
 
@@ -114,185 +193,245 @@ fn joinZ(buf: *[core.path.max_len + 1]u16, dir: []const u16, name: []const u16) 
     return buf[0..p.len :0];
 }
 
-fn baseName(p: []const u16) []const u16 {
-    return p[(if (std.mem.lastIndexOfScalar(u16, p, '\\')) |i| i + 1 else 0)..];
+pub fn childIdentity(dir: []const u16, name: []const u16) ?Identity {
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    return Identity.at(joinZ(&buf, dir, name) orelse return null);
 }
 
-/// `from[i]` 改名成 `to[i]`（完整路径），返回成功的个数。
-fn renameAll(gpa: Allocator, from: []const []u16, to: []const []u16) usize {
-    const a = gpa.create([core.path.max_len + 1]u16) catch return 0;
-    defer gpa.destroy(a);
-    const b = gpa.create([core.path.max_len + 1]u16) catch return 0;
-    defer gpa.destroy(b);
-    var ok: usize = 0;
-    for (from, to) |f, t| {
-        if (f.len > core.path.max_len or t.len > core.path.max_len) continue;
-        @memcpy(a[0..f.len], f);
-        a[f.len] = 0;
-        @memcpy(b[0..t.len], t);
-        b[t.len] = 0;
-        if (win32.MoveFileExW(a[0..f.len :0], b[0..t.len :0], 0).toBool()) ok += 1;
-    }
-    return ok;
+fn pathZ(buf: *[core.path.max_len + 1]u16, path: []const u16) ?[:0]u16 {
+    if (path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return buf[0..path.len :0];
 }
 
-fn moveNames(gpa: Allocator, from_dir: []const u16, to_dir: []const u16, names: []const []u16) usize {
-    const a = gpa.create([core.path.max_len + 1]u16) catch return 0;
-    defer gpa.destroy(a);
-    const b = gpa.create([core.path.max_len + 1]u16) catch return 0;
-    defer gpa.destroy(b);
-    var ok: usize = 0;
-    for (names) |n| {
-        const pa = joinZ(a, from_dir, n) orelse continue;
-        const pb = joinZ(b, to_dir, n) orelse continue;
-        // 不带 REPLACE_EXISTING：原处又有了同名的东西就不动它
-        if (win32.MoveFileExW(pa, pb, 0).toBool()) ok += 1;
+const Change = enum { changed, retry, stale };
+const Direction = enum { undo, redo };
+
+fn renameChecked(from: [:0]const u16, to: [:0]const u16, id: ?Identity) Change {
+    if (!Identity.matches(id, from)) return .stale;
+    // 不允许覆盖；路径身份检查不等于原子改名。
+    return if (win32.MoveFileExW(from, to, 0).toBool()) .changed else .retry;
+}
+
+fn changeOne(r: Record, i: usize, dir: Direction, next: *Slot) Change {
+    var a: [core.path.max_len + 1]u16 = undefined;
+    var b: [core.path.max_len + 1]u16 = undefined;
+    const id = r.slots[i].id;
+    return switch (r.data.op) {
+        .rename => |p| renameChecked(
+            pathZ(&a, if (dir == .undo) p.to[i] else p.from[i]) orelse return .retry,
+            pathZ(&b, if (dir == .undo) p.from[i] else p.to[i]) orelse return .retry,
+            id,
+        ),
+        .move => |m| renameChecked(
+            joinZ(&a, if (dir == .undo) m.dst_dir else m.src_dir, m.names[i]) orelse return .retry,
+            joinZ(&b, if (dir == .undo) m.src_dir else m.dst_dir, m.names[i]) orelse return .retry,
+            id,
+        ),
+        .new_folder => |d| blk: {
+            const p = joinZ(&a, d.dir, d.name) orelse return .retry;
+            if (!Identity.matches(r.data.parent, d.dir)) return .stale;
+            if (dir == .undo) {
+                if (!Identity.matches(id, p)) return .stale;
+                break :blk if (win32.RemoveDirectoryW(p).toBool()) .changed else .retry;
+            }
+            if (!win32.CreateDirectoryW(p, null).toBool()) return .retry;
+            next.id = Identity.at(p);
+            break :blk .changed;
+        },
+        .recycle => |entries| blk: {
+            const e = entries[i];
+            if (id == null) return .stale;
+            break :blk switch (recycle.restoreChecked(e)) {
+                .restored => .changed,
+                .stale => .stale,
+                .blocked => .retry,
+            };
+        },
+        .bin => |items| blk: {
+            const item = items[i];
+            if (!Identity.matches(id, item.r_path)) return .stale;
+            break :blk if (recyclebin.restore(items[i .. i + 1]).restored == 1) .changed else .retry;
+        },
+        .copy => unreachable,
+    };
+}
+
+const Outcome = struct {
+    changed: usize = 0,
+    stale: usize = 0,
+    retry: usize = 0,
+    aborted: bool = false,
+    first_changed: ?usize = null,
+
+    fn markChanged(result: *Outcome, i: usize) void {
+        if (result.first_changed == null) result.first_changed = i;
+        result.changed += 1;
     }
-    return ok;
+};
+
+fn applyDelete(self: *App, r: Record, opposite: *std.ArrayList(Record)) !Outcome {
+    const gpa = self.gpa;
+    const paths = try gpa.alloc([:0]const u16, r.slots.len);
+    defer gpa.free(paths);
+    const indices = try gpa.alloc(usize, r.slots.len);
+    defer gpa.free(indices);
+    const expected = try gpa.alloc(Identity, r.slots.len);
+    defer gpa.free(expected);
+    const completed = try gpa.alloc(bool, r.slots.len);
+    defer gpa.free(completed);
+    var n: usize = 0;
+    defer for (paths[0..n]) |p| gpa.free(p);
+
+    var result: Outcome = .{};
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    for (r.slots, 0..) |slot, i| {
+        if (!slot.active) continue;
+        const op = r.data.op;
+        const path: []const u16 = switch (op) {
+            .copy => |c| joinZ(&buf, c.dst_dir, c.names[i]) orelse {
+                result.retry += 1;
+                continue;
+            },
+            .bin => |items| items[i].original,
+            .recycle => |entries| entries[i].original,
+            else => unreachable,
+        };
+        if (!Identity.matches(slot.id, path)) {
+            r.slots[i].active = false;
+            result.stale += 1;
+            continue;
+        }
+        paths[n] = gpa.dupeSentinel(u16, path, 0) catch {
+            result.retry += 1;
+            continue;
+        };
+        expected[n] = slot.id.?;
+        indices[n] = i;
+        n += 1;
+    }
+
+    if (n == 0) return result;
+    // 本地删除的重做继续走本地回收站，保住随后撤销所需的 $R 路径和身份。
+    // 如果本地回收站现在不可用，不降级为可能无法记录撤销的删除，保留未完成项。
+    var local: std.ArrayList(recyclebin.Item) = .empty;
+    defer recyclebin.freeItems(gpa, &local);
+    var fallback: std.ArrayList(usize) = .empty;
+    defer fallback.deinit(gpa);
+    const sr = if (r.data.op == .bin) blk: {
+        _ = recyclebin.moveToBinChecked(gpa, paths[0..n], expected[0..n], completed[0..n], &local, &fallback) catch null;
+        if (local.items.len > 0) {
+            if (local.toOwnedSlice(gpa)) |entries| {
+                pushRecord(opposite, gpa, .{ .bin = entries });
+            } else |_| {}
+        }
+        break :blk null;
+    } else recycle.recycleChecked(gpa, self.hwnd, paths[0..n], expected[0..n], completed[0..n]) catch null;
+    for (completed[0..n], indices[0..n]) |done, i| {
+        if (done) {
+            r.slots[i].active = false;
+            result.markChanged(i);
+        } else result.retry += 1;
+    }
+    if (sr) |s| {
+        result.aborted = s.aborted;
+        if (r.data.op != .copy and s.entries.len > 0) {
+            pushRecord(opposite, gpa, .{ .recycle = s.entries });
+        } else recycle.freeEntries(gpa, s.entries);
+    }
+    return result;
 }
 
 pub fn undo(self: *App) void {
-    self.endRename(true);
-    var op = self.undo.undo.pop() orelse return self.setNotice("没有可以撤销的操作", .{}, false);
-    const gpa = self.gpa;
-    const what = op.label();
-    var buf: [core.path.max_len + 1]u16 = undefined;
-    var keep_for_redo = false;
-    var focus_dir: ?[]const u16 = null;
-    var select: ?[]const u16 = null;
-    switch (op) {
-        .rename => |r| {
-            const ok = renameAll(gpa, r.to, r.from);
-            if (ok == 0) return fail(self, &op, what);
-            keep_for_redo = ok == r.from.len;
-            focus_dir = core.path.parent(r.from[0]);
-            select = baseName(r.from[0]);
-        },
-        .new_folder => |n| {
-            const p = joinZ(&buf, n.dir, n.name) orelse return fail(self, &op, what);
-            // 只删空文件夹：里面已经放了东西就不撤销（资源管理器会问，这里保守一点）
-            if (!win32.RemoveDirectoryW(p).toBool()) {
-                op.deinit(gpa);
-                return self.setNotice("没有撤销新建文件夹：文件夹不是空的或已被占用", .{}, true);
-            }
-            keep_for_redo = true;
-            focus_dir = n.dir;
-        },
-        .move => |m| {
-            const ok = moveNames(gpa, m.dst_dir, m.src_dir, m.names);
-            if (ok == 0) return fail(self, &op, what);
-            keep_for_redo = ok == m.names.len;
-            focus_dir = m.src_dir;
-            if (m.names.len > 0) select = m.names[0];
-        },
-        .copy => |c| {
-            var paths: std.ArrayList([:0]const u16) = .empty;
-            defer {
-                for (paths.items) |p| gpa.free(p);
-                paths.deinit(gpa);
-            }
-            for (c.names) |n| {
-                const p = joinZ(&buf, c.dst_dir, n) orelse continue;
-                if (win32.GetFileAttributesW(p) == win32.INVALID_FILE_ATTRIBUTES) continue;
-                const d = gpa.dupeSentinel(u16, p, 0) catch continue;
-                paths.append(gpa, d) catch gpa.free(d);
-            }
-            if (paths.items.len > 0) {
-                const res = recycle.recycle(gpa, self.hwnd, paths.items, false) catch return fail(self, &op, what);
-                recycle.freeEntries(gpa, res.entries);
-            }
-            focus_dir = c.dst_dir;
-        },
-        .recycle => |entries| {
-            const ok = recycle.restore(self.hwnd, entries);
-            if (ok == 0) return fail(self, &op, what);
-            keep_for_redo = ok == entries.len;
-            if (entries.len > 0) focus_dir = core.path.parent(entries[0].original);
-        },
-        .bin => |items| {
-            const r = recyclebin.restore(items);
-            if (r.restored == 0) return fail(self, &op, what);
-            keep_for_redo = r.restored == items.len;
-            if (items.len > 0) focus_dir = core.path.parent(items[0].original);
-        },
-    }
-    self.setNotice("已撤销{s}", .{what}, false);
-    refreshIf(self, focus_dir, select);
-    if (keep_for_redo) {
-        self.undo.redo.append(gpa, op) catch op.deinit(gpa);
-    } else op.deinit(gpa);
+    runHistory(self, .undo);
 }
 
 pub fn redo(self: *App) void {
-    self.endRename(true);
-    var op = self.undo.redo.pop() orelse return self.setNotice("没有可以重做的操作", .{}, false);
-    const gpa = self.gpa;
-    const what = op.label();
-    var buf: [core.path.max_len + 1]u16 = undefined;
-    var focus_dir: ?[]const u16 = null;
-    var select: ?[]const u16 = null;
-    switch (op) {
-        .rename => |r| {
-            if (renameAll(gpa, r.from, r.to) != r.from.len) return fail(self, &op, what);
-            focus_dir = core.path.parent(r.to[0]);
-            select = baseName(r.to[0]);
-        },
-        .new_folder => |n| {
-            const p = joinZ(&buf, n.dir, n.name) orelse return fail(self, &op, what);
-            if (!win32.CreateDirectoryW(p, null).toBool()) return fail(self, &op, what);
-            focus_dir = n.dir;
-            select = n.name;
-        },
-        .move => |m| {
-            if (moveNames(gpa, m.src_dir, m.dst_dir, m.names) != m.names.len) return fail(self, &op, what);
-            focus_dir = m.dst_dir;
-            if (m.names.len > 0) select = m.names[0];
-        },
-        .copy => return fail(self, &op, what), // 不会进重做栈
-        .bin => |items| return redoBin(self, &op, items),
-        .recycle => |entries| {
-            // 再删一次：回收站里的旧条目已经还原，换成这次的新条目
-            const paths = gpa.alloc([:0]const u16, entries.len) catch return fail(self, &op, what);
-            defer gpa.free(paths);
-            for (entries, paths) |e, *p| p.* = e.original;
-            const res = recycle.recycle(gpa, self.hwnd, paths, false) catch return fail(self, &op, what);
-            if (entries.len > 0) focus_dir = core.path.parent(entries[0].original);
-            self.setNotice("已重做{s}", .{what}, false);
-            refreshIf(self, focus_dir, null);
-            op.deinit(gpa);
-            if (res.entries.len > 0) {
-                self.undo.undo.append(gpa, .{ .recycle = res.entries }) catch recycle.freeEntries(gpa, res.entries);
-            } else gpa.free(res.entries);
-            return;
-        },
-    }
-    self.setNotice("已重做{s}", .{what}, false);
-    refreshIf(self, focus_dir, select);
-    self.undo.undo.append(gpa, op) catch op.deinit(gpa);
+    runHistory(self, .redo);
 }
 
-/// 重做“自己删到回收站”：按原路径再删一次（换成新的 `$R`），删不了的交给 Shell。
-fn redoBin(self: *App, op: *Op, items: []recyclebin.Item) void {
+fn runHistory(self: *App, dir: Direction) void {
+    // IFileOperation 的模态界面会泵消息；不允许历史操作重入。
+    if (self.undo.busy) return;
+    self.undo.busy = true;
+    defer self.undo.busy = false;
+    self.endRename(true);
+    const revision = self.undo.revision;
     const gpa = self.gpa;
-    defer op.deinit(gpa);
-    const paths = gpa.alloc([:0]const u16, items.len) catch return;
-    defer gpa.free(paths);
-    const bufs = gpa.alloc(u16, total: {
-        var t: usize = 0;
-        for (items) |it| t += it.original.len + 1;
-        break :total t;
-    }) catch return;
-    defer gpa.free(bufs);
-    var at: usize = 0;
-    for (items, paths) |it, *p| {
-        @memcpy(bufs[at..][0..it.original.len], it.original);
-        bufs[at + it.original.len] = 0;
-        p.* = bufs[at .. at + it.original.len :0];
-        at += it.original.len + 1;
+    const which: []const u8 = if (dir == .undo) "撤销" else "重做";
+    const list = if (dir == .undo) &self.undo.undo else &self.undo.redo;
+    const opposite = if (dir == .undo) &self.undo.redo else &self.undo.undo;
+    const r = list.pop() orelse return self.setNotice("没有可以{s}的操作", .{which}, false);
+    const op = r.data.op;
+    const what = op.label();
+
+    var result: Outcome = .{};
+    if (op == .copy or (dir == .redo and (op == .recycle or op == .bin))) {
+        result = applyDelete(self, r, opposite) catch {
+            list.append(gpa, r) catch r.deinit(gpa);
+            return self.setNotice("无法{s}{s}：没有足够内存", .{ which, what }, true);
+        };
+    } else {
+        const next = gpa.dupe(Slot, r.slots) catch {
+            list.append(gpa, r) catch r.deinit(gpa);
+            return self.setNotice("无法{s}{s}：没有足够内存", .{ which, what }, true);
+        };
+        for (r.slots, next, 0..) |*slot, *new, i| {
+            new.active = false;
+            if (!slot.active) continue;
+            switch (changeOne(r, i, dir, new)) {
+                .changed => {
+                    slot.active = false;
+                    new.active = true;
+                    result.markChanged(i);
+                },
+                .retry => result.retry += 1,
+                .stale => {
+                    slot.active = false;
+                    result.stale += 1;
+                },
+            }
+        }
+        if (result.changed > 0 and (dir != .undo or revision == self.undo.revision)) {
+            r.data.refs += 1;
+            const other: Record = .{ .data = r.data, .slots = next };
+            opposite.append(gpa, other) catch other.deinit(gpa);
+        } else gpa.free(next);
     }
-    _ = pushRecycled(self, paths, false, .redo) catch |e| return self.report(e);
-    self.setNotice("已重做删除", .{}, false);
-    if (items.len > 0) refreshIf(self, core.path.parent(items[0].original), null);
+
+    if (result.first_changed) |i| {
+        const focus_dir: ?[]const u16 = switch (op) {
+            .rename => |p| core.path.parent(if (dir == .undo) p.from[i] else p.to[i]),
+            .new_folder => |d| d.dir,
+            .move => |m| if (dir == .undo) m.src_dir else m.dst_dir,
+            .copy => |c| c.dst_dir,
+            .recycle => |e| core.path.parent(e[i].original),
+            .bin => |items| core.path.parent(items[i].original),
+        };
+        const select: ?[]const u16 = switch (op) {
+            .rename => |p| baseName(if (dir == .undo) p.from[i] else p.to[i]),
+            .new_folder => |d| if (dir == .redo) d.name else null,
+            .move => |m| m.names[i],
+            else => null,
+        };
+        refreshIf(self, focus_dir, select);
+    }
+    if (result.retry > 0 or result.stale > 0 or result.aborted) {
+        self.setNotice("{s}{s}：已处理 {d} 项；身份已变或无法核对 {d} 项；未完成 {d} 项{s}", .{
+            which, what, result.changed, result.stale, result.retry,
+            if (result.aborted) "（已取消）" else "",
+        }, true);
+    } else if (result.changed > 0) {
+        self.setNotice("已{s}{s}", .{ which, what }, false);
+    }
+    if (result.retry > 0 and (dir != .redo or revision == self.undo.revision)) {
+        list.append(gpa, r) catch r.deinit(gpa);
+    } else r.deinit(gpa);
+}
+
+fn baseName(p: []const u16) []const u16 {
+    return p[(if (std.mem.lastIndexOfScalar(u16, p, '\\')) |i| i + 1 else 0)..];
 }
 
 pub const Why = enum { new, redo };
@@ -301,10 +440,7 @@ pub const Why = enum { new, redo };
 fn record(self: *App, op: Op, why: Why) void {
     switch (why) {
         .new => self.undo.push(self.gpa, op),
-        .redo => {
-            var o = op;
-            self.undo.undo.append(self.gpa, o) catch o.deinit(self.gpa);
-        },
+        .redo => pushRecord(&self.undo.undo, self.gpa, op),
     }
 }
 
@@ -333,11 +469,6 @@ pub fn pushRecycled(self: *App, paths: []const [:0]const u16, confirm: bool, why
         record(self, .{ .recycle = sr.entries }, why);
     } else gpa.free(sr.entries);
     return res.reason;
-}
-
-fn fail(self: *App, op: *Op, what: []const u8) void {
-    op.deinit(self.gpa);
-    self.setNotice("无法撤销/重做{s}：文件可能已被移动、改名或占用", .{what}, true);
 }
 
 /// 操作的文件夹就是当前文件夹时刷新（并选中涉及的条目）；文件夹监视也会刷新，这里只是更快、能选中。

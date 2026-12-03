@@ -50,6 +50,14 @@ pub fn scan(
     buf: *align(8) [buffer_size]u8,
     cancel: Cancel,
 ) Error!void {
+    return scanImpl(gpa, nt_path, list, buf, cancel, null);
+}
+
+pub fn scanDirectories(gpa: std.mem.Allocator, nt_path: []const u16, list: *entries.List, buf: *align(8) [buffer_size]u8, cancel: Cancel, filter: dirinfo.DirectoryFilter) Error!void {
+    return scanImpl(gpa, nt_path, list, buf, cancel, filter);
+}
+
+fn scanImpl(gpa: std.mem.Allocator, nt_path: []const u16, list: *entries.List, buf: *align(8) [buffer_size]u8, cancel: Cancel, filter: ?dirinfo.DirectoryFilter) Error!void {
     if (nt_path.len * 2 > std.math.maxInt(u16)) return error.NameTooLong;
 
     var handle: windows.HANDLE = undefined;
@@ -107,6 +115,7 @@ pub fn scan(
         }
         // 文档：成功但 Information == 0 表示缓冲区连一个条目都放不下；64 KiB 不会发生，当作结束处理。
         if (iosb.Information == 0) return;
-        try dirinfo.appendAll(list, gpa, buf[0..iosb.Information]);
+        const batch = buf[0..iosb.Information];
+        if (filter) |f| try dirinfo.appendDirectories(list, gpa, batch, f) else try dirinfo.appendAll(list, gpa, batch);
     }
 }

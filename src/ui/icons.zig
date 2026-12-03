@@ -36,12 +36,22 @@ pub const Kind = enum(u8) {
     folder = 'f',
     /// 驱动器：id 是 “C:”
     drive = 'v',
-    /// Shell 解析名（例如“此电脑”的 ::{CLSID}），原样交给 SHGetFileInfo
+    /// Shell 解析名（例如“此电脑”的 ::{CLSID}），先解析成绝对 PIDL
     shell = 's',
     /// 缩略图（IShellItemImageFactory，只要缩略图、不要图标）：id 是文件名，dir 是所在文件夹
     thumb = 't',
     /// 第三方覆盖图标（platform/win/overlays.zig）：id 是文件名，dir 是所在文件夹；没有覆盖图就是“取不到”
     overlay = 'o',
+};
+
+pub const namespace = struct {
+    const L = std.unicode.utf8ToUtf16LeStringLiteral;
+    pub const this_pc = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+    pub const recycle_bin = L("::{645FF040-5081-101B-9F08-00AA002F954E}");
+    pub const network = L("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}");
+    pub const home = L("::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}");
+    pub const gallery = L("::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}");
+    pub const libraries = L("::{031E4825-7B94-4DC3-B131-E946B44C8DD5}");
 };
 
 pub const Ask = struct {
@@ -50,6 +60,8 @@ pub const Ask = struct {
     dir: []const u16 = &.{},
     /// 只对 .file 有意义：文件属性（取不到时用来推断）
     attrs: u32 = 0,
+    /// 较旧系统没有某些 Shell 节点时使用的真实路径。
+    fallback_path: []const u16 = &.{},
     /// 叠上快捷方式箭头（系统图像列表里的覆盖图，SHGetIconOverlayIndex(NULL, IDO_SHGIOI_LINK)）
     link: bool = false,
     /// 真实的文件 / 文件夹（所在文件夹 + 名字），用来问第三方覆盖图标；空 = 不问
@@ -60,6 +72,8 @@ pub const Ask = struct {
 /// 序号表或像素表超过这个数就整体清空重来（每个像素图 16×16 时 1 KiB，32×32 时 4 KiB）。
 const max_images = 4096;
 const max_file_keys = 8192;
+/// 慢的 Shell 扩展可能阻塞工作线程；滚动时不让排队的路径无限累积。
+const max_pending = 256;
 /// 缩略图像素的总预算：超过就丢掉全部缩略图，用到时再取（256 px 的缩略图每张 256 KiB）
 const max_thumb_bytes = 192 * 1024 * 1024;
 /// 缩略图没有系统图像列表序号：从这里开始编号，和图标序号分开
@@ -77,11 +91,23 @@ pub const Request = struct {
     path: [:0]u16,
     attrs: u32,
     use_attrs: bool,
+    namespace: bool = false,
+    fallback_path: ?[:0]u16 = null,
     px: u32,
     thumb: bool = false,
     ext_hash: u64 = 0,
     link: bool = false,
     overlay: bool = false,
+
+    fn freePaths(r: Request, gpa: std.mem.Allocator) void {
+        gpa.free(r.path);
+        if (r.fallback_path) |p| gpa.free(p);
+    }
+
+    fn discard(r: Request, gpa: std.mem.Allocator) void {
+        r.freePaths(gpa);
+        gpa.free(r.key);
+    }
 };
 
 pub const Image = struct {
@@ -167,8 +193,8 @@ pub const Cache = struct {
             // 工作线程可能正卡在一个慢的网络路径上：不等它，让它自己收尾并释放 Shared。
             win32.AcquireSRWLockExclusive(&sh.lock);
             sh.quit = true;
-            win32.ReleaseSRWLockExclusive(&sh.lock);
             win32.WakeAllConditionVariable(&sh.cv);
+            win32.ReleaseSRWLockExclusive(&sh.lock);
             c.shared = null;
         }
         c.clear();
@@ -191,6 +217,15 @@ pub const Cache = struct {
         c.file_keys = 0;
         c.thumb_bytes = 0;
         c.gen +%= 1;
+        if (c.shared) |sh| {
+            // 只让已开始的旧请求完成；结果仍由 collect 按代丢弃。
+            win32.AcquireSRWLockExclusive(&sh.lock);
+            var stale = sh.queue;
+            sh.queue = .empty;
+            win32.ReleaseSRWLockExclusive(&sh.lock);
+            for (stale.items) |r| r.discard(c.gpa);
+            stale.deinit(c.gpa);
+        }
     }
 
     /// DPI 变了：图标尺寸跟着变，全部重取。
@@ -273,6 +308,10 @@ pub const Cache = struct {
             try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(&[_]u16{0}));
         }
         try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(ask.id));
+        if (ask.kind == .shell and ask.fallback_path.len != 0) {
+            try c.scratch.appendSlice(c.gpa, &.{ 0, 0 });
+            try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(ask.fallback_path));
+        }
         // 带箭头的和不带的分开缓存（UTF-16 内容里不会出现 0xFFFF）
         if (ask.link) try c.scratch.appendSlice(c.gpa, &.{ 0xFF, 0xFF });
         return c.scratch.items;
@@ -280,6 +319,12 @@ pub const Cache = struct {
 
     fn request(c: *Cache, ask: Ask, key: []const u8) void {
         const sh = c.shared orelse return;
+        // 只有 UI 线程入队；解锁后工作线程只会减少队列长度。
+        win32.AcquireSRWLockExclusive(&sh.lock);
+        const full = sh.queue.items.len >= max_pending;
+        win32.ReleaseSRWLockExclusive(&sh.lock);
+        // 不缓存这个 miss；完成消息触发下一次重画时再试。
+        if (full) return;
         const per_file = ask.kind == .file or ask.kind == .thumb or ask.kind == .overlay;
         if (per_file and c.file_keys >= max_file_keys) c.dropFileKeys();
         // 先把要分配的都分配好，失败时什么都不留下
@@ -300,6 +345,10 @@ pub const Cache = struct {
             return;
         };
         if (per_file) c.file_keys += 1;
+        const fallback = if (ask.kind == .shell and ask.fallback_path.len != 0)
+            c.gpa.dupeSentinel(u16, ask.fallback_path, 0) catch null
+        else
+            null;
         const req: Request = .{
             .gen = c.gen,
             .key = req_key,
@@ -311,6 +360,8 @@ pub const Cache = struct {
                 .drive, .shell, .thumb, .overlay => 0,
             },
             .use_attrs = ask.kind == .ext or ask.kind == .folder,
+            .namespace = ask.kind == .shell,
+            .fallback_path = fallback,
             .px = c.px,
             .thumb = ask.kind == .thumb,
             .ext_hash = if (ask.kind == .thumb) extHash(ask.id) else 0,
@@ -323,8 +374,7 @@ pub const Cache = struct {
         if (ok) {
             win32.WakeConditionVariable(&sh.cv);
         } else {
-            c.gpa.free(req_key);
-            c.gpa.free(path);
+            req.discard(c.gpa);
             c.keys.getPtr(key).?.* = .failed;
         }
     }
@@ -405,6 +455,7 @@ pub const Cache = struct {
                     // 极少见：清空后这批结果作废，下一帧重新排队
                     c.gpa.free(img.pixels);
                     c.clear();
+                    any = true;
                     continue;
                 }
                 const gop = c.images.getOrPut(c.gpa, r.index) catch {
@@ -648,7 +699,7 @@ pub const Worker = struct {
     }
 
     pub fn handle(w: *Worker, req: Request) Result {
-        defer w.gpa.free(req.path);
+        defer req.freePaths(w.gpa);
         if (req.thumb) return w.thumb(req);
         if (req.overlay) return w.thirdPartyOverlay(req);
         var res: Result = .{ .gen = req.gen, .key = req.key, .index = -1, .image = null };
@@ -660,7 +711,13 @@ pub const Worker = struct {
         var info: win32.SHFILEINFOW = .{};
         var flags: u32 = win32.SHGFI_SYSICONINDEX | win32.SHGFI_SMALLICON;
         if (req.use_attrs) flags |= win32.SHGFI_USEFILEATTRIBUTES;
-        if (win32.SHGetFileInfoW(req.path.ptr, req.attrs, &info, @sizeOf(win32.SHFILEINFOW), flags) == 0) return res;
+        if (req.namespace) {
+            // 非文件系统对象必须传绝对 PIDL；把 ::{CLSID} 当文件路径会得到错误的图标或失败。
+            if (!namespaceIcon(req.path.ptr, &info, flags)) {
+                const fallback = req.fallback_path orelse return res;
+                if (win32.SHGetFileInfoW(fallback.ptr, 0, &info, @sizeOf(win32.SHFILEINFOW), flags) == 0) return res;
+            }
+        } else if (win32.SHGetFileInfoW(req.path.ptr, req.attrs, &info, @sizeOf(win32.SHFILEINFOW), flags) == 0) return res;
         if (info.iIcon < 0 or info.iIcon >= 1 << 24) return res;
         // 带箭头的图：序号的高位放覆盖序号（1…15），和不带箭头的同一图标分开
         const ov: i32 = if (req.link) w.linkOverlay() else 0;
@@ -677,6 +734,59 @@ pub const Worker = struct {
         return res;
     }
 };
+
+fn namespaceIcon(name: [*:0]const u16, info: *win32.SHFILEINFOW, flags: u32) bool {
+    const SHGFI_PIDL: u32 = 0x8;
+    var pidl: ?*shell.ITEMIDLIST = null;
+    const hr = shell.SHParseDisplayName(name, null, &pidl, 0, null);
+    defer win32.CoTaskMemFree(pidl);
+    if (hr < 0) return false;
+    const item = pidl orelse return false;
+    // SHGFI_PIDL 改变第一个参数的含义；Shell 不会把它作为字符串读取。
+    const param: [*:0]const u16 = @ptrFromInt(@intFromPtr(item));
+    return win32.SHGetFileInfoW(param, 0, info, @sizeOf(win32.SHFILEINFOW), flags | SHGFI_PIDL) != 0;
+}
+
+test "Shell namespace resolves This PC and Recycle Bin icons" {
+    const co = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
+    try std.testing.expect(co >= 0);
+    defer win32.CoUninitialize();
+    const L = std.unicode.utf8ToUtf16LeStringLiteral;
+    const flags = win32.SHGFI_SYSICONINDEX | win32.SHGFI_SMALLICON;
+    var pc: win32.SHFILEINFOW = .{};
+    var bin: win32.SHFILEINFOW = .{};
+    try std.testing.expect(namespaceIcon(L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), &pc, flags));
+    try std.testing.expect(namespaceIcon(L("::{645FF040-5081-101B-9F08-00AA002F954E}"), &bin, flags));
+    try std.testing.expect(pc.iIcon >= 0 and bin.iIcon >= 0 and pc.iIcon != bin.iIcon);
+}
+
+test "icon request queue is bounded and resets with the cache generation" {
+    const gpa = std.testing.allocator;
+    var sh: Shared = .{ .gpa = gpa, .hwnd = @ptrFromInt(1) };
+    var cache: Cache = .{ .gpa = gpa, .shared = &sh };
+    defer {
+        cache.clear();
+        cache.shared = null;
+        cache.deinit();
+    }
+    for (0..max_pending + 1) |i| {
+        const id = [1]u16{@intCast(i + 1)};
+        const ask: Ask = .{ .kind = .ext, .id = &id };
+        cache.request(ask, try cache.makeKey(ask));
+    }
+    try std.testing.expectEqual(@as(usize, max_pending), sh.queue.items.len);
+    try std.testing.expectEqual(@as(u32, max_pending), cache.keys.count());
+    const generation = cache.gen;
+    cache.setSize(32, 1);
+    try std.testing.expectEqual(generation + 1, cache.gen);
+    try std.testing.expectEqual(@as(usize, 0), sh.queue.items.len);
+    try std.testing.expectEqual(@as(u32, 0), cache.keys.count());
+
+    const ask: Ask = .{ .kind = .folder };
+    cache.request(ask, try cache.makeKey(ask));
+    try std.testing.expectEqual(@as(usize, 1), sh.queue.items.len);
+    try std.testing.expectEqual(cache.gen, sh.queue.items[0].gen);
+}
 
 fn work(sh: *Shared) void {
     // SHGetFileInfo 需要 COM；图标处理程序很多只支持单线程套间
@@ -714,10 +824,7 @@ fn work(sh: *Shared) void {
     }
 
     // UI 已经关闭：释放剩下的一切
-    for (sh.queue.items) |r| {
-        sh.gpa.free(r.key);
-        sh.gpa.free(r.path);
-    }
+    for (sh.queue.items) |r| r.discard(sh.gpa);
     sh.queue.deinit(sh.gpa);
     for (sh.done.items) |r| {
         sh.gpa.free(r.key);

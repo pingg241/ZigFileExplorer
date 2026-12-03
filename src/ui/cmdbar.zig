@@ -118,7 +118,7 @@ pub fn hitTest(self: *const App, x: f32, y: f32) ?Item {
 pub fn enabled(self: *const App, i: Item) bool {
     return switch (i) {
         .cut, .copy, .delete, .rename => self.selected.count() > 0,
-        .paste => win32.IsClipboardFormatAvailable(win32.CF_HDROP).toBool(),
+        .paste => bgmenu.clipboardHasFiles(),
         else => true,
     };
 }

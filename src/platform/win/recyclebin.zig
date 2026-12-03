@@ -22,6 +22,7 @@ const win32 = @import("win32.zig");
 const nt = @import("nt.zig");
 const dirscan = @import("dirscan.zig");
 const fastdelete = @import("fastdelete.zig");
+const Identity = @import("fileidentity.zig").Identity;
 
 const Allocator = std.mem.Allocator;
 
@@ -34,6 +35,7 @@ pub const Item = struct {
     /// 删除时间（FILETIME 刻度）
     deleted: i64,
     attrs: windows.FILE.ATTRIBUTE,
+    identity: ?Identity = null,
 
     /// `$R…` 所在的回收站文件夹（Win32 路径）
     pub fn binDir(it: Item) []const u16 {
@@ -494,6 +496,21 @@ pub const MoveResult = struct {
 /// 把 `paths`（完整 Win32 路径）删到回收站。成功的条目追加到 `out`（撤销时用 `restore`），
 /// 没法自己做的路径下标追加到 `fallback`，由调用方交给 Shell。
 pub fn moveToBin(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayList(Item), fallback: *std.ArrayList(usize)) !MoveResult {
+    return moveToBinImpl(gpa, paths, out, fallback, null);
+}
+
+const Checked = struct { expected: []const Identity, completed: []bool };
+
+/// 重做删除：核对用于改名的同一个句柄，避免检查后再按路径打开另一个文件。
+pub fn moveToBinChecked(gpa: Allocator, paths: []const [:0]const u16, expected: []const Identity, completed: []bool, out: *std.ArrayList(Item), fallback: *std.ArrayList(usize)) !MoveResult {
+    std.debug.assert(paths.len == expected.len and paths.len == completed.len);
+    @memset(completed, false);
+    return moveToBinImpl(gpa, paths, out, fallback, .{ .expected = expected, .completed = completed });
+}
+
+fn moveToBinImpl(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayList(Item), fallback: *std.ArrayList(usize), checked: ?Checked) !MoveResult {
+    try out.ensureUnusedCapacity(gpa, paths.len);
+    try fallback.ensureUnusedCapacity(gpa, paths.len);
     var res: MoveResult = .{};
     var vols: [26]Vol = @splat(.{});
     defer for (&vols) |*v| {
@@ -588,6 +605,14 @@ pub fn moveToBin(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
             try giveUp(&res, fallback, gpa, pi, "读不到属性");
             continue;
         };
+        const identity = Identity.fromHandle(h);
+        if (checked) |c| {
+            const want = c.expected[pi];
+            if (identity == null or identity.?.volume != want.volume or !std.mem.eql(u8, &identity.?.file, &want.file)) {
+                try giveUp(&res, fallback, gpa, pi, "文件身份已改变或无法核对");
+                continue;
+            }
+        }
         const attrs: windows.FILE.ATTRIBUTE = @bitCast(tag.FileAttributes);
         const size: u64 = if (attrs.DIRECTORY and !attrs.REPARSE_POINT) treeSize(gpa, ntp, buf) else fileSize(h);
         if (size > v.free) {
@@ -614,6 +639,11 @@ pub fn moveToBin(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
         name[0] = '$';
         @memcpy(name[8..][0..ext.len], ext);
         const nm = name[0 .. 8 + ext.len];
+        // 提前分配记录，确保改名成功后不因内存分配失败而丢掉撤销记录。
+        const original = try item_alloc.dupe(u16, orig);
+        errdefer item_alloc.free(original);
+        const r_path = try item_alloc.allocSentinel(u16, v.bin.len + 1 + nm.len, 0);
+        errdefer item_alloc.free(r_path);
         var done = false;
         var attempt: u32 = 0;
         while (attempt < 16 and !done) : (attempt += 1) {
@@ -637,18 +667,17 @@ pub fn moveToBin(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
         }
         if (!done) {
             try giveUp(&res, fallback, gpa, pi, "改名进回收站失败（可能被占用）");
+            item_alloc.free(original);
+            item_alloc.free(r_path);
             continue;
         }
         name[1] = 'R';
         v.free -|= size;
-        const original = try item_alloc.dupe(u16, orig);
-        errdefer item_alloc.free(original);
-        const r_path = try item_alloc.allocSentinel(u16, v.bin.len + 1 + nm.len, 0);
-        errdefer item_alloc.free(r_path);
         @memcpy(r_path[0..v.bin.len], v.bin);
         r_path[v.bin.len] = '\\';
         @memcpy(r_path[v.bin.len + 1 ..], nm);
-        try out.append(gpa, .{ .original = original, .r_path = r_path, .size = size, .deleted = deleted, .attrs = attrs });
+        out.appendAssumeCapacity(.{ .original = original, .r_path = r_path, .size = size, .deleted = deleted, .attrs = attrs, .identity = identity });
+        if (checked) |c| c.completed[pi] = true;
         var zb: [core.path.max_len + 1]u16 = undefined;
         if (p.len < zb.len) {
             @memcpy(zb[0..p.len], p);

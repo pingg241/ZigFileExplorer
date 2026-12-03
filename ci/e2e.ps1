@@ -157,7 +157,9 @@ foreach ($k in 1..3) {
   Set-Content -Path (Join-Path $src "e$k.txt") -Value "new$k"
   Set-Content -Path (Join-Path $dst "e$k.txt") -Value "old$k"
 }
-$eachList = (1..3 | ForEach-Object { "'" + (Join-Path $src "e$_.txt") + "'" }) -join ','
+# e3 (2).txt 也在同一次操作中，哪怕它排在 e3.txt 后面也不能被“保留两者”的新名字覆盖。
+Set-Content -Path (Join-Path $src 'e3 (2).txt') -Value 'keep numbered input'
+$eachList = (('e1.txt', 'e2.txt', 'e3.txt', 'e3 (2).txt') | ForEach-Object { "'" + (Join-Path $src $_) + "'" }) -join ','
 powershell.exe -NoProfile -Command "Set-Clipboard -Path $eachList"
 if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
 Start-Sleep -Milliseconds 300
@@ -169,11 +171,15 @@ Start-Sleep -Milliseconds 600
 Start-Sleep -Milliseconds 400
 Snap "e2e-conflict-each"
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-WaitFor { Test-Path (Join-Path $dst 'e3 (2).txt') } '让我决定每个文件：e3 两边都留，新的叫 e3 (2).txt'
+WaitFor {
+  (Test-Path (Join-Path $dst 'e3 (2).txt')) -and (Test-Path (Join-Path $dst 'e3 (3).txt'))
+} '保留两者避开随后原样复制的 e3 (2).txt，改用 e3 (3).txt'
 Start-Sleep -Milliseconds 500
 if ((Get-Content (Join-Path $dst 'e1.txt')) -ne 'new1') { Snap "e2e-fail"; throw "只勾左边的 e1.txt 没被替换" }
 if ((Get-Content (Join-Path $dst 'e2.txt')) -ne 'old2') { Snap "e2e-fail"; throw "只勾右边的 e2.txt 被改了" }
-if ((Get-Content (Join-Path $dst 'e3.txt')) -ne 'old3' -or (Get-Content (Join-Path $dst 'e3 (2).txt')) -ne 'new3') { Snap "e2e-fail"; throw "两边都勾的 e3 不对" }
+if ((Get-Content (Join-Path $dst 'e3.txt')) -ne 'old3' -or
+    (Get-Content (Join-Path $dst 'e3 (2).txt')) -ne 'keep numbered input' -or
+    (Get-Content (Join-Path $dst 'e3 (3).txt')) -ne 'new3') { Snap "e2e-fail"; throw "两边都勾的 e3 不对" }
 "✓ 让我决定每个文件：替换 / 跳过 / 保留两者 各一个"
 if ($p.HasExited) { throw "zfe.exe 处理同名冲突后退出，代码 $($p.ExitCode)" }
 
@@ -426,6 +432,63 @@ WaitFor { Test-Path (Join-Path $ud.FullName '新建文件夹') } '新建文件�
 Start-Sleep -Milliseconds 300
 [System.Windows.Forms.SendKeys]::SendWait('^z')
 WaitFor { -not (Test-Path (Join-Path $ud.FullName '新建文件夹')) } 'Ctrl+Z 撤销新建文件夹'
+# 外部程序在同一路径放了另一个文件时，撤销/重做不应删它。
+$idRoot = New-Item -ItemType Directory -Force (Join-Path $root ('undo-identity-' + $p.Id))
+$idFrom = New-Item -ItemType Directory -Force (Join-Path $idRoot.FullName 'source')
+$idTo = New-Item -ItemType Directory -Force (Join-Path $idRoot.FullName 'target')
+$idSource = Join-Path $idFrom.FullName 'identity.txt'
+$idCopy = Join-Path $idTo.FullName 'identity.txt'
+Set-Content -LiteralPath $idSource -Value 'copy-original'
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($idTo.FullName -replace '~', '{~}') + '{ENTER}')
+Start-Sleep -Milliseconds 800
+powershell.exe -NoProfile -Command "Set-Clipboard -Path '$idSource'"
+if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+WaitFor { Test-Path -LiteralPath $idCopy } '复制撤销测试：先创建副本'
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('^z')
+WaitFor { -not (Test-Path -LiteralPath $idCopy) } 'Ctrl+Z 能撤销未被替换的副本'
+if ((Get-Content -LiteralPath $idSource) -ne 'copy-original') { throw "撤销复制动到了源文件" }
+powershell.exe -NoProfile -Command "Set-Clipboard -Path '$idSource'"
+if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+WaitFor { Test-Path -LiteralPath $idCopy } '创建第二份副本以测试路径替换'
+Start-Sleep -Milliseconds 500
+# 留着旧文件以避免文件系统立刻复用它的身份。
+$idArchived = Join-Path $idFrom.FullName 'old-copy.txt'
+Move-Item -LiteralPath $idCopy -Destination $idArchived
+Set-Content -LiteralPath $idCopy -Value 'leave-this-replacement'
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('^z')
+Start-Sleep -Milliseconds 700
+if (-not (Test-Path -LiteralPath $idCopy) -or (Get-Content -LiteralPath $idCopy) -ne 'leave-this-replacement') {
+  throw "撤销复制动了同路径的替换文件"
+}
+"✓ 撤销复制时保留了外部放入的替换文件"
+
+SelectByName 'identity.txt'
+[System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+Start-Sleep -Milliseconds 1200
+if (Test-Path -LiteralPath $idCopy) { [System.Windows.Forms.SendKeys]::SendWait('y') }
+WaitFor { -not (Test-Path -LiteralPath $idCopy) } '重做安全测试：先把文件送进回收站'
+[System.Windows.Forms.SendKeys]::SendWait('^z')
+WaitFor { Test-Path -LiteralPath $idCopy } '重做安全测试：还原原文件'
+Start-Sleep -Milliseconds 500
+Move-Item -LiteralPath $idCopy -Destination (Join-Path $idFrom.FullName 'restored-original.txt')
+Set-Content -LiteralPath $idCopy -Value 'leave-this-redo-replacement'
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('^y')
+Start-Sleep -Milliseconds 700
+if (-not (Test-Path -LiteralPath $idCopy) -or (Get-Content -LiteralPath $idCopy) -ne 'leave-this-redo-replacement') {
+  throw "重做删除动了同路径的替换文件"
+}
+"✓ 重做删除时保留了外部放入的替换文件"
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($ud.FullName -replace '~', '{~}') + '{ENTER}')
+Start-Sleep -Milliseconds 800
 if (-not $p.HasExited) { "✓ 撤销 / 重做" } else { throw "zfe 退出了" }
 } catch { Fail $__test $_ }
 
@@ -822,6 +885,52 @@ if ($copyAt -lt 0) {
 }
 Start-Sleep -Milliseconds 400
 if (-not $p.HasExited) { "✓ 右键拖放弹出复制 / 移动 / 快捷方式菜单" } else { throw "zfe 退出了" }
+} catch { Fail $__test $_ }
+
+$__test = '项目和文件夹背景的右键菜单'; "======== $__test ========"
+try {
+function PopupItems {
+  $w = [Zfe.Menu]::FindWindow('#32768', $null)
+  if ($w -eq [System.IntPtr]::Zero -or -not [Zfe.Menu]::IsWindowVisible($w)) { return }
+  $m = [Zfe.Menu]::SendMessage($w, 0x01E1, [System.IntPtr]::Zero, [System.IntPtr]::Zero) # MN_GETHMENU
+  if ($m -eq [System.IntPtr]::Zero) { return }
+  for ($j = 0; $j -lt [Zfe.Menu]::GetMenuItemCount($m); $j++) {
+    $sb = New-Object System.Text.StringBuilder 256
+    if ([Zfe.Menu]::GetMenuString($m, [uint32]$j, $sb, 256, 0x400) -gt 0) { $sb.ToString() }
+  }
+}
+function RightClick([int]$tx, [int]$ty) {
+  MoveTo $tx $ty
+  [Zfe.Mouse]::mouse_event(0x0008, 0, 0, 0, [System.UIntPtr]::Zero)
+  [Zfe.Mouse]::mouse_event(0x0010, 0, 0, 0, [System.UIntPtr]::Zero)
+}
+RightClick $x $yBox
+WaitFor {
+  $labels = (PopupItems) -join '|'
+  ($labels -match '在新标签页中打开') -and ($labels -match '复制文件地址') -and ($labels -match '显示更多选项')
+} '文件夹项目显示精简菜单'
+Snap "e2e-menu-item"
+[System.Windows.Forms.SendKeys]::SendWait('s') # “显示更多选项(&S)”
+WaitFor {
+  $labels = (PopupItems) -join '|'
+  ($labels -ne '') -and ($labels -notmatch '显示更多选项')
+} '通过显示更多选项进入完整的 Shell 菜单'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+WaitFor { @(PopupItems).Count -eq 0 } '已关闭完整菜单'
+[System.Windows.Forms.SendKeys]::SendWait('+{F10}')
+WaitFor {
+  $labels = (PopupItems) -join '|'
+  ($labels -ne '') -and ($labels -notmatch '显示更多选项')
+} 'Shift+F10 直接打开完整的 Shell 菜单'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+RightClick $x ([int]($origin.Y + ($listTop + 4 * 28) * $scale))
+WaitFor {
+  $labels = (PopupItems) -join '|'
+  ($labels -match '查看') -and ($labels -match '排序方式') -and ($labels -match '新建') -and
+    ($labels -match '显示更多选项') -and ($labels -notmatch '显示设置|个性化|复制文件地址')
+} '文件夹空白处显示文件夹命令，不显示桌面或项目命令'
+Snap "e2e-menu-background"
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 } catch { Fail $__test $_ }
 
 $__test = '框选'; "======== $__test ========"
@@ -1338,8 +1447,11 @@ Set-Content -Path (Join-Path $sr.FullName 'mv.txt') -Value 'mv'
 Start-Sleep -Milliseconds 1200
 [System.Windows.Forms.SendKeys]::SendWait('mv')
 Start-Sleep -Milliseconds 300
+Set-Clipboard -Value 'zfe keep unrelated clipboard text'
 [System.Windows.Forms.SendKeys]::SendWait('+{F6}')
 WaitFor { (Test-Path (Join-Path $sl.FullName 'mv.txt')) -and -not (Test-Path (Join-Path $sr.FullName 'mv.txt')) } '双栏：Shift+F6 把 mv.txt 移到左栏'
+Start-Sleep -Milliseconds 500
+if ((Get-Clipboard -Raw) -ne 'zfe keep unrelated clipboard text') { throw "双栏移动清空了不相关的剪贴板内容" }
 [System.Windows.Forms.SendKeys]::SendWait('{TAB}')
 Start-Sleep -Milliseconds 1000
 [System.Windows.Forms.SendKeys]::SendWait('mv')
