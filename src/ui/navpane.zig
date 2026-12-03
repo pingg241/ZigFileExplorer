@@ -9,6 +9,7 @@
 //!   此电脑 → 各个驱动器 → 文件夹树（点箭头展开，展开时才扫描那一级）
 //!   库 → 各个库（platform/win/libraries.zig；点库就是 libview.zig 的合并视图）
 //!   网络（networkview.zig：局域网里找到的计算机）
+//!   Linux → 已注册的 WSL 发行版（platform/win/wsl.zig）
 //!
 //! 树按“可见顺序”存成一个扁平数组（深度 + 是否展开），展开就是在后面插入子节点，
 //! 收起就是删掉后面深度更大的节点，绘制和命中测试都只是数组下标运算。
@@ -22,6 +23,7 @@ const d2d = @import("../platform/win/d2d.zig");
 const dirscan = @import("../platform/win/dirscan.zig");
 const App = @import("App.zig");
 const drivesview = @import("drivesview.zig");
+const icons = @import("icons.zig");
 const binview = @import("binview.zig");
 const quickaccess = @import("../platform/win/quickaccess.zig");
 const cloudroots = @import("../platform/win/cloudroots.zig");
@@ -29,6 +31,7 @@ const galleryview = @import("galleryview.zig");
 const recentview = @import("recentview.zig");
 const libview = @import("libview.zig");
 const networkview = @import("networkview.zig");
+const wsl = @import("../platform/win/wsl.zig");
 const libraries = @import("../platform/win/libraries.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -43,7 +46,7 @@ pub const default_w: f32 = 230;
 /// 拖动调整宽度的热区（右边缘两侧各几 DIP）
 pub const grip: f32 = 4;
 
-pub const Kind = enum { recent, gallery, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library, network, profile, control };
+pub const Kind = enum { recent, gallery, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library, network, linux, distro, profile, control };
 
 pub const Node = struct {
     kind: Kind,
@@ -60,6 +63,7 @@ pub const Node = struct {
     icon_path: []const u16 = &.{},
     /// “显示所有文件夹”加出来的顶层节点（关掉时连同子树删掉）
     extra: bool = false,
+    custom_folder_icon: bool = false,
 };
 
 pub const Pane = struct {
@@ -148,6 +152,18 @@ pub const Pane = struct {
                 pane.nodes.items[at].icon_path = gpa.dupe(u16, l.file) catch &.{};
                 at += 1;
             };
+        } else if (node.kind == .linux) {
+            if (wsl.Reader.open()) |r| {
+                var reader = r;
+                defer reader.close();
+                var name: [256]u16 = undefined;
+                var path_buf: [300]u16 = undefined;
+                while (reader.next(&name)) |distro| {
+                    const child = core.path.join(&path_buf, node.path, distro) catch continue;
+                    try pane.add(gpa, at, .distro, depth, child, distro);
+                    at += 1;
+                }
+            }
         } else if (node.kind == .computer) {
             const mask = win32.GetLogicalDrives();
             for (0..26) |l| {
@@ -182,6 +198,7 @@ pub const Pane = struct {
                 const name = list.name(idx);
                 const child = core.path.join(out, node.path, name) catch continue;
                 try pane.add(gpa, at, .folder, depth, child, name);
+                pane.nodes.items[at].custom_folder_icon = a.READONLY or a.SYSTEM;
                 at += 1;
             }
         }
@@ -232,13 +249,13 @@ pub const Pane = struct {
     }
 
     /// 最上面一组：“主文件夹”和云盘，后面一条分隔线（资源管理器里 OneDrive 和“主文件夹”在同一组）。
-    /// `recent_dir` 是“最近使用的项目”文件夹的真实路径（拿它的系统图标）。
+    /// `recent_dir` 是“最近使用的项目”文件夹的真实路径（旧版系统取不到主文件夹图标时用它作为后备）。
     pub fn setTop(pane: *Pane, gpa: Allocator, recent_dir: []const u16, pictures_dir: []const u16, roots: []const cloudroots.Root) void {
         pane.add(gpa, 0, .recent, 0, recentview.home_path, L("主文件夹")) catch return;
         pane.nodes.items[0].has_children = false;
         pane.nodes.items[0].icon_path = gpa.dupe(u16, recent_dir) catch &.{};
         var at: usize = 1;
-        // “图库”在“主文件夹”下面（Windows 11），图标用“图片”文件夹的
+        // “图库”在“主文件夹”下面（Windows 11），旧版系统取不到图库图标时用“图片”文件夹的图标
         if (pictures_dir.len > 0) {
             pane.add(gpa, at, .gallery, 0, galleryview.path, L("图库")) catch return;
             pane.nodes.items[at].has_children = false;
@@ -307,10 +324,29 @@ pub const Pane = struct {
         pane.nodes.items[pane.nodes.items.len - 1].icon_path = gpa.dupe(u16, libs.dir) catch &.{};
     }
 
-    /// 最后一项“网络”（点它才在局域网里找计算机，不展开）。
+    /// “网络”（点它才在局域网里找计算机，不展开）。
     pub fn addNetwork(pane: *Pane, gpa: Allocator) void {
         pane.add(gpa, pane.nodes.items.len, .network, 0, networkview.path, L("网络")) catch return;
         pane.nodes.items[pane.nodes.items.len - 1].has_children = false;
+    }
+
+    /// 在可见时列出 WSL 的发行版；启动时和手动刷新时检查注册表。
+    pub fn refreshLinux(pane: *Pane, gpa: Allocator) void {
+        const available = wsl.available();
+        for (pane.nodes.items, 0..) |n, i| {
+            if (n.kind != .linux) continue;
+            if (!available) {
+                pane.collapse(gpa, i);
+                freeNode(gpa, pane.nodes.orderedRemove(i));
+            } else if (n.expanded) {
+                pane.collapse(gpa, i);
+                pane.expand(gpa, i) catch {};
+            } else {
+                pane.nodes.items[i].has_children = true;
+            }
+            return;
+        }
+        if (available) pane.add(gpa, pane.nodes.items.len, .linux, 0, wsl.root(), wsl.label) catch {};
     }
 
     /// 展开到 `path`（“此电脑”→ 驱动器 → 一层层文件夹），返回它的节点；中途某一层不在树里
@@ -545,29 +581,27 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
 }
 
 /// 导航树里一个节点用哪个系统图标：已知文件夹（桌面、下载…）按路径取，才能拿到它们各自的图标。
-fn iconAsk(n: Node) @import("icons.zig").Ask {
+fn iconAsk(n: Node) icons.Ask {
     return switch (n.kind) {
         .drive => .{ .kind = .drive, .id = n.path[0..@min(2, n.path.len)] },
-        .computer => .{ .kind = .shell, .id = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") },
-        .bin => .{ .kind = .shell, .id = L("::{645FF040-5081-101B-9F08-00AA002F954E}") },
+        .computer => .{ .kind = .shell, .id = icons.namespace.this_pc },
+        .bin => .{ .kind = .shell, .id = icons.namespace.recycle_bin },
         // shlguid.h：CLSID_ControlPanel
         .control => .{ .kind = .shell, .id = L("::{21EC2020-3AEA-1069-A2DD-08002B30309D}") },
         .cloud => .{ .kind = .shell, .id = n.shell_id },
         // CLSID_NetworkExplorerFolder（shobjidl.h）
-        .network => .{ .kind = .shell, .id = L("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}") },
-        .recent, .gallery => blk: {
-            const cut = std.mem.lastIndexOfScalar(u16, n.icon_path, '\\') orelse break :blk .{ .kind = .folder };
-            break :blk .{ .kind = .file, .dir = n.icon_path[0..cut], .id = n.icon_path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
-        },
-        .libraries => blk: {
-            const cut = std.mem.lastIndexOfScalar(u16, n.icon_path, '\\') orelse break :blk .{ .kind = .folder };
-            break :blk .{ .kind = .file, .dir = n.icon_path[0..cut], .id = n.icon_path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
-        },
+        .network => .{ .kind = .shell, .id = icons.namespace.network },
+        .linux => .{ .kind = .shell, .id = wsl.shell_id },
+        .distro => .{ .kind = .folder },
+        .recent => .{ .kind = .shell, .id = icons.namespace.home, .fallback_path = n.icon_path },
+        .gallery => .{ .kind = .shell, .id = icons.namespace.gallery, .fallback_path = n.icon_path },
+        .libraries => .{ .kind = .shell, .id = icons.namespace.libraries, .fallback_path = n.icon_path },
         .library => blk: {
             const cut = std.mem.lastIndexOfScalar(u16, n.icon_path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.icon_path[0..cut], .id = n.icon_path[cut + 1 ..] };
         },
-        .known, .pinned, .profile => blk: {
+        .known, .pinned, .profile, .folder => blk: {
+            if (n.kind == .folder and !n.custom_folder_icon) break :blk .{ .kind = .folder };
             const cut = std.mem.lastIndexOfScalar(u16, n.path, '\\') orelse break :blk .{ .kind = .folder };
             break :blk .{ .kind = .file, .dir = n.path[0..cut], .id = n.path[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
         },

@@ -5,6 +5,7 @@
 const std = @import("std");
 const win32 = @import("../platform/win/win32.zig");
 const App = @import("App.zig");
+const wsl = @import("../platform/win/wsl.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const max_each = 16;
@@ -14,6 +15,7 @@ const id_back = 2000;
 /// 菜单里显示的名字：最后一段（“C:\Users\a” → “a”，“C:\” → “C:\”，此电脑是空路径）。
 pub fn label(p: []const u16) []const u16 {
     if (p.len == 0) return L("此电脑");
+    if (wsl.isRoot(p)) return wsl.label;
     const trimmed = if (p.len > 3 and p[p.len - 1] == '\\') p[0 .. p.len - 1] else p;
     const cut = std.mem.lastIndexOfScalar(u16, trimmed, '\\') orelse return trimmed;
     if (cut + 1 == trimmed.len) return trimmed; // “C:\”

@@ -17,6 +17,7 @@ const binview = @import("binview.zig");
 const recentview = @import("recentview.zig");
 const libview = @import("libview.zig");
 const networkview = @import("networkview.zig");
+const wsl = @import("../platform/win/wsl.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -57,14 +58,16 @@ pub fn rebuild(self: *App) void {
             .label_start = @intCast(c.label_start),
             .label_end = @intCast(c.label_end),
             .prefix_end = @intCast(c.prefix_end),
-            .w = dw.measure(self.path.items[c.label_start..c.label_end], f),
+            .w = dw.measure(if (wsl.isRoot(self.path.items[0..c.prefix_end])) wsl.label else self.path.items[c.label_start..c.label_end], f),
         }) catch return;
     }
 }
 
 fn label(self: *const App, i: usize) []const u16 {
     const c = self.crumbs.items[i];
-    return if (c.prefix_end == 0) computer else self.path.items[c.label_start..c.label_end];
+    if (c.prefix_end == 0) return computer;
+    if (wsl.isRoot(self.path.items[0..c.prefix_end])) return wsl.label;
+    return self.path.items[c.label_start..c.label_end];
 }
 
 /// 从第几段开始显示（前面的收进“«”）。
@@ -251,6 +254,15 @@ fn childMenu(self: *App, i: usize) void {
             const name = [_]u16{ 'A' + @as(u16, @intCast(l)), ':' };
             list.append(self.gpa, &name, .{ .attrs = .{ .DIRECTORY = true }, .size = 0, .mtime = 0 }) catch return;
         }
+    } else if (wsl.isRoot(dir)) {
+        if (wsl.Reader.open()) |r| {
+            var reader = r;
+            defer reader.close();
+            var buf: [256]u16 = undefined;
+            while (reader.next(&buf)) |name| {
+                list.append(self.gpa, name, .{ .attrs = .{ .DIRECTORY = true }, .size = 0, .mtime = 0 }) catch return;
+            }
+        }
     } else {
         const nt_buf = self.gpa.alloc(u16, core.path.max_len + 8) catch return;
         defer self.gpa.free(nt_buf);
@@ -345,6 +357,7 @@ pub fn commit(self: *App, raw: []u16) void {
     if (libview.isLibPath(s)) return self.navigate(s, .push) catch |e| self.report(e);
     if (@import("galleryview.zig").isGalleryPath(s)) return self.navigate(s, .push) catch |e| self.report(e);
     if (networkview.isNetworkPath(s)) return self.navigate(networkview.path, .push) catch |e| self.report(e);
+    if (wsl.isRoot(s)) return self.navigate(wsl.root(), .push) catch |e| self.report(e);
 
     // 长路径最长 32767 个字符，几块缓冲区放在堆上，不占 UI 线程的栈
     const n_max = core.path.max_len + 1;

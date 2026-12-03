@@ -36,12 +36,22 @@ pub const Kind = enum(u8) {
     folder = 'f',
     /// 驱动器：id 是 “C:”
     drive = 'v',
-    /// Shell 解析名（例如“此电脑”的 ::{CLSID}），原样交给 SHGetFileInfo
+    /// Shell 解析名（例如“此电脑”的 ::{CLSID}），先解析成绝对 PIDL
     shell = 's',
     /// 缩略图（IShellItemImageFactory，只要缩略图、不要图标）：id 是文件名，dir 是所在文件夹
     thumb = 't',
     /// 第三方覆盖图标（platform/win/overlays.zig）：id 是文件名，dir 是所在文件夹；没有覆盖图就是“取不到”
     overlay = 'o',
+};
+
+pub const namespace = struct {
+    const L = std.unicode.utf8ToUtf16LeStringLiteral;
+    pub const this_pc = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+    pub const recycle_bin = L("::{645FF040-5081-101B-9F08-00AA002F954E}");
+    pub const network = L("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}");
+    pub const home = L("::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}");
+    pub const gallery = L("::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}");
+    pub const libraries = L("::{031E4825-7B94-4DC3-B131-E946B44C8DD5}");
 };
 
 pub const Ask = struct {
@@ -50,6 +60,8 @@ pub const Ask = struct {
     dir: []const u16 = &.{},
     /// 只对 .file 有意义：文件属性（取不到时用来推断）
     attrs: u32 = 0,
+    /// 较旧系统没有某些 Shell 节点时使用的真实路径。
+    fallback_path: []const u16 = &.{},
     /// 叠上快捷方式箭头（系统图像列表里的覆盖图，SHGetIconOverlayIndex(NULL, IDO_SHGIOI_LINK)）
     link: bool = false,
     /// 真实的文件 / 文件夹（所在文件夹 + 名字），用来问第三方覆盖图标；空 = 不问
@@ -77,6 +89,8 @@ pub const Request = struct {
     path: [:0]u16,
     attrs: u32,
     use_attrs: bool,
+    namespace: bool = false,
+    fallback_path: ?[:0]u16 = null,
     px: u32,
     thumb: bool = false,
     ext_hash: u64 = 0,
@@ -273,6 +287,10 @@ pub const Cache = struct {
             try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(&[_]u16{0}));
         }
         try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(ask.id));
+        if (ask.kind == .shell and ask.fallback_path.len != 0) {
+            try c.scratch.appendSlice(c.gpa, &.{ 0, 0 });
+            try c.scratch.appendSlice(c.gpa, std.mem.sliceAsBytes(ask.fallback_path));
+        }
         // 带箭头的和不带的分开缓存（UTF-16 内容里不会出现 0xFFFF）
         if (ask.link) try c.scratch.appendSlice(c.gpa, &.{ 0xFF, 0xFF });
         return c.scratch.items;
@@ -300,6 +318,10 @@ pub const Cache = struct {
             return;
         };
         if (per_file) c.file_keys += 1;
+        const fallback = if (ask.kind == .shell and ask.fallback_path.len != 0)
+            c.gpa.dupeSentinel(u16, ask.fallback_path, 0) catch null
+        else
+            null;
         const req: Request = .{
             .gen = c.gen,
             .key = req_key,
@@ -311,6 +333,8 @@ pub const Cache = struct {
                 .drive, .shell, .thumb, .overlay => 0,
             },
             .use_attrs = ask.kind == .ext or ask.kind == .folder,
+            .namespace = ask.kind == .shell,
+            .fallback_path = fallback,
             .px = c.px,
             .thumb = ask.kind == .thumb,
             .ext_hash = if (ask.kind == .thumb) extHash(ask.id) else 0,
@@ -325,6 +349,7 @@ pub const Cache = struct {
         } else {
             c.gpa.free(req_key);
             c.gpa.free(path);
+            if (fallback) |p| c.gpa.free(p);
             c.keys.getPtr(key).?.* = .failed;
         }
     }
@@ -649,6 +674,7 @@ pub const Worker = struct {
 
     pub fn handle(w: *Worker, req: Request) Result {
         defer w.gpa.free(req.path);
+        defer if (req.fallback_path) |p| w.gpa.free(p);
         if (req.thumb) return w.thumb(req);
         if (req.overlay) return w.thirdPartyOverlay(req);
         var res: Result = .{ .gen = req.gen, .key = req.key, .index = -1, .image = null };
@@ -660,7 +686,13 @@ pub const Worker = struct {
         var info: win32.SHFILEINFOW = .{};
         var flags: u32 = win32.SHGFI_SYSICONINDEX | win32.SHGFI_SMALLICON;
         if (req.use_attrs) flags |= win32.SHGFI_USEFILEATTRIBUTES;
-        if (win32.SHGetFileInfoW(req.path.ptr, req.attrs, &info, @sizeOf(win32.SHFILEINFOW), flags) == 0) return res;
+        if (req.namespace) {
+            // 非文件系统对象必须传绝对 PIDL；把 ::{CLSID} 当文件路径会得到错误的图标或失败。
+            if (!namespaceIcon(req.path.ptr, &info, flags)) {
+                const fallback = req.fallback_path orelse return res;
+                if (win32.SHGetFileInfoW(fallback.ptr, 0, &info, @sizeOf(win32.SHFILEINFOW), flags) == 0) return res;
+            }
+        } else if (win32.SHGetFileInfoW(req.path.ptr, req.attrs, &info, @sizeOf(win32.SHFILEINFOW), flags) == 0) return res;
         if (info.iIcon < 0 or info.iIcon >= 1 << 24) return res;
         // 带箭头的图：序号的高位放覆盖序号（1…15），和不带箭头的同一图标分开
         const ov: i32 = if (req.link) w.linkOverlay() else 0;
@@ -677,6 +709,31 @@ pub const Worker = struct {
         return res;
     }
 };
+
+fn namespaceIcon(name: [*:0]const u16, info: *win32.SHFILEINFOW, flags: u32) bool {
+    const SHGFI_PIDL: u32 = 0x8;
+    var pidl: ?*shell.ITEMIDLIST = null;
+    const hr = shell.SHParseDisplayName(name, null, &pidl, 0, null);
+    defer win32.CoTaskMemFree(pidl);
+    if (hr < 0) return false;
+    const item = pidl orelse return false;
+    // SHGFI_PIDL 改变第一个参数的含义；Shell 不会把它作为字符串读取。
+    const param: [*:0]const u16 = @ptrFromInt(@intFromPtr(item));
+    return win32.SHGetFileInfoW(param, 0, info, @sizeOf(win32.SHFILEINFOW), flags | SHGFI_PIDL) != 0;
+}
+
+test "Shell namespace resolves This PC and Recycle Bin icons" {
+    const co = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
+    try std.testing.expect(co >= 0);
+    defer win32.CoUninitialize();
+    const L = std.unicode.utf8ToUtf16LeStringLiteral;
+    const flags = win32.SHGFI_SYSICONINDEX | win32.SHGFI_SMALLICON;
+    var pc: win32.SHFILEINFOW = .{};
+    var bin: win32.SHFILEINFOW = .{};
+    try std.testing.expect(namespaceIcon(L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), &pc, flags));
+    try std.testing.expect(namespaceIcon(L("::{645FF040-5081-101B-9F08-00AA002F954E}"), &bin, flags));
+    try std.testing.expect(pc.iIcon >= 0 and bin.iIcon >= 0 and pc.iIcon != bin.iIcon);
+}
 
 fn work(sh: *Shared) void {
     // SHGetFileInfo 需要 COM；图标处理程序很多只支持单线程套间
@@ -717,6 +774,7 @@ fn work(sh: *Shared) void {
     for (sh.queue.items) |r| {
         sh.gpa.free(r.key);
         sh.gpa.free(r.path);
+        if (r.fallback_path) |p| sh.gpa.free(p);
     }
     sh.queue.deinit(sh.gpa);
     for (sh.done.items) |r| {

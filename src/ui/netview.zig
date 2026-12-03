@@ -10,6 +10,7 @@ const std = @import("std");
 const core = @import("core");
 const win32 = @import("../platform/win/win32.zig");
 const netshare = @import("../platform/win/netshare.zig");
+const wsl = @import("../platform/win/wsl.zig");
 const split_mod = @import("split.zig");
 const App = @import("App.zig");
 
@@ -22,6 +23,7 @@ pub fn active(self: *const App) bool {
 
 /// 路径是 `\\server` 或 `\\server\` 时返回去掉结尾反斜杠的写法。
 pub fn normalize(p: []const u16) ?[]const u16 {
+    if (wsl.isRoot(p)) return wsl.root();
     const n = core.path.server(p) orelse return null;
     return p[0..n];
 }
@@ -38,11 +40,22 @@ const Job = struct {
 
     fn run(j: *Job) void {
         const t0 = App.qpc();
-        netshare.list(j.arena.allocator(), j.server, &j.shares, &j.code) catch {
+        j.list() catch {
             j.failed = true;
         };
         j.ns = App.nsSince(t0);
         if (!win32.PostMessageW(j.hwnd, WM_NET_DONE, 0, @bitCast(@intFromPtr(j))).toBool()) j.destroy();
+    }
+
+    fn list(j: *Job) !void {
+        const a = j.arena.allocator();
+        if (!wsl.isRoot(j.server)) return netshare.list(a, j.server, &j.shares, &j.code);
+        var reader = wsl.Reader.open() orelse return;
+        defer reader.close();
+        var buf: [256]u16 = undefined;
+        while (reader.next(&buf)) |name| {
+            try j.shares.append(a, .{ .name = try a.dupe(u16, name), .special = false });
+        }
     }
 
     fn destroy(j: *Job) void {

@@ -58,6 +58,7 @@ fn startPath(arena: std.mem.Allocator, init: std.process.Init) !?[]u16 {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len <= 1) return null;
     const wide = std.unicode.wtf8ToWtf16LeAlloc(arena, args[1]) catch return &.{};
+    if (@import("platform/win/wsl.zig").isRoot(wide)) return wide;
     return core.path.normalize(wide) catch &.{};
 }
 
@@ -74,6 +75,8 @@ fn fatal(e: anyerror) void {
 
 test {
     _ = @import("platform/win/dirscan.zig");
+    _ = @import("platform/win/wsl.zig");
+    _ = @import("ui/icons.zig");
     _ = @import("platform/win/tests.zig");
     _ = @import("platform/win/fastdelete.zig");
     _ = @import("platform/win/fastcopy.zig");

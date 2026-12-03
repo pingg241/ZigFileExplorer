@@ -45,6 +45,7 @@ const recycle = @import("../platform/win/recycle.zig");
 const dragdrop = @import("../platform/win/dragdrop.zig");
 const binview = @import("binview.zig");
 const netview = @import("netview.zig");
+const wsl = @import("../platform/win/wsl.zig");
 const zipview = @import("zipview.zig");
 const marquee = @import("marquee.zig");
 const typename = @import("typename.zig");
@@ -395,6 +396,7 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
     self.libs = libraries.list(gpa, true) catch .{ .arena = .init(gpa) };
     self.nav.setLibraries(gpa, &self.libs);
     self.nav.addNetwork(gpa);
+    self.nav.refreshLinux(gpa);
     self.nav.setShowAll(gpa, self.view_opts.nav_all);
     self.nav.hide_empty = self.view_opts.hide_empty_drives;
     try self.tabs.init(gpa);
@@ -802,6 +804,8 @@ fn goForward(self: *App) !void {
 }
 
 pub fn refresh(self: *App) !void {
+    self.nav.refreshLinux(self.gpa);
+    navpane.clampScroll(self);
     // 主文件夹：快速访问 / 收藏可能在资源管理器里改过，重新读一遍（读完会再列一次主文件夹）
     if (recentview.home(self)) quickpins.refresh(self, true);
     var name_buf: [256]u16 = undefined;
@@ -2642,13 +2646,13 @@ fn shellPaste(self: *App) void {
     shell.invokeVerb(cm, self.hwnd, "paste", 0) catch |e| self.shellFailed("粘贴", e);
 }
 
-/// 弹出系统右键菜单。`on_selection` = 对选中项，否则是文件夹空白处的菜单。
+/// 对选中项或文件夹空白处弹出对应的菜单；完整 Shell 扩展菜单按需加载。
 fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     self.endRename(true);
     if (binview.active(self)) return binview.contextMenu(self, pt, on_selection);
     if (recentview.active(self)) return recentview.contextMenu(self, pt, on_selection);
     if ((libview.active(self) or galleryview.active(self)) and libview.contextMenu(self, pt, on_selection)) return;
-    if (networkview.active(self) and !on_selection) return; // “网络”不是文件夹，没有空白处菜单
+    if (!on_selection and (networkview.active(self) or netview.active(self))) return; // 网络 / UNC 服务器根不是普通文件夹
     if (zipview.active(self)) return zipview.contextMenu(self, pt, on_selection);
     var buf: [core.path.max_len + 1]u16 = undefined;
     if (!on_selection) {
@@ -2656,6 +2660,71 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
         return bgmenu.show(self, pt, p);
     }
     if (self.selected.count() == 0) return;
+    if (keyDown(win32.VK_SHIFT)) return self.showClassicItemMenu(pt);
+    self.showQuickItemMenu(pt);
+}
+
+fn showQuickItemMenu(self: *App, pt: win32.POINT) void {
+    const Item = enum(u32) {
+        open = 1,
+        open_tab,
+        cut,
+        copy,
+        rename,
+        recycle,
+        copy_path,
+        properties,
+        more,
+    };
+    const add = struct {
+        fn item(menu: win32.HMENU, id: Item, label: [*:0]const u16, flags: u32) void {
+            _ = win32.AppendMenuW(menu, flags, @backingInt(id), label);
+        }
+    }.item;
+
+    const menu = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(menu);
+    const focus = self.focus;
+    const single = self.selected.count() == 1;
+    const can_open = single and focus != null and focus.? < self.list.rows() and self.selected.isSet(self.rowIdx(focus.?));
+    if (can_open) {
+        add(menu, .open, L("打开(&O)"), win32.MF_DEFAULT);
+        if (!self.flatView() and self.list.items.items(.attrs)[self.rowIdx(focus.?)].DIRECTORY)
+            add(menu, .open_tab, L("在新标签页中打开(&T)"), 0);
+        _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    }
+    const allow_edit = self.path.items.len != 0 and !netview.active(self) and !networkview.active(self);
+    if (allow_edit) add(menu, .cut, L("剪切(&X)"), 0);
+    add(menu, .copy, L("复制(&C)"), 0);
+    if (allow_edit) {
+        if (!self.flatView() or libview.inLibrary(self) or galleryview.active(self)) add(menu, .rename, L("重命名(&R)"), 0);
+        add(menu, .recycle, L("删除(&D)"), 0);
+    }
+    _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    add(menu, .copy_path, L("复制文件地址(&A)"), 0);
+    add(menu, .properties, L("属性(&P)"), 0);
+    _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    add(menu, .more, L("显示更多选项(&S)"), 0);
+
+    const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
+    if (cmd <= 0) return;
+    switch (std.enums.fromInt(Item, @as(u32, @intCast(cmd))) orelse return) {
+        .open => self.openFocused(),
+        .open_tab => {
+            const row = self.focus orelse return;
+            if (row < self.list.rows() and self.selected.isSet(self.rowIdx(row))) self.openRowInNewTab(row);
+        },
+        .cut => self.invokeOnSelection("cut"),
+        .copy => self.invokeOnSelection("copy"),
+        .rename => self.beginRename(),
+        .recycle => if (keyDown(win32.VK_SHIFT)) self.deletePermanently() else self.recycleSelection(),
+        .copy_path => self.copyPath(),
+        .properties => self.invokeOnSelection("properties"),
+        .more => self.showClassicItemMenu(pt),
+    }
+}
+
+fn showClassicItemMenu(self: *App, pt: win32.POINT) void {
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
     self.collectSelection(&set) catch |e| return self.shellFailed("右键菜单", e);
@@ -3127,8 +3196,8 @@ fn resolveDrop(ctx: *anyopaque, pt: win32.POINT, buf: []u16) ?[:0]const u16 {
         .nav_row => |i| {
             const n = self.nav.nodes.items[i];
             const p: []const u16 = switch (n.kind) {
-                .cloud, .known, .pinned, .drive, .folder, .profile => n.path,
-                .recent, .gallery, .libraries, .library, .network => return null,
+                .cloud, .known, .pinned, .drive, .folder, .distro, .profile => n.path,
+                .recent, .gallery, .libraries, .library, .network, .linux => return null,
                 .bin => L("::{645FF040-5081-101B-9F08-00AA002F954E}"),
                 .separator, .computer, .control => return null,
             };
@@ -4037,6 +4106,9 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         win32.WM_KEYDOWN => {
             infotip.hide(self);
+            // 保留系统的菜单键和 Shift+F10 → WM_CONTEXTMENU 转换。
+            if (wp == win32.VK_APPS or (wp == win32.VK_F10 and keyDown(win32.VK_SHIFT)))
+                return win32.DefWindowProcW(hwnd, msg, wp, lp);
             self.onKey(wp) catch |e| self.report(e);
             return 0;
         },
@@ -4501,7 +4573,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         else switch (self.status) {
             .loading => L("正在读取…"),
             .failed => |e| errorText(e),
-            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.home(self)) L("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (galleryview.active(self)) L("“图片”里还没有照片和视频") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机和设备（对方要打开“网络发现”）") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
+            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.home(self)) L("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (galleryview.active(self)) L("“图片”里还没有照片和视频") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机和设备（对方要打开“网络发现”）") else if (wsl.isRoot(self.path.items)) L("没有已注册的 WSL 发行版") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
             .idle => null,
         };
         if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = pr, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
@@ -4679,7 +4751,7 @@ pub fn flatView(self: *const App) bool {
 
 /// 不是文件系统路径的视图（回收站、最近使用的文件、库、网络）。
 pub fn isVirtualPath(p: []const u16) bool {
-    return binview.isBinPath(p) or recentview.isRecentPath(p) or recentview.isHomePath(p) or libview.isLibPath(p) or networkview.isNetworkPath(p) or galleryview.isGalleryPath(p);
+    return binview.isBinPath(p) or recentview.isRecentPath(p) or recentview.isHomePath(p) or libview.isLibPath(p) or networkview.isNetworkPath(p) or galleryview.isGalleryPath(p) or wsl.isRoot(p);
 }
 
 /// 名称列再分出一列（搜索结果的“所在文件夹”、回收站的“原位置”、最近使用的文件和库里的“所在文件夹”）。

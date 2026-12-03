@@ -1,5 +1,5 @@
-//! 文件夹空白处的右键菜单：上面是资源管理器那几项（查看、排序方式、分组依据、刷新），
-//! 中间是 Shell 给的文件夹背景菜单（粘贴、撤销、第三方扩展……），“属性”前面是“新建”子菜单。
+//! 文件夹空白处优先显示常用操作，避免第一次弹出前加载第三方 Shell 扩展。
+//! “显示更多选项”或 Shift+右键打开完整的文件夹背景菜单。
 //!
 //! “新建”直接用系统的 CLSID_NewMenu：里面的项来自注册表里各类型的 ShellNew，还有“快捷方式”向导、
 //! 库这类由各自处理程序实现的项，自己读注册表做不全。子菜单在弹出时才填（转发 WM_INITMENUPOPUP）。
@@ -32,6 +32,9 @@ const id_refresh: u32 = 0x8300;
 const id_show: u32 = 0x8400; // + Show
 const id_folder_options: u32 = 0x8501;
 const id_manage_lib: u32 = 0x8500;
+const id_paste: u32 = 0x8502;
+const id_new_folder: u32 = 0x8503;
+const id_more: u32 = 0x8504;
 /// “查看 → 显示”里的开关（Win11 资源管理器命令栏“查看 → 显示”那几项）
 const Show = enum(u32) { check_boxes, ext, hidden };
 
@@ -50,6 +53,16 @@ fn append8(menu: win32.HMENU, flags: u32, id: usize, text: []const u8) void {
 
 fn check(on: bool) u32 {
     return if (on) win32.MF_CHECKED | win32.MFT_RADIOCHECK else 0;
+}
+
+fn clipboardHasFiles() bool {
+    if (win32.IsClipboardFormatAvailable(win32.CF_HDROP).toBool()) return true;
+    // 非文件系统 Shell 对象没有 CF_HDROP；粘贴时仍可交给 Shell。
+    for ([_][*:0]const u16{ L("Shell IDList Array"), L("FileGroupDescriptorW"), L("FileGroupDescriptor") }) |name| {
+        const format = win32.RegisterClipboardFormatW(name);
+        if (format != 0 and win32.IsClipboardFormatAvailable(format).toBool()) return true;
+    }
+    return false;
 }
 
 fn viewMenus(self: *App, menu: win32.HMENU) void {
@@ -134,6 +147,31 @@ fn newIndex(cm: *shell.IContextMenu, menu: win32.HMENU) u32 {
 }
 
 pub fn show(self: *App, pt: win32.POINT, path: [*:0]const u16) void {
+    if (App.keyDown(win32.VK_SHIFT)) return showClassic(self, pt, path);
+
+    const menu = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(menu);
+    viewMenus(self, menu);
+
+    const can_paste = clipboardHasFiles();
+    append(menu, if (can_paste) 0 else win32.MF_GRAYED, id_paste, L("粘贴(&P)"));
+    if (win32.CreatePopupMenu()) |new| {
+        append(new, 0, id_new_folder, L("文件夹(&F)"));
+        append(menu, win32.MF_POPUP, @intFromPtr(new), L("新建(&N)"));
+    }
+    _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    append(menu, 0, id_more, L("显示更多选项(&S)"));
+    const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
+    if (cmd <= 0) return;
+    switch (@as(u32, @intCast(cmd))) {
+        id_paste => self.runCommand(.paste),
+        id_new_folder => self.newFolder(),
+        id_more => showClassic(self, pt, path),
+        else => |id| own(self, id),
+    }
+}
+
+fn showClassic(self: *App, pt: win32.POINT, path: [*:0]const u16) void {
     const cm = shell.backgroundMenu(path, self.hwnd) catch |e| return self.shellFailed("右键菜单", e);
     defer cm.release();
     const menu = win32.CreatePopupMenu() orelse return;

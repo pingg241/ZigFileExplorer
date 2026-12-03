@@ -820,6 +820,52 @@ Start-Sleep -Milliseconds 400
 if (-not $p.HasExited) { "✓ 右键拖放弹出复制 / 移动 / 快捷方式菜单" } else { throw "zfe 退出了" }
 } catch { Fail $__test $_ }
 
+$__test = '项目和文件夹背景的右键菜单'; "======== $__test ========"
+try {
+function PopupItems {
+  $w = [Zfe.Menu]::FindWindow('#32768', $null)
+  if ($w -eq [System.IntPtr]::Zero -or -not [Zfe.Menu]::IsWindowVisible($w)) { return }
+  $m = [Zfe.Menu]::SendMessage($w, 0x01E1, [System.IntPtr]::Zero, [System.IntPtr]::Zero) # MN_GETHMENU
+  if ($m -eq [System.IntPtr]::Zero) { return }
+  for ($j = 0; $j -lt [Zfe.Menu]::GetMenuItemCount($m); $j++) {
+    $sb = New-Object System.Text.StringBuilder 256
+    if ([Zfe.Menu]::GetMenuString($m, [uint32]$j, $sb, 256, 0x400) -gt 0) { $sb.ToString() }
+  }
+}
+function RightClick([int]$tx, [int]$ty) {
+  MoveTo $tx $ty
+  [Zfe.Mouse]::mouse_event(0x0008, 0, 0, 0, [System.UIntPtr]::Zero)
+  [Zfe.Mouse]::mouse_event(0x0010, 0, 0, 0, [System.UIntPtr]::Zero)
+}
+RightClick $x $yBox
+WaitFor {
+  $labels = (PopupItems) -join '|'
+  ($labels -match '在新标签页中打开') -and ($labels -match '复制文件地址') -and ($labels -match '显示更多选项')
+} '文件夹项目显示精简菜单'
+Snap "e2e-menu-item"
+[System.Windows.Forms.SendKeys]::SendWait('s') # “显示更多选项(&S)”
+WaitFor {
+  $labels = (PopupItems) -join '|'
+  ($labels -ne '') -and ($labels -notmatch '显示更多选项')
+} '通过显示更多选项进入完整的 Shell 菜单'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+WaitFor { @(PopupItems).Count -eq 0 } '已关闭完整菜单'
+[System.Windows.Forms.SendKeys]::SendWait('+{F10}')
+WaitFor {
+  $labels = (PopupItems) -join '|'
+  ($labels -ne '') -and ($labels -notmatch '显示更多选项')
+} 'Shift+F10 直接打开完整的 Shell 菜单'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+RightClick $x ([int]($origin.Y + (118 + 4 * 28) * $scale))
+WaitFor {
+  $labels = (PopupItems) -join '|'
+  ($labels -match '查看') -and ($labels -match '排序方式') -and ($labels -match '新建') -and
+    ($labels -match '显示更多选项') -and ($labels -notmatch '显示设置|个性化|复制文件地址')
+} '文件夹空白处显示文件夹命令，不显示桌面或项目命令'
+Snap "e2e-menu-background"
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+} catch { Fail $__test $_ }
+
 $__test = '框选'; "======== $__test ========"
 try {
 # 框选：在 5 个文件下面的空白处按下，往上拖到第 2 行，松开后应选中第 2 ~ 5 行这 4 个
