@@ -4925,7 +4925,9 @@ fn paint(self: *App) void {
     self.paintToolbar(p, hit);
     navpane.paint(self, p, hit);
     self.paintHeader(p, hit);
+    const rows_t0 = if (benchmode.profile) benchmode.qpc() else 0;
     self.paintRows(p, hit);
+    if (benchmode.profile) benchmode.rows_ticks += benchmode.qpc() - rows_t0;
     marquee.paint(self, p);
     self.paintScrollbar(p, hit);
     split_mod.paint(self, p);
@@ -4941,6 +4943,7 @@ fn paint(self: *App) void {
 
     const cpu_end = if (self.bench != null) benchmode.qpc() else 0;
     const hr = rt.endDraw();
+    if (benchmode.profile) benchmode.present_ticks += benchmode.qpc() - cpu_end;
     if (self.bench) |b| self.benchAfterPaint(b, frame_t0, cpu_end);
     if (hr == d2d.ERR_RECREATE_TARGET) {
         self.gfx.discardTarget();
@@ -4971,6 +4974,8 @@ fn benchAfterPaint(self: *App, b: *benchmode.Startup, frame_t0: i64, cpu_end: i6
                 benchmode.profile = true;
                 benchmode.text_ticks = 0;
                 benchmode.icon_ticks = 0;
+                benchmode.rows_ticks = 0;
+                benchmode.present_ticks = 0;
                 if (b.mode == .@"scroll-grid") grid.setView(self, .large);
                 self.jumpTo(0);
             } else if (self.scroll >= self.maxScroll() - 0.5 or self.list.rows() == 0) {
