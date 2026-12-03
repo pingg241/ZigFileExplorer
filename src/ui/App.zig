@@ -30,6 +30,7 @@ const infotip = @import("infotip.zig");
 const colfilter = @import("colfilter.zig");
 const watcher_mod = @import("../platform/win/watcher.zig");
 const benchmode = @import("../benchmode.zig");
+const textcache = @import("../platform/win/textcache.zig");
 const addressbar = @import("address.zig");
 const folderscan = @import("folderscan.zig");
 const navpane = @import("navpane.zig");
@@ -290,6 +291,8 @@ preview: preview_mod.Preview = .{},
 del_jobs: std.ArrayList(*DeleteJob) = .empty,
 /// `--bench startup`：第一帧和第一次完整列出文件夹后记录时间并退出
 bench: ?*benchmode.Startup = null,
+/// 文字排版缓存（Painter.text 用）
+text_cache: textcache.Cache = .{},
 copy_jobs: std.ArrayList(*CopyJob) = .empty,
 /// 操作结果提示（显示在状态栏，换目录时清除）。
 notice: std.ArrayList(u16) = .empty,
@@ -4856,6 +4859,10 @@ const Gfx = struct {
 pub const Painter = struct {
     rt: *d2d.HwndRenderTarget,
     brush: *d2d.SolidColorBrush,
+    /// 文字排版缓存（见 textcache.zig）；没有时每次 DrawText
+    tc: ?*textcache.Cache = null,
+    dw: ?*dwrite.Factory = null,
+    gpa: ?std.mem.Allocator = null,
 
     pub fn b(p: Painter) *d2d.Brush {
         return p.brush.asBrush();
@@ -4881,15 +4888,26 @@ pub const Painter = struct {
         p.rt.drawLine(.{ .x = x, .y = y0 }, .{ .x = x, .y = y1 }, p.b(), 1);
     }
     pub fn text(p: Painter, s: []const u16, f: *dwrite.TextFormat, r: d2d.RectF, c: d2d.ColorF) void {
+        const t0 = if (benchmode.profile) benchmode.qpc() else 0;
+        defer if (benchmode.profile) {
+            benchmode.text_ticks += benchmode.qpc() - t0;
+        };
         p.brush.setColor(c);
-        p.rt.drawText(s, f, r, p.b(), d2d.DRAW_TEXT_OPTIONS_CLIP | d2d.DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        const opts = d2d.DRAW_TEXT_OPTIONS_CLIP | d2d.DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+        // 和 DrawText 一样：布局框就是 r，原点在左上角，CLIP 裁到这个框
+        if (p.tc) |tc| if (tc.get(p.gpa.?, p.dw.?, s, f, r.right - r.left, r.bottom - r.top)) |layout| {
+            p.rt.drawTextLayout(.{ .x = r.left, .y = r.top }, layout, p.b(), opts);
+            return;
+        };
+        p.rt.drawText(s, f, r, p.b(), opts);
     }
 };
 
 fn paint(self: *App) void {
     const frame_t0 = if (self.bench != null) benchmode.qpc() else 0;
     const rt = self.gfx.ensureTarget(self.hwnd, self.dpi) catch return;
-    const p: Painter = .{ .rt = rt, .brush = self.gfx.brush.? };
+    self.text_cache.beginFrame(self.gpa);
+    const p: Painter = .{ .rt = rt, .brush = self.gfx.brush.?, .tc = &self.text_cache, .dw = self.gfx.dw, .gpa = self.gpa };
     const pal = self.pal;
     const animating = self.stepScrollAnimation();
     const hit = if (self.drop_hit != .none) self.drop_hit else self.currentHit();
@@ -4935,6 +4953,7 @@ fn paint(self: *App) void {
 fn benchAfterPaint(self: *App, b: *benchmode.Startup, frame_t0: i64, cpu_end: i64) void {
     if (b.done) return;
     if (b.first_frame_ms == null) b.first_frame_ms = benchmode.msBetween(benchmode.t0_qpc, benchmode.qpc());
+    benchmode.text_misses = self.text_cache.misses;
     b.onFrame(frame_t0, cpu_end);
     switch (self.status) {
         // 这一帧已经画出了完整列表
@@ -4949,6 +4968,9 @@ fn benchAfterPaint(self: *App, b: *benchmode.Startup, frame_t0: i64, cpu_end: i6
             // scroll / scroll-grid（和 Arke 一样）：列出后每帧往下滚 40 行（大图标 2 排），滚到底结束
             if (!b.scrolling) {
                 b.scrolling = true;
+                benchmode.profile = true;
+                benchmode.text_ticks = 0;
+                benchmode.icon_ticks = 0;
                 if (b.mode == .@"scroll-grid") grid.setView(self, .large);
                 self.jumpTo(0);
             } else if (self.scroll >= self.maxScroll() - 0.5 or self.list.rows() == 0) {
@@ -5430,6 +5452,10 @@ pub fn iconAsk(self: *App, name_in: []const u16, base: []const u16, a: core.entr
 }
 
 pub fn drawSystemIcon(self: *App, p: Painter, ask: icons_mod.Ask, x: f32, cy: f32, opacity: f32) bool {
+    const t0 = if (benchmode.profile) benchmode.qpc() else 0;
+    defer if (benchmode.profile) {
+        benchmode.icon_ticks += benchmode.qpc() - t0;
+    };
     if (!self.icons.draw(p.rt, self.gfx.target_gen, self.dpi / 96.0, ask, x, cy - 8, opacity)) return false;
     self.icons.drawOverlay(p.rt, self.gfx.target_gen, self.dpi / 96.0, ask, x, cy - 8, opacity);
     return true;

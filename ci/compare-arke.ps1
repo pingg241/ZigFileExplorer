@@ -236,6 +236,9 @@ Add-Table '滚动 10 万项文件夹（详细信息视图，每帧 40 行，滚�
     , @('scroll_over_33ms', '超过 33 ms 的帧', '帧')
     , @('frame_cpu_ms', '每帧 CPU 时间 p50', 'ms')
     , @('frame_cpu_p90_ms', '每帧 CPU 时间 p90', 'ms')
+    , @('frame_text_ms', '其中文字（zfe 自己拆的）p50', 'ms')
+    , @('frame_icon_ms', '其中图标（zfe 自己拆的）p50', 'ms')
+    , @('text_layouts_built', '每帧新排版的文字（zfe）p50', '项')
     , @('peak_mb', '峰值内存', 'MB')
 )
 
@@ -269,6 +272,9 @@ Add-Table '大图标滚动 2000 张图片（每帧 2 排，边滚边出缩略图
     , @('scroll_over_33ms', '超过 33 ms 的帧', '帧')
     , @('frame_cpu_ms', '每帧 CPU 时间 p50', 'ms')
     , @('frame_cpu_p90_ms', '每帧 CPU 时间 p90', 'ms')
+    , @('frame_text_ms', '其中文字（zfe 自己拆的）p50', 'ms')
+    , @('frame_icon_ms', '其中图标（zfe 自己拆的）p50', 'ms')
+    , @('text_layouts_built', '每帧新排版的文字（zfe）p50', '项')
     , @('peak_mb', '峰值内存', 'MB')
 )
 

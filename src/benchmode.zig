@@ -64,6 +64,13 @@ pub fn parse(args: []const [:0]const u8) ?Args {
 
 /// main() 开头记下的时刻。
 pub var t0_qpc: i64 = 0;
+
+/// scroll / scroll-grid 滚动时打开：界面把每帧花在文字、图标上的时间累加到这里，onFrame 取走清零。
+pub var profile: bool = false;
+pub var text_ticks: i64 = 0;
+pub var icon_ticks: i64 = 0;
+/// 这一帧文字排版缓存没命中、新排版的条数
+pub var text_misses: u32 = 0;
 pub var t0_unix_ms: f64 = 0;
 
 pub fn markStart() void {
@@ -234,6 +241,9 @@ pub const Startup = struct {
     loading_frames: std.ArrayList(f64) = .empty,
     scroll_frames: std.ArrayList(f64) = .empty,
     scroll_cpu: std.ArrayList(f64) = .empty,
+    scroll_text: std.ArrayList(f64) = .empty,
+    scroll_icon: std.ArrayList(f64) = .empty,
+    scroll_misses: std.ArrayList(f64) = .empty,
 
     /// 记一帧：frame_t0 是开始画的时刻，cpu_end 是画完、交给 Direct2D 提交之前。
     pub fn onFrame(s: *Startup, frame_t0: i64, cpu_end: i64) void {
@@ -242,6 +252,11 @@ pub const Startup = struct {
             if (s.scrolling) {
                 s.scroll_frames.append(s.gpa, interval) catch {};
                 s.scroll_cpu.append(s.gpa, msBetween(frame_t0, cpu_end)) catch {};
+                s.scroll_text.append(s.gpa, msBetween(0, text_ticks)) catch {};
+                s.scroll_icon.append(s.gpa, msBetween(0, icon_ticks)) catch {};
+                s.scroll_misses.append(s.gpa, @floatFromInt(text_misses)) catch {};
+                text_ticks = 0;
+                icon_ticks = 0;
             } else s.loading_frames.append(s.gpa, interval) catch {};
         }
         s.last_frame = frame_t0;
@@ -291,11 +306,26 @@ pub const Startup = struct {
         }
         text.print(a, "scroll_frames_over_33ms: {d}\n", .{over}) catch {};
         statsLine(&text, a, "frame_cpu", s.scroll_cpu.items);
+        statsLine(&text, a, "frame_text", s.scroll_text.items);
+        statsLine(&text, a, "frame_icon", s.scroll_icon.items);
+        statsLine(&text, a, "text_layouts_built", s.scroll_misses.items);
         // 单值键：脚本直接读
         const iv = s.scroll_frames.items;
         const cpu = s.scroll_cpu.items;
         std.mem.sort(f64, iv, {}, std.sort.asc(f64));
         std.mem.sort(f64, cpu, {}, std.sort.asc(f64));
+        const tx = s.scroll_text.items;
+        const ic = s.scroll_icon.items;
+        const ms = s.scroll_misses.items;
+        std.mem.sort(f64, tx, {}, std.sort.asc(f64));
+        std.mem.sort(f64, ic, {}, std.sort.asc(f64));
+        std.mem.sort(f64, ms, {}, std.sort.asc(f64));
+        if (tx.len > 0 and ic.len > 0 and ms.len > 0) text.print(a,
+            \\frame_text_ms: {d:.2}
+            \\frame_icon_ms: {d:.2}
+            \\text_layouts_built: {d:.0}
+            \\
+        , .{ pct(tx, 0.5), pct(ic, 0.5), pct(ms, 0.5) }) catch {};
         if (iv.len > 0 and cpu.len > 0) text.print(a,
             \\scroll_frame_count: {d}
             \\scroll_interval_p50_ms: {d:.2}

@@ -7,6 +7,7 @@ const dirscan = @import("dirscan.zig");
 const win32 = @import("win32.zig");
 const d2d = @import("d2d.zig");
 const dwrite = @import("dwrite.zig");
+const textcache = @import("textcache.zig");
 const nt = @import("nt.zig");
 const fastdelete = @import("fastdelete.zig");
 const shell = @import("shell.zig");
@@ -135,12 +136,50 @@ test "Direct2D：在隐藏窗口上完整画一帧（核对 vtable 槽位）" {
     rt.drawRoundedRectangle(.{ .rect = .{ .left = 60, .top = 30, .right = 120, .bottom = 50 }, .radiusX = 4, .radiusY = 4 }, b, 1);
     rt.fillEllipse(.{ .point = .{ .x = 150, .y = 40 }, .radiusX = 3, .radiusY = 3 }, b);
     rt.drawText(L("你好 zfe 😀"), fmt, .{ .left = 0, .top = 70, .right = 200, .bottom = 90 }, b, d2d.DRAW_TEXT_OPTIONS_CLIP | d2d.DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    // 排版缓存的画法（DrawTextLayout 槽位 28，带 CLIP）
+    var tc: textcache.Cache = .{};
+    defer tc.deinit(t.allocator);
+    tc.beginFrame(t.allocator);
+    const layout = tc.get(t.allocator, dw, L("你好 zfe 😀"), fmt, 200, 20) orelse return error.TestUnexpectedResult;
+    rt.drawTextLayout(.{ .x = 0, .y = 70 }, layout, b, d2d.DRAW_TEXT_OPTIONS_CLIP | d2d.DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     rt.popClip();
     const hr = rt.endDraw();
     if (hr < 0) {
         std.debug.print("EndDraw HRESULT = 0x{x}\n", .{@as(u32, @bitCast(hr))});
         return error.TestUnexpectedResult;
     }
+}
+
+test "文字排版缓存：同文字同框命中，换框或换文字重排，超量时清掉旧的" {
+    const dw = try dwrite.Factory.create();
+    defer dw.release();
+    const fmt = try dw.createTextFormat(L("Segoe UI"), dwrite.FONT_WEIGHT_NORMAL, 12, L("zh-cn"));
+    defer fmt.release();
+    var tc: textcache.Cache = .{};
+    defer tc.deinit(t.allocator);
+    tc.beginFrame(t.allocator);
+    var buf = [_]u16{ 'a', 'b', 'c' };
+    const a1 = tc.get(t.allocator, dw, &buf, fmt, 100, 20).?;
+    buf[0] = 'x'; // 调用方的缓冲区被改写，缓存里的键不能跟着变
+    const x1 = tc.get(t.allocator, dw, &buf, fmt, 100, 20).?;
+    try t.expect(a1 != x1);
+    try t.expectEqual(a1, tc.get(t.allocator, dw, L("abc"), fmt, 100, 20).?);
+    try t.expect(a1 != tc.get(t.allocator, dw, L("abc"), fmt, 50, 20).?);
+    try t.expectEqual(@as(u32, 3), tc.misses);
+    try t.expect(tc.get(t.allocator, dw, L("abc"), fmt, -1, 20) == null);
+    // 超过上限：两帧没用到的都清掉，刚用过的留着
+    for (0..textcache.soft_cap + 10) |i| {
+        var narrow: [8]u8 = undefined;
+        const n = std.fmt.bufPrint(&narrow, "{d:0>8}", .{i}) catch unreachable;
+        var wide: [8]u16 = undefined;
+        for (n, 0..) |ch, k| wide[k] = ch;
+        _ = tc.get(t.allocator, dw, &wide, fmt, 100, 20).?;
+    }
+    tc.beginFrame(t.allocator);
+    _ = tc.get(t.allocator, dw, L("abc"), fmt, 100, 20).?;
+    tc.beginFrame(t.allocator);
+    tc.beginFrame(t.allocator);
+    try t.expect(tc.map.count() <= 1);
 }
 
 test "DWM：深色标题栏和标题栏颜色（Windows 11 22000+ 才支持）" {

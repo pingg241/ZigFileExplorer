@@ -527,7 +527,7 @@ fn paintText(self: *App, p: App.Painter, box: d2d.RectF, chars: []const u16, tru
     p.rt.pushClip(box);
     defer p.rt.popClip();
     p.brush.setColor(pal.text);
-    p.rt.drawTextLayout(.{ .x = box.left, .y = box.top - pv.scroll }, layout, p.b());
+    p.rt.drawTextLayout(.{ .x = box.left, .y = box.top - pv.scroll }, layout, p.b(), 0);
     if (truncated) {
         const y = box.top - pv.scroll + pv.layout_h - 22;
         p.text(L("（只显示文件开头的一部分）"), self.gfx.text, .{ .left = box.left, .top = y, .right = box.right, .bottom = y + 20 }, pal.text3);
