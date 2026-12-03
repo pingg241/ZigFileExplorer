@@ -59,7 +59,7 @@ function Read-Report([string] $path) {
     $values = @{}
     if (Test-Path $path) {
         foreach ($line in Get-Content $path) {
-            if ($line -match '^([a-z_]+): (-?[0-9.]+)$') { $values[$Matches[1]] = [double] $Matches[2] }
+            if ($line -match '^([a-z0-9_]+): (-?[0-9.]+)$') { $values[$Matches[1]] = [double] $Matches[2] }
         }
     }
     return $values
