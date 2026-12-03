@@ -282,7 +282,8 @@ pub fn cycle(self: *App, delta: isize) void {
 
 fn tabWidth(self: *const App) f32 {
     const n: f32 = @floatFromInt(count(self));
-    const avail = self.width - x0 - new_w - 140; // 右边留出拖动窗口的空白
+    // 右边留出标题栏按钮和一段拖动窗口的空白
+    const avail = self.width - x0 - new_w - self.caption_w - 48;
     return std.math.clamp(avail / n, tab_min_w, tab_max_w);
 }
 
@@ -452,8 +453,7 @@ pub fn openCurrent(self: *App) void {
 
 pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
     const pal = self.pal;
-    // Mica 打开时这里保持透明（App.paint 已经清成全透明）
-    if (!self.mica) p.fill(.{ .left = 0, .top = 0, .right = self.width, .bottom = height }, pal.tabstrip);
+    // 这里是标题栏：保持透明（App.paint 已经清成全透明），DWM 在下面画标题栏颜色或 Mica
     for (0..count(self)) |i| {
         const r = tabRect(self, i);
         const active = i == self.tabs.active;

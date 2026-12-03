@@ -35,6 +35,8 @@ const item_pad: f32 = 7;
 const chev_w: f32 = 16;
 const overflow_w: f32 = 26;
 const inset: f32 = 3;
+/// 最前面当前位置的小图标（Windows 11 资源管理器地址栏左端那个）占的宽度
+const lead_w: f32 = 26;
 const computer = L("此电脑");
 /// Segoe Fluent Icons / MDL2 Assets 的 ChevronRight（E76C）。
 const glyph_chevron_right: u16 = 0xE76C;
@@ -70,7 +72,7 @@ fn label(self: *const App, i: usize) []const u16 {
 /// 从第几段开始显示（前面的收进“«”）。
 fn firstVisible(self: *const App) usize {
     const a = self.addressRect();
-    const avail = a.right - a.left - 2 * inset;
+    const avail = a.right - a.left - 2 * inset - lead_w;
     const items = self.crumbs.items;
     var first = items.len;
     var total: f32 = 0;
@@ -116,7 +118,7 @@ fn boxes(self: *const App, first: usize) Boxes {
     return .{
         .self = self,
         .i = first,
-        .x = a.left + inset + @as(f32, if (first > 0) overflow_w else 0),
+        .x = a.left + inset + lead_w + @as(f32, if (first > 0) overflow_w else 0),
         .right = a.right - inset,
         .top = a.top + inset,
         .bottom = a.bottom - inset,
@@ -125,7 +127,7 @@ fn boxes(self: *const App, first: usize) Boxes {
 
 fn overflowRect(self: *const App) d2d.RectF {
     const a = self.addressRect();
-    return .{ .left = a.left + inset, .top = a.top + inset, .right = a.left + inset + overflow_w - 2, .bottom = a.bottom - inset };
+    return .{ .left = a.left + inset + lead_w, .top = a.top + inset, .right = a.left + inset + lead_w + overflow_w - 2, .bottom = a.bottom - inset };
 }
 
 fn inside(r: d2d.RectF, x: f32) bool {
@@ -160,6 +162,11 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
     p.strokeRound(App.insetRect(a, 0.5), App.corner, if (editing) pal.accent else if (isAddressHit(hit)) pal.text3 else pal.field_border, 1);
     if (editing) return; // 输入框盖在上面
 
+    // 当前位置的图标（取不到就画通用的文件夹）
+    const ix = a.left + inset + 5;
+    const cy = (a.top + a.bottom) / 2;
+    if (!self.drawSystemIcon(p, locationAsk(self), ix, cy, 1)) App.drawFolderIcon(p, pal, ix, cy);
+
     const first = firstVisible(self);
     if (first > 0) {
         const r = overflowRect(self);
@@ -183,6 +190,18 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
             p.text(L("›"), self.gfx.address, b.chev, pal.text2);
         }
     }
+}
+
+/// 地址栏左端那个图标：此电脑、驱动器、虚拟位置（::{CLSID}）、普通文件夹各取各的。
+fn locationAsk(self: *const App) @import("icons.zig").Ask {
+    const p = self.path.items;
+    if (p.len == 0) return .{ .kind = .shell, .id = L("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") };
+    if (p.len >= 2 and p[0] == ':' and p[1] == ':') return .{ .kind = .shell, .id = p };
+    if (p.len <= 3 and p.len >= 2 and p[1] == ':') return .{ .kind = .drive, .id = p[0..2] };
+    const trimmed = std.mem.trimEnd(u16, p, L("\\"));
+    const cut = std.mem.lastIndexOfScalar(u16, trimmed, '\\') orelse return .{ .kind = .folder };
+    if (cut == 0) return .{ .kind = .folder };
+    return .{ .kind = .file, .dir = trimmed[0..cut], .id = trimmed[cut + 1 ..], .attrs = win32.FILE_ATTRIBUTE_DIRECTORY };
 }
 
 /// 左键按下地址栏。

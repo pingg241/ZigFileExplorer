@@ -272,7 +272,7 @@ const Cells = struct {
         } else if (hovered) {
             p.fillRound(bg, App.corner, pal.hover);
         }
-        if (is_focus and !selected and self.focused) p.strokeRound(App.insetRect(bg, 0.5), App.corner, pal.text3, 1);
+        if (is_focus and !selected and self.focused and self.kb_cues) p.strokeRound(App.insetRect(bg, 0.5), App.corner, pal.text3, 1);
 
         defer if (self.view_opts.check_boxes and (selected or hovered)) App.drawCheck(p, pal, checkRect(self, r), selected);
         if (c.horiz) {

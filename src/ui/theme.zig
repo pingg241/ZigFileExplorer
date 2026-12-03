@@ -172,7 +172,13 @@ pub fn current() *const Palette {
 /// 让非客户区（标题栏）和当前配色一致。失败（Windows 10 等）就保持系统默认样子。
 /// `mica` 时标题栏颜色交还给系统（DWMWA_COLOR_DEFAULT），整个窗口后面铺 Mica Alt，
 /// 并把框架扩展到整个客户区，标签栏画成透明就能透出 Mica；见文件头的说明。
-pub fn applyToWindow(hwnd: win32.HWND, p: *const Palette, mica: bool) void {
+///
+/// 标签页画在标题栏里（App 处理 WM_NCCALCSIZE 去掉了系统标题栏），最小化 / 最大化 / 关闭按钮仍由 DWM 画：
+/// 不用 Mica 时也把框架往客户区顶部扩展 `top_px`（标签栏的高度），那一条画成透明就露出标题栏颜色和按钮。
+/// https://learn.microsoft.com/en-us/windows/win32/dwm/customframe
+/// "For the extended frames to be visible, the regions underlying each of the extended frame's sides
+///  must have pixel data with an alpha value of 0."
+pub fn applyToWindow(hwnd: win32.HWND, p: *const Palette, mica: bool, top_px: i32) void {
     const use_dark: i32 = @intFromBool(p.dark); // BOOL
     _ = win32.DwmSetWindowAttribute(hwnd, win32.DWMWA_USE_IMMERSIVE_DARK_MODE, &use_dark, @sizeOf(i32));
     const caption: u32 = if (mica) win32.DWMWA_COLOR_DEFAULT else p.caption;
@@ -185,7 +191,7 @@ pub fn applyToWindow(hwnd: win32.HWND, p: *const Palette, mica: bool) void {
     const m: win32.MARGINS = if (mica)
         .{ .cxLeftWidth = -1, .cxRightWidth = -1, .cyTopHeight = -1, .cyBottomHeight = -1 }
     else
-        .{ .cxLeftWidth = 0, .cxRightWidth = 0, .cyTopHeight = 0, .cyBottomHeight = 0 };
+        .{ .cxLeftWidth = 0, .cxRightWidth = 0, .cyTopHeight = top_px, .cyBottomHeight = 0 };
     _ = win32.DwmExtendFrameIntoClientArea(hwnd, &m);
 }
 

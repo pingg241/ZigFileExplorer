@@ -32,6 +32,10 @@ const id_refresh: u32 = 0x8300;
 const id_show: u32 = 0x8400; // + Show
 const id_folder_options: u32 = 0x8501;
 const id_manage_lib: u32 = 0x8500;
+const id_new_folder: u32 = 0x8502;
+const id_pane_preview: u32 = 0x8503;
+const id_pane_details: u32 = 0x8504;
+const id_more: usize = 0x8600; // + more_items 的序号
 /// “查看 → 显示”里的开关（Win11 资源管理器命令栏“查看 → 显示”那几项）
 const Show = enum(u32) { check_boxes, ext, hidden };
 
@@ -52,23 +56,28 @@ fn check(on: bool) u32 {
     return if (on) win32.MF_CHECKED | win32.MFT_RADIOCHECK else 0;
 }
 
-fn viewMenus(self: *App, menu: win32.HMENU) void {
-    const view = win32.CreatePopupMenu() orelse return;
-    for (std.enums.values(grid.View)) |v| append8(view, check(self.view == v), id_view + @as(u32, @backingInt(v)), v.label());
-    _ = win32.AppendMenuW(view, win32.MF_SEPARATOR, 0, null);
-    const tick = struct {
-        fn f(on: bool) u32 {
-            return if (on) win32.MF_CHECKED else 0;
-        }
-    }.f;
-    append(view, tick(self.view_opts.check_boxes), id_show + @backingInt(Show.check_boxes), L("项目复选框"));
-    append(view, tick(self.view_opts.show_ext), id_show + @backingInt(Show.ext), L("文件扩展名"));
-    append(view, tick(self.view_opts.show_hidden), id_show + @backingInt(Show.hidden), L("隐藏的项目"));
-    _ = win32.AppendMenuW(view, win32.MF_SEPARATOR, 0, null);
-    append(view, 0, id_folder_options, L("选项(&O)..."));
-    append(menu, win32.MF_POPUP, @intFromPtr(view), L("查看"));
+fn tick(on: bool) u32 {
+    return if (on) win32.MF_CHECKED else 0;
+}
 
-    const sort = win32.CreatePopupMenu() orelse return;
+/// 各种视图（单选）
+fn fillViews(self: *App, view: win32.HMENU) void {
+    for (std.enums.values(grid.View)) |v| append8(view, check(self.view == v), id_view + @as(u32, @backingInt(v)), v.label());
+}
+
+/// “显示”里的开关（Win11 资源管理器命令栏“查看 → 显示”那几项）
+fn fillShow(self: *App, menu: win32.HMENU, panes: bool) void {
+    if (panes) {
+        append(menu, tick(self.preview.on and self.preview.mode == .details), id_pane_details, L("详细信息窗格"));
+        append(menu, tick(self.preview.on and self.preview.mode == .preview), id_pane_preview, L("预览窗格"));
+        _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    }
+    append(menu, tick(self.view_opts.check_boxes), id_show + @backingInt(Show.check_boxes), L("项目复选框"));
+    append(menu, tick(self.view_opts.show_ext), id_show + @backingInt(Show.ext), L("文件扩展名"));
+    append(menu, tick(self.view_opts.show_hidden), id_show + @backingInt(Show.hidden), L("隐藏的项目"));
+}
+
+fn fillSort(self: *App, sort: win32.HMENU) void {
     append(sort, check(self.sort_key == .name), id_sort, L("名称"));
     for (self.columns.slice(), 0..) |c, i| {
         const k = columns_mod.sortKey(c.kind) orelse continue;
@@ -77,9 +86,9 @@ fn viewMenus(self: *App, menu: win32.HMENU) void {
     _ = win32.AppendMenuW(sort, win32.MF_SEPARATOR, 0, null);
     append(sort, check(self.sort_dir == .asc), id_asc, L("递增"));
     append(sort, check(self.sort_dir == .desc), id_desc, L("递减"));
-    append(menu, win32.MF_POPUP, @intFromPtr(sort), L("排序方式"));
+}
 
-    const group = win32.CreatePopupMenu() orelse return;
+fn fillGroup(self: *App, group: win32.HMENU) void {
     for (std.enums.values(core.groups.Key)) |k| {
         if (k == .none or k == .section) continue; // “位置”只在主文件夹里
         // 属性列（尺寸、作者……）和资源管理器一样：列打开了（或正按它分组）才列出来
@@ -88,12 +97,123 @@ fn viewMenus(self: *App, menu: win32.HMENU) void {
     }
     _ = win32.AppendMenuW(group, win32.MF_SEPARATOR, 0, null);
     append(group, check(self.group_by == .none), id_group, L("（无）"));
+}
+
+fn viewMenus(self: *App, menu: win32.HMENU) void {
+    const view = win32.CreatePopupMenu() orelse return;
+    fillViews(self, view);
+    _ = win32.AppendMenuW(view, win32.MF_SEPARATOR, 0, null);
+    fillShow(self, view, false);
+    _ = win32.AppendMenuW(view, win32.MF_SEPARATOR, 0, null);
+    append(view, 0, id_folder_options, L("选项(&O)..."));
+    append(menu, win32.MF_POPUP, @intFromPtr(view), L("查看"));
+
+    const sort = win32.CreatePopupMenu() orelse return;
+    fillSort(self, sort);
+    append(menu, win32.MF_POPUP, @intFromPtr(sort), L("排序方式"));
+
+    const group = win32.CreatePopupMenu() orelse return;
+    fillGroup(self, group);
     append(menu, win32.MF_POPUP, @intFromPtr(group), L("分组依据"));
 
     append(menu, 0, id_refresh, L("刷新"));
     // 库里的空白处（菜单是默认保存位置那个文件夹的）：多一项“管理库”
     if (libview.inLibrary(self)) append(menu, 0, id_manage_lib, L("管理库(&M)..."));
     _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+}
+
+/// 命令栏的下拉菜单：弹在按钮下面，选中的是自己的命令就执行。
+fn track(self: *App, menu: win32.HMENU, pt: win32.POINT) void {
+    const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD, pt.x, pt.y, self.hwnd, null);
+    if (cmd > 0) own(self, @intCast(cmd));
+}
+
+/// 命令栏“排序”：排序方式、递增递减，再加“分组依据”子菜单（Win11 资源管理器的排法）。
+pub fn showSort(self: *App, pt: win32.POINT) void {
+    const menu = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(menu);
+    fillSort(self, menu);
+    _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    const group = win32.CreatePopupMenu() orelse return;
+    fillGroup(self, group);
+    append(menu, win32.MF_POPUP, @intFromPtr(group), L("分组依据"));
+    track(self, menu, pt);
+}
+
+/// 命令栏“查看”：各种视图，再加“显示”子菜单（窗格、复选框、扩展名、隐藏项）。
+pub fn showView(self: *App, pt: win32.POINT) void {
+    const menu = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(menu);
+    fillViews(self, menu);
+    _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    const show_menu = win32.CreatePopupMenu() orelse return;
+    fillShow(self, show_menu, true);
+    append(menu, win32.MF_POPUP, @intFromPtr(show_menu), L("显示"));
+    track(self, menu, pt);
+}
+
+/// 命令栏“…”：资源管理器放在这里的那几项。
+const more_items = [_]struct { cmd: @import("palette.zig").Cmd, text: []const u8 }{
+    .{ .cmd = .undo, .text = "撤销" },
+    .{ .cmd = .redo, .text = "重做" },
+    .{ .cmd = .select_all, .text = "全选" },
+    .{ .cmd = .select_none, .text = "全部取消" },
+    .{ .cmd = .invert_selection, .text = "反向选择" },
+    .{ .cmd = .copy_path, .text = "复制路径" },
+    .{ .cmd = .terminal, .text = "在终端中打开" },
+    .{ .cmd = .properties, .text = "属性" },
+    .{ .cmd = .folder_options, .text = "选项" },
+};
+
+pub fn showMore(self: *App, pt: win32.POINT) void {
+    const menu = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(menu);
+    for (more_items, 0..) |it, i| {
+        append8(menu, 0, id_more + i, it.text);
+        // 撤销重做、选择、路径和终端、属性选项各成一组
+        if (i == 1 or i == 4 or i == 6) _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+    }
+    const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD, pt.x, pt.y, self.hwnd, null);
+    if (cmd <= 0) return;
+    const i: usize = @as(usize, @intCast(cmd)) -% id_more;
+    if (i < more_items.len) self.runCommand(more_items[i].cmd);
+}
+
+/// 命令栏“新建”：最上面“文件夹”（自己做，能撤销），下面是系统的“新建”菜单（ShellNew 各类型、快捷方式）。
+pub fn showNew(self: *App, pt: win32.POINT) void {
+    const menu = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(menu);
+    append(menu, 0, id_new_folder, L("文件夹"));
+    var buf: [core.path.max_len + 1]u16 = undefined;
+    const path = self.currentPathZ(&buf);
+    var newcm: ?*shell.IContextMenu = null;
+    defer if (newcm) |n| n.release();
+    if (path) |p| {
+        if (shell.newMenu(p)) |n| {
+            _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+            if (n.queryContextMenuAt(menu, @intCast(@max(0, win32.GetMenuItemCount(menu))), new_first, new_last, shell.CMF_NORMAL)) {
+                newcm = n;
+            } else |_| n.release();
+        } else |_| {}
+    }
+    if (newcm) |n| self.menu_handler_new = .init(n);
+    defer self.menu_handler_new.deinit();
+    const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD, pt.x, pt.y, self.hwnd, null);
+    if (cmd <= 0) return;
+    const id: u32 = @intCast(cmd);
+    if (id == id_new_folder) return self.newFolder();
+    if (id >= new_first and id <= new_last) {
+        const n = newcm orelse return;
+        const p = path orelse return;
+        var vb: [32]u16 = undefined;
+        if (n.verb(id - new_first, &vb)) |v| {
+            if (std.ascii.eqlIgnoreCase(std.mem.sliceAsBytes(v), std.mem.sliceAsBytes(L("NewFolder")))) return self.newFolder();
+        }
+        shell.invokeId(n, self.hwnd, id, new_first, pt, 0) catch |e| return self.shellFailed("新建", e);
+        var nb: [260]u16 = undefined;
+        if (newItem(self, p, &nb)) |name| self.keepNew(p, name, true);
+        self.reloadSilent();
+    }
 }
 
 /// 菜单里有没有叫“新建”（New）的子菜单（文件夹背景菜单自己带的情况）。
@@ -185,6 +305,8 @@ fn own(self: *App, id: u32) void {
         id_refresh => self.refresh() catch |e| self.report(e),
         id_manage_lib => libview.manageFocused(self),
         id_folder_options => self.runCommand(.folder_options),
+        id_pane_preview => self.runCommand(.preview),
+        id_pane_details => self.runCommand(.details_pane),
         id_show...id_show + 0xFF => {
             const sh = std.enums.fromInt(Show, id - id_show) orelse return;
             self.runCommand(switch (sh) {

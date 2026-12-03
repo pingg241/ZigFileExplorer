@@ -67,6 +67,7 @@ const cloudroots = @import("../platform/win/cloudroots.zig");
 const drivesview = @import("drivesview.zig");
 const bgmenu = @import("bgmenu.zig");
 const fullscreen = @import("fullscreen.zig");
+const cmdbar = @import("cmdbar.zig");
 
 const entries = core.entries;
 const Allocator = std.mem.Allocator;
@@ -79,8 +80,8 @@ const App = @This();
 /// 最上面的标签栏
 pub const tabs_h: f32 = tabs_mod.height;
 pub const toolbar_h: f32 = 48;
-/// 标签栏 + 工具栏，下面是导航窗格和文件列表
-pub const chrome_h: f32 = tabs_h + toolbar_h;
+/// 标签栏 + 工具栏（地址栏那一行）+ 命令栏，下面是导航窗格和文件列表
+pub const chrome_h: f32 = tabs_h + toolbar_h + cmdbar.height;
 const header_h: f32 = 32;
 const row_h: f32 = 28;
 pub const row_height = row_h;
@@ -145,6 +146,10 @@ const glyph_chevron_down: u16 = 0xE70D;
 pub const Hit = union(enum) {
     none,
     button: Button,
+    /// 命令栏按钮（cmdbar.zig）
+    cmd: cmdbar.Item,
+    /// 状态栏右端的视图切换：true = 大图标，false = 详细信息
+    status_view: bool,
     /// 地址栏空白处（点击进入路径输入）
     address,
     /// 面包屑的第几段 / 段后的箭头 / 最前面的“«”
@@ -360,6 +365,10 @@ ext_cache: settings_mod.ExtCache = .{},
 theme_mode: settings_mod.ThemeMode = .system,
 /// 窗口后面铺着 Mica（theme.micaWanted），标签栏画成透明
 mica: bool = false,
+/// 系统标题栏按钮（最小化 / 最大化 / 关闭）占的宽度（DIP），标签页不画到它们下面
+caption_w: f32 = 138,
+/// 用过键盘（还没再点鼠标）：这时才画焦点框，和资源管理器一样
+kb_cues: bool = false,
 
 typeahead: [64]u16 = undefined,
 typeahead_len: usize = 0,
@@ -426,12 +435,13 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
     ) orelse return error.CreateWindowFailed;
 
     self.mica = theme.micaWanted();
-    self.gfx.alpha = self.mica;
-    theme.applyToWindow(self.hwnd, self.pal, self.mica); // 在显示之前设置，避免标题栏先白后黑
-    self.loader = try gpa.create(loader_mod.Loader);
-    self.loader.* = .{ .gpa = gpa, .hwnd = self.hwnd };
+    // 标签栏总是透明（露出标题栏颜色或 Mica，以及 DWM 画的标题栏按钮），所以渲染目标总带 alpha
+    self.gfx.alpha = true;
     self.dpi = @floatFromInt(win32.GetDpiForWindow(self.hwnd));
     if (self.dpi == 0) self.dpi = 96;
+    theme.applyToWindow(self.hwnd, self.pal, self.mica, self.frameTopPx()); // 在显示之前设置，避免标题栏先白后黑
+    self.loader = try gpa.create(loader_mod.Loader);
+    self.loader.* = .{ .gpa = gpa, .hwnd = self.hwnd };
     // 用系统图像列表的程序启动时要调 FileIconInit（不然第三方覆盖图标进不了本进程的图像列表）
     _ = @import("../platform/win/overlays.zig").fileIconInit(true);
     self.icons.init(gpa, self.hwnd);
@@ -442,6 +452,8 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
     self.syncClientSize();
     try self.navigate(start_path, .no_history);
     self.drop_target = dragdrop.Target.register(gpa, self.hwnd, .{ .ctx = self, .resolve = resolveDrop, .done = dropDone });
+    // 让 WM_NCCALCSIZE 立刻生效（文档：处理结果要到客户区需要重算大小时才看得到）
+    _ = win32.SetWindowPos(self.hwnd, null, 0, 0, 0, 0, win32.SWP_NOMOVE | win32.SWP_NOSIZE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE | win32.SWP_FRAMECHANGED);
     _ = win32.ShowWindow(self.hwnd, win32.SW_SHOWDEFAULT);
     _ = win32.UpdateWindow(self.hwnd); // 立即画第一帧，避免先闪一下空白窗口
     quickpins.refresh(self, true);
@@ -1107,13 +1119,54 @@ fn onThemeMaybeChanged(self: *App) void {
 
 /// 重新设置标题栏 / Mica / 扩展框架。开关 Mica 时渲染目标的 alpha 模式跟着变，要重建。
 fn applyFrame(self: *App, mica: bool) void {
-    if (mica != self.mica) {
-        self.mica = mica;
-        self.gfx.alpha = mica;
-        self.gfx.discardTarget();
-    }
-    theme.applyToWindow(self.hwnd, self.pal, mica);
+    self.mica = mica;
+    theme.applyToWindow(self.hwnd, self.pal, mica, self.frameTopPx());
+    self.updateCaptionWidth();
     self.invalidate();
+}
+
+/// 不用 Mica 时框架往客户区顶部扩展多少像素：整条标签栏。
+fn frameTopPx(self: *const App) i32 {
+    return @intFromFloat(@round(tabs_h * self.dpi / 96));
+}
+
+/// 上边缘拖动调整大小的那一条（像素）：和系统边框一样粗。
+fn resizeBorderPx(self: *const App) i32 {
+    const d: u32 = @intFromFloat(self.dpi);
+    return win32.GetSystemMetricsForDpi(win32.SM_CYFRAME, d) + win32.GetSystemMetricsForDpi(win32.SM_CXPADDEDBORDER, d);
+}
+
+/// 问 DWM 标题栏按钮有多宽；取不到（旧系统）就按 Windows 11 的 3 × 46 DIP。
+fn updateCaptionWidth(self: *App) void {
+    var r: win32.RECT = undefined;
+    if (win32.DwmGetWindowAttribute(self.hwnd, win32.DWMWA_CAPTION_BUTTON_BOUNDS, &r, @sizeOf(win32.RECT)) >= 0 and r.right > r.left) {
+        self.caption_w = self.toDip(r.right - r.left);
+    } else self.caption_w = 138;
+}
+
+/// 标签页放进标题栏：去掉系统标题栏和上边框，左右下边框照旧（Windows Terminal 也是这么做的）。
+/// 最大化时窗口会超出屏幕一圈边框，上面要让出这么多，不然标签页被切掉。
+fn onNcCalcSize(self: *App, hwnd: win32.HWND, wp: win32.WPARAM, lp: win32.LPARAM) win32.LRESULT {
+    const params: *win32.NCCALCSIZE_PARAMS = @ptrFromInt(@as(usize, @bitCast(lp)));
+    const top = params.rgrc[0].top;
+    const r = win32.DefWindowProcW(hwnd, win32.WM_NCCALCSIZE, wp, lp);
+    if (r != 0) return r;
+    params.rgrc[0].top = top;
+    if (win32.IsZoomed(hwnd).toBool()) params.rgrc[0].top += self.resizeBorderPx();
+    return 0;
+}
+
+/// 系统给的边框（左右下）照用；客户区最上面一条是“上边框”；标签栏里没有标签页的地方当标题栏（拖动、双击最大化、右键系统菜单）。
+fn onNcHitTest(self: *App, hwnd: win32.HWND, wp: win32.WPARAM, lp: win32.LPARAM) win32.LRESULT {
+    const r = win32.DefWindowProcW(hwnd, win32.WM_NCHITTEST, wp, lp);
+    if (r != win32.HTCLIENT) return r;
+    var pt: win32.POINT = .{ .x = win32.xParam(lp), .y = win32.yParam(lp) };
+    _ = win32.ScreenToClient(hwnd, &pt);
+    if (!win32.IsZoomed(hwnd).toBool() and pt.y >= 0 and pt.y < self.resizeBorderPx()) return win32.HTTOP;
+    const x = self.toDip(pt.x);
+    const y = self.toDip(pt.y);
+    if (y < tabs_h and self.hitTest(x, y) == .none) return win32.HTCAPTION;
+    return win32.HTCLIENT;
 }
 
 // ======================================================================== 几何
@@ -1260,7 +1313,7 @@ fn colRect(self: *const App, i: usize) struct { left: f32, right: f32 } {
 
 pub fn addressRect(self: *const App) d2d.RectF {
     const left = Button.refresh.rect().right + 8;
-    return .{ .left = left, .top = btn_y, .right = @max(left + 40, preview_mod.buttonRect(self).left - 6), .bottom = btn_y + btn_size };
+    return .{ .left = left, .top = btn_y, .right = @max(left + 40, self.searchRect().left - 8), .bottom = btn_y + btn_size };
 }
 
 /// 工具栏最右边的搜索框。
@@ -1335,6 +1388,14 @@ fn thumbRect(self: *const App, wide: bool) ?d2d.RectF {
 fn hitTest(self: *const App, x: f32, y: f32) Hit {
     if (x < 0 or y < 0 or x >= self.width or y >= self.height) return .none;
     if (y < tabs_h) return tabs_mod.hitTest(self, x, y);
+    if (y >= cmdbar.top() and y < chrome_h) {
+        if (cmdbar.hitTest(self, x, y)) |c| return .{ .cmd = c };
+        const sb = split_mod.buttonRect(self);
+        if (x >= sb.left and x < sb.right and y >= sb.top and y < sb.bottom) return .split_toggle;
+        const pb = preview_mod.buttonRect(self);
+        if (x >= pb.left and x < pb.right and y >= pb.top and y < pb.bottom) return .preview_toggle;
+        return .none;
+    }
     if (y < chrome_h) {
         inline for (comptime std.enums.values(Button)) |b| {
             const r = b.rect();
@@ -1343,11 +1404,13 @@ fn hitTest(self: *const App, x: f32, y: f32) Hit {
         const a = self.addressRect();
         if (x >= a.left and x < a.right and y >= a.top and y < a.bottom) return addressbar.hitTest(self, x);
         if (searchbox.hitTest(self, x, y)) |h| return h;
-        const sb = split_mod.buttonRect(self);
-        if (x >= sb.left and x < sb.right and y >= sb.top and y < sb.bottom) return .split_toggle;
-        const pb = preview_mod.buttonRect(self);
-        if (x >= pb.left and x < pb.right and y >= pb.top and y < pb.bottom) return .preview_toggle;
         return .none;
+    }
+    if (self.view_opts.status_bar and y >= self.height - status_h) {
+        for ([_]bool{ false, true }) |icons| {
+            const r = statusViewRect(self, icons);
+            if (x >= r.left and x < r.right and y >= r.top and y < r.bottom) return .{ .status_view = icons };
+        }
     }
     if (y < self.height - self.statusH()) {
         const nw = self.nav.width;
@@ -1735,6 +1798,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
     if (searchsuggest.onMouseDown(self, x, y)) return;
     if (transfer.onMouseDown(self, x, y)) return;
     self.endRename(true); // 点到编辑框外面 = 提交（资源管理器的行为）
+    self.kb_cues = false;
     self.mouse_x = x;
     self.mouse_y = y;
     var hit = self.hitTest(x, y);
@@ -1811,6 +1875,8 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
         .nav_blank => {},
         .tab, .tab_close, .tab_new => tabs_mod.onMouseDown(self, hit),
         .search_box, .search_clear => searchbox.onMouseDown(self, hit),
+        .cmd => |c| cmdbar.onMouseDown(self, c),
+        .status_view => |icons| grid.setView(self, if (icons) .large else .details),
         .split_toggle => split_mod.toggle(self),
         .pane_split => split_mod.startDrag(self, x),
         .preview_toggle => preview_mod.toggle(self),
@@ -2009,7 +2075,7 @@ pub fn fullPathZ(self: *const App, buf: *[core.path.max_len + 1]u16, idx: u32) ?
     return buf[0..full.len :0];
 }
 
-fn currentPathZ(self: *const App, buf: *[core.path.max_len + 1]u16) ?[:0]const u16 {
+pub fn currentPathZ(self: *const App, buf: *[core.path.max_len + 1]u16) ?[:0]const u16 {
     const p = self.path.items;
     if (p.len == 0 or p.len >= buf.len) return null;
     @memcpy(buf[0..p.len], p);
@@ -3769,6 +3835,11 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
     const ptr = win32.GetWindowLongPtrW(hwnd, win32.GWLP_USERDATA);
     if (ptr == 0) return win32.DefWindowProcW(hwnd, msg, wp, lp);
     const self: *App = @ptrFromInt(@as(usize, @bitCast(ptr)));
+    // 标题栏按钮由 DWM 画在扩展出来的框架里，命中、悬停、按下都先交给它（文档要求先调）
+    var dwm_r: win32.LRESULT = 0;
+    if (win32.DwmDefWindowProc(hwnd, msg, wp, lp, &dwm_r).toBool()) return dwm_r;
+    if (msg == win32.WM_NCCALCSIZE and wp != 0) return self.onNcCalcSize(hwnd, wp, lp);
+    if (msg == win32.WM_NCHITTEST) return self.onNcHitTest(hwnd, wp, lp);
     if (transfer.onMessage(self, msg, wp, lp)) return 0;
     if (folderopts_mod.onMessage(self, msg, wp, lp)) return 0;
 
@@ -3787,6 +3858,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             self.width = self.toDip(w_px);
             self.height = self.toDip(h_px);
             if (self.gfx.rt) |rt| rt.resize(.{ .width = w_px, .height = h_px }) catch self.gfx.discardTarget();
+            self.updateCaptionWidth();
             if (self.edit_kind == .address) self.endRename(false); // 输入框不跟着窗口变宽，放弃输入
             self.clampScroll();
             navpane.clampScroll(self);
@@ -3801,7 +3873,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             const r: *const win32.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
             _ = win32.SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, win32.SWP_NOZORDER | win32.SWP_NOACTIVATE);
             self.syncClientSize();
-            self.invalidate();
+            self.applyFrame(self.mica); // 扩展的框架高度按像素算，跟着 DPI 变
             return 0;
         },
         win32.WM_DWMCOMPOSITIONCHANGED => {
@@ -4037,6 +4109,11 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         win32.WM_KEYDOWN => {
             infotip.hide(self);
+            // 和系统一样：用过键盘才画焦点框（鼠标用户看不到那个虚框）
+            if (!self.kb_cues) {
+                self.kb_cues = true;
+                self.invalidate();
+            }
             self.onKey(wp) catch |e| self.report(e);
             return 0;
         },
@@ -4335,19 +4412,14 @@ fn paint(self: *App) void {
 
     preview_mod.sync(self);
     rt.beginDraw();
-    if (self.mica) {
-        // 标签栏全透明（透出 Mica Alt），其余是盖在上面的不透明层。透明区域上的字只能用灰度抗锯齿
-        rt.clear(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
-        p.fill(.{ .left = 0, .top = tabs_h, .right = self.width, .bottom = self.height }, pal.content);
-        rt.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        tabs_mod.paint(self, p, hit);
-        // 带 alpha 的目标默认是灰度；不透明的区域按系统设置用回 ClearType
-        rt.setTextAntialiasMode(if (theme.systemClearType()) d2d.TEXT_ANTIALIAS_MODE_CLEARTYPE else d2d.TEXT_ANTIALIAS_MODE_DEFAULT);
-    } else {
-        rt.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_DEFAULT);
-        rt.clear(pal.content);
-        tabs_mod.paint(self, p, hit);
-    }
+    // 标签栏就是标题栏：全透明，露出 DWM 的标题栏颜色（或 Mica Alt）和它画的最小化 / 最大化 / 关闭按钮；
+    // 其余是盖在上面的不透明层。透明区域上的字只能用灰度抗锯齿
+    rt.clear(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
+    p.fill(.{ .left = 0, .top = tabs_h, .right = self.width, .bottom = self.height }, pal.content);
+    rt.setTextAntialiasMode(d2d.TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    tabs_mod.paint(self, p, hit);
+    // 带 alpha 的目标默认是灰度；不透明的区域按系统设置用回 ClearType
+    rt.setTextAntialiasMode(if (theme.systemClearType()) d2d.TEXT_ANTIALIAS_MODE_CLEARTYPE else d2d.TEXT_ANTIALIAS_MODE_DEFAULT);
     self.paintToolbar(p, hit);
     navpane.paint(self, p, hit);
     self.paintHeader(p, hit);
@@ -4392,7 +4464,7 @@ fn benchAfterPaint(self: *App, b: *benchmode.Startup) void {
 
 fn paintToolbar(self: *App, p: Painter, hit: Hit) void {
     const pal = self.pal;
-    p.fill(.{ .left = 0, .top = tabs_h, .right = self.width, .bottom = chrome_h }, pal.toolbar);
+    p.fill(.{ .left = 0, .top = tabs_h, .right = self.width, .bottom = cmdbar.top() }, pal.toolbar);
 
     // ---- 后退 / 前进 / 上一级 / 刷新
     inline for (comptime std.enums.values(Button)) |b| {
@@ -4422,6 +4494,7 @@ fn paintToolbar(self: *App, p: Painter, hit: Hit) void {
 
     addressbar.paint(self, p, hit);
     searchbox.paint(self, p, hit);
+    cmdbar.paint(self, p, hit);
     split_mod.paintButton(self, p, hit);
     preview_mod.paintButton(self, p, hit);
 
@@ -4582,7 +4655,7 @@ const DetailRows = struct {
             p.fillRound(bg, corner, pal.hover);
         }
         // 焦点行没被选中时画一个细框，键盘操作时知道“当前在哪”
-        if (is_focus and !selected and self.focused) p.strokeRound(insetRect(bg, 0.5), corner, pal.text3, 1);
+        if (is_focus and !selected and self.focused and self.kb_cues) p.strokeRound(insetRect(bg, 0.5), corner, pal.text3, 1);
 
         // ---- 项目复选框：和资源管理器一样，鼠标停留或选中时才出现
         if (self.view_opts.check_boxes and (selected or hovered)) drawCheck(p, pal, self.detailCheckRect(y, row_h), selected);
@@ -4767,11 +4840,55 @@ fn paintStatus(self: *App, p: Painter) void {
     }
     const sy = self.height - status_h;
     p.fill(.{ .left = 0, .top = sy, .right = self.width, .bottom = self.height }, pal.content);
-    p.hline(0, self.width, sy + 0.5, pal.line);
     var sbuf: [512]u16 = undefined;
     const st = self.statusText(&sbuf);
     const is_err = self.status == .failed or (self.notice.items.len > 0 and self.notice_is_error);
-    p.text(st, self.gfx.text, .{ .left = pad, .top = sy, .right = self.width - pad, .bottom = self.height }, if (is_err) pal.err else pal.text2);
+    // 右边：“详细信息 / 大图标”两个视图切换按钮（Windows 11 资源管理器状态栏右端那两个）
+    const hit = self.currentHit();
+    var right = self.width - 8;
+    var i: usize = 2;
+    while (i > 0) {
+        i -= 1;
+        const icons = i == 1;
+        const r = statusViewRect(self, icons);
+        const on = if (icons) self.view != .details else self.view == .details;
+        const hot = hit == .status_view and hit.status_view == icons;
+        if (on) p.fillRound(r, corner, if (hot) pal.sel_hover else pal.sel) else if (hot) p.fillRound(r, corner, pal.hover);
+        const cx = (r.left + r.right) / 2;
+        const cy = (r.top + r.bottom) / 2;
+        if (icons) {
+            // 2 × 2 个小方块
+            for ([_]f32{ -4.5, 0.5 }) |dx| for ([_]f32{ -4.5, 0.5 }) |dy| {
+                p.strokeRound(.{ .left = cx + dx, .top = cy + dy, .right = cx + dx + 4, .bottom = cy + dy + 4 }, 0.8, pal.text, 1);
+            };
+        } else {
+            // 三行：小方块 + 横线
+            for ([_]f32{ -4, 0, 4 }) |dy| {
+                p.fill(.{ .left = cx - 6, .top = cy + dy - 0.75, .right = cx - 4, .bottom = cy + dy + 0.75 }, pal.text);
+                p.fill(.{ .left = cx - 2.5, .top = cy + dy - 0.5, .right = cx + 6, .bottom = cy + dy + 0.5 }, pal.text);
+            }
+        }
+        right = r.left;
+    }
+    // 读取用时：不抢眼，放在视图按钮左边
+    if (self.status == .ok and !self.search.active) {
+        var tb: [48]u8 = undefined;
+        const ms = @as(f64, @floatFromInt(self.status.ok.elapsed_ns)) / std.time.ns_per_ms;
+        const t8 = std.fmt.bufPrint(&tb, "读取 {d:.2} ms", .{ms}) catch "";
+        var tw: [48]u16 = undefined;
+        const tn = std.unicode.utf8ToUtf16Le(&tw, t8) catch 0;
+        p.text(tw[0..tn], self.gfx.text_right, .{ .left = right - 160, .top = sy, .right = right - 10, .bottom = self.height }, pal.text3);
+        right -= 160;
+    }
+    p.text(st, self.gfx.text, .{ .left = pad, .top = sy, .right = right - 8, .bottom = self.height }, if (is_err) pal.err else pal.text2);
+}
+
+/// 状态栏右端的视图切换按钮：`icons` = 大图标，否则详细信息。
+fn statusViewRect(self: *const App, icons: bool) d2d.RectF {
+    const sy = self.height - status_h;
+    const w: f32 = 26;
+    const right = self.width - 8 - (if (icons) 0 else w + 2);
+    return .{ .left = right - w, .top = sy + 3, .right = right, .bottom = sy + status_h - 3 };
 }
 
 /// 列表里一行该用哪个系统图标。
@@ -4872,14 +4989,12 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
         .loading => w.writeAll("正在读取…") catch {},
         .ok => |ok| if (self.col_filter.active()) {
             var nb: [128]u8 = undefined;
+            _ = ok;
             w.print("显示 {d} / {d} 个项目（按“{s}”筛选，点列标题右边的箭头更改）", .{ self.list.rows(), self.list.shown_dirs + self.list.shown_files, self.col_filter.names(&nb) }) catch {};
-            w.print("   读取用时 {d:.2} ms", .{@as(f64, @floatFromInt(ok.elapsed_ns)) / std.time.ns_per_ms}) catch {};
         } else {
-            w.print("{d} 个项目（{d} 个文件夹，{d} 个文件，共 ", .{ self.list.rows(), self.list.shown_dirs, self.list.shown_files }) catch {};
-            printSize(&w, self.list.shown_bytes);
-            const hidden = self.list.len() - self.list.rows();
-            if (hidden > 0) w.print("；另有 {d} 个隐藏项", .{hidden}) catch {};
-            w.print("）   读取用时 {d:.2} ms", .{@as(f64, @floatFromInt(ok.elapsed_ns)) / std.time.ns_per_ms}) catch {};
+            // 和资源管理器一样只写项目数；读取用时单独淡淡地放在右边（paintStatus）
+            _ = ok;
+            w.print("{d} 个项目", .{self.list.rows()}) catch {};
         },
         .failed => |e| {
             const t = errorText(e);
@@ -4898,11 +5013,10 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
             bytes += sizes[i];
             files += 1;
         };
-        w.print("   已选择 {d} 个项目", .{nsel}) catch {};
+        w.print("      已选择 {d} 个项目", .{nsel}) catch {};
         if (files > 0) {
-            w.writeAll("（") catch {};
+            w.writeAll("  ") catch {};
             printSize(&w, bytes);
-            w.writeAll("）") catch {};
         }
     }
     if (self.del_jobs.items.len > 0) {

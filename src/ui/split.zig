@@ -279,10 +279,12 @@ pub fn paint(self: *App, p: App.Painter) void {
 }
 
 /// 工具栏上的双栏开关按钮（在搜索框左边）。
+/// 命令栏最右边（Windows 11 资源管理器把窗格开关放在命令栏右端）
 pub fn buttonRect(self: *const App) d2d.RectF {
-    const sr = self.searchRect();
-    const right = sr.left - 6;
-    return .{ .left = right - App.btn_size, .top = sr.top, .right = right, .bottom = sr.bottom };
+    const cmdbar = @import("cmdbar.zig");
+    const right = cmdbar.rightEdge(self);
+    const t = cmdbar.buttonTop();
+    return .{ .left = right - App.btn_size, .top = t, .right = right, .bottom = t + App.btn_size };
 }
 
 pub fn paintButton(self: *App, p: App.Painter, hit: App.Hit) void {

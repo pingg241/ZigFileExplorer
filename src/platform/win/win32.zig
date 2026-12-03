@@ -87,6 +87,20 @@ pub const GWLP_USERDATA = -21;
 pub const IDC_ARROW: usize = 32512;
 pub const IDC_HAND: usize = 32649;
 pub const HTCLIENT = 1;
+// winuser.h：自绘标题栏（标签页放进标题栏）用到的命中码和消息
+pub const HTNOWHERE = 0;
+pub const HTCAPTION = 2;
+pub const HTTOP = 12;
+pub const WM_NCCALCSIZE = 0x0083;
+pub const WM_NCHITTEST = 0x0084;
+pub const SM_CYFRAME = 33;
+pub const SM_CXPADDEDBORDER = 92;
+pub const SWP_NOSIZE = 0x0001;
+pub const SWP_NOMOVE = 0x0002;
+pub const SWP_FRAMECHANGED = 0x0020;
+pub const NCCALCSIZE_PARAMS = extern struct { rgrc: [3]RECT, lppos: ?*anyopaque };
+pub extern "user32" fn GetSystemMetricsForDpi(i32, u32) callconv(.winapi) i32;
+pub extern "user32" fn IsZoomed(HWND) callconv(.winapi) BOOL;
 pub const TME_LEAVE = 0x00000002;
 pub const WHEEL_DELTA = 120;
 pub const SPI_GETWHEELSCROLLLINES = 0x0068;
@@ -292,6 +306,10 @@ pub extern "dwmapi" fn DwmSetWindowAttribute(HWND, u32, *const anyopaque, u32) c
 pub extern "dwmapi" fn DwmGetWindowAttribute(HWND, u32, *anyopaque, u32) callconv(.winapi) HRESULT;
 /// dwmapi.h DWMWINDOWATTRIBUTE（从 1 数起第 14 个）：被隐藏（“cloaked”，比如后台的 UWP 窗口）时非 0
 pub const DWMWA_CLOAKED: u32 = 14;
+/// 第 5 个：标题栏按钮（最小化 / 最大化 / 关闭）在窗口坐标里的范围，RECT
+pub const DWMWA_CAPTION_BUTTON_BOUNDS: u32 = 5;
+/// 扩展了框架时，标题栏按钮的命中和悬停交给 DWM（返回非 0 表示已处理）
+pub extern "dwmapi" fn DwmDefWindowProc(HWND, u32, WPARAM, LPARAM, *LRESULT) callconv(.winapi) BOOL;
 
 /// COLORREF 是 0x00BBGGRR。
 pub fn colorref(comptime rgb: u24) u32 {

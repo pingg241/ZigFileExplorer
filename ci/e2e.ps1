@@ -7,6 +7,10 @@
 # 注意：这里的 @'…'@ / @"…"@ 结束符必须在行首，所以测试内容不缩进。
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
+# 布局（DIP，和 src/ui/App.zig 一致）：标签栏（也是标题栏）38 + 地址栏那一行 48 + 命令栏 44 = 130，
+# 再加表头 32 = 列表顶 162；行高 28，导航栏宽 230，状态栏 28
+$chromeH = 38 + 48 + 44
+$listTop = $chromeH + 32
 New-Item -ItemType Directory -Force shots | Out-Null
 function Snap([string]$name) {
   $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -743,10 +747,10 @@ $hwnd = $p.MainWindowHandle
 $origin = New-Object Zfe.Mouse+P
 [Zfe.Mouse]::ClientToScreen($hwnd, [ref]$origin) | Out-Null
 $scale = [Zfe.Mouse]::GetDpiForWindow($hwnd) / 96.0
-# 布局（DIP）：标签栏 38 + 工具栏 48 + 表头 32 = 列表顶 118，行高 28，导航栏宽 230
+# 布局见文件开头的 $chromeH / $listTop
 $x = [int]($origin.X + (230 + 120) * $scale)
-$yBox = [int]($origin.Y + (118 + 14) * $scale)
-$yFile = [int]($origin.Y + (118 + 28 + 14) * $scale)
+$yBox = [int]($origin.Y + ($listTop + 14) * $scale)
+$yFile = [int]($origin.Y + ($listTop + 28 + 14) * $scale)
 function MoveTo([int]$tx, [int]$ty) {
   [Zfe.Mouse]::SetCursorPos($tx, $ty - 1) | Out-Null
   [Zfe.Mouse]::mouse_event(0x0001, 0, 1, 0, [System.UIntPtr]::Zero)
@@ -778,7 +782,7 @@ Add-Type -Namespace Zfe -Name Menu -MemberDefinition @'
 [DllImport("user32.dll")] public static extern uint GetMenuState(System.IntPtr menu, uint item, uint flags);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetMenuString(System.IntPtr menu, uint item, System.Text.StringBuilder buf, int max, uint flags);
 '@
-$yY = [int]($origin.Y + (118 + 28 + 14) * $scale)
+$yY = [int]($origin.Y + ($listTop + 28 + 14) * $scale)
 MoveTo $x $yY
 [Zfe.Mouse]::mouse_event(0x0008, 0, 0, 0, [System.UIntPtr]::Zero) # 右键按下
 Start-Sleep -Milliseconds 100
@@ -830,8 +834,8 @@ foreach ($i in 1..5) { Set-Content -Path (Join-Path $bandDir.FullName "b$i.txt")
 Start-Sleep -Milliseconds 300
 [System.Windows.Forms.SendKeys]::SendWait(($bandDir.FullName -replace '~', '{~}') + '{ENTER}')
 Start-Sleep -Milliseconds 1000
-$yBlank = [int]($origin.Y + (118 + 28 * 5 + 60) * $scale)
-$yRow2 = [int]($origin.Y + (118 + 28 + 14) * $scale)
+$yBlank = [int]($origin.Y + ($listTop + 28 * 5 + 60) * $scale)
+$yRow2 = [int]($origin.Y + ($listTop + 28 + 14) * $scale)
 MoveTo $x $yBlank
 [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
 Start-Sleep -Milliseconds 100
@@ -867,8 +871,8 @@ public struct R { public int Left; public int Top; public int Right; public int 
 '@
 $rc = New-Object Zfe.Win+R
 [Zfe.Win]::GetClientRect($hwnd, [ref]$rc) | Out-Null
-# 标签宽（DIP）= clamp((客户区宽 - 6 - 36 - 140) / 2, 72, 240)，第 2 个标签从 6 + 宽 开始
-$tabW = [Math]::Max(72, [Math]::Min(240, (($rc.Right / $scale) - 182) / 2))
+# 标签宽（DIP）= clamp((客户区宽 - 6 - 36 - 标题栏按钮 138 - 48) / 2, 72, 240)，第 2 个标签从 6 + 宽 开始
+$tabW = [Math]::Max(72, [Math]::Min(240, (($rc.Right / $scale) - 228) / 2))
 $xTab = [int]($origin.X + (6 + $tabW + 40) * $scale)
 $yTab = [int]($origin.Y + 22 * $scale)
 $others = @(Get-Process zfe -ErrorAction SilentlyContinue | ForEach-Object Id)
@@ -1019,7 +1023,7 @@ Start-Sleep -Milliseconds 2500
 Start-Sleep -Milliseconds 500
 Snap "e2e-overlay"
 function IconPatch([int]$row) {
-  $l = [int]($origin.X + 240 * $scale); $t = [int]($origin.Y + (118 + 28 * $row + 7) * $scale)
+  $l = [int]($origin.X + 240 * $scale); $t = [int]($origin.Y + ($listTop + 28 * $row + 7) * $scale)
   $w = [int](20 * $scale); $h = [int](14 * $scale)
   $bm = New-Object System.Drawing.Bitmap $w, $h
   [System.Drawing.Graphics]::FromImage($bm).CopyFromScreen($l, $t, 0, 0, (New-Object System.Drawing.Size $w, $h))
@@ -1489,8 +1493,8 @@ Start-Sleep -Milliseconds 300
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 Start-Sleep -Milliseconds 300
 # 悬停提示：鼠标停在第 3 行上，过了系统的悬停时间弹出类型、尺寸、大小、修改日期
-MoveTo ([int]($origin.X + (230 + 160) * $scale)) ([int]($origin.Y + (118 + 28 * 2 + 14) * $scale))
-MoveTo ([int]($origin.X + (230 + 162) * $scale)) ([int]($origin.Y + (118 + 28 * 2 + 14) * $scale))
+MoveTo ([int]($origin.X + (230 + 160) * $scale)) ([int]($origin.Y + ($listTop + 28 * 2 + 14) * $scale))
+MoveTo ([int]($origin.X + (230 + 162) * $scale)) ([int]($origin.Y + ($listTop + 28 * 2 + 14) * $scale))
 Start-Sleep -Milliseconds 1500
 Snap "e2e-infotip"
 if ($p.HasExited) { throw "zfe.exe 弹出悬停提示后退出，代码 $($p.ExitCode)" }
@@ -1597,7 +1601,7 @@ $wD = $rcP.Right / $scale
 $hD = $rcP.Bottom / $scale
 $paneW = [Math]::Max(240, [Math]::Min(360, $wD - 230 - 300))
 $paneL = $wD - $paneW
-$paneT = 86
+$paneT = $chromeH
 $side = [Math]::Max(48, [Math]::Min($paneW - 32, ($hD - 28 - $paneT) * 0.4))
 $rowsTop = $paneT + 16 + $side + 12 + 26 + 30
 $xVal = [int]($origin.X + ($paneL + 16 + 84 + 40) * $scale)
