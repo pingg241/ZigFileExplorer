@@ -117,6 +117,17 @@ pub const List = struct {
         }
     }
 
+    /// 第 `i` 项要从 `order` 里拿掉（搜索结果里被删掉的那几行）：从显示的计数里减掉它。
+    pub fn uncount(self: *List, i: u32) void {
+        const a = self.items.items(.attrs)[i];
+        if (a.DIRECTORY) {
+            self.shown_dirs -|= 1;
+        } else {
+            self.shown_files -|= 1;
+            self.shown_bytes -%= self.items.items(.size)[i];
+        }
+    }
+
     inline fn count(self: *List, a: Attributes, size: u64) void {
         if (a.DIRECTORY) {
             self.shown_dirs += 1;
@@ -186,7 +197,7 @@ pub const List = struct {
         return if (d == 0) &.{} else self.name(index)[0 .. d - 1];
     }
 
-    /// 重建 `order` 并排序。文件夹总是排在文件前面（和资源管理器一致），方向只影响组内顺序。
+    /// 重建 `order` 并排序。文件夹和文件分两段（和资源管理器一致）：升序时文件夹在前，降序时在后。
     /// 被隐藏过滤掉的条目不进 `order`（也就不会被显示、选中或操作）。
     pub fn sort(self: *List, gpa: Allocator, key: SortKey, dir: Direction) Allocator.Error!void {
         return self.sortWith(gpa, key, dir, .{});
@@ -321,9 +332,12 @@ fn attrKey(a: Attributes) u64 {
 fn Comparator(comptime key: SortKey, comptime dir: Direction) type {
     return struct {
         fn lessThan(c: Columns, a: u32, b: u32) bool {
+            // 文件夹和文件分成两段，不混排（资源管理器也是）；升序时文件夹在前，降序整个反过来，
+            // 文件夹就到了最后——比如按修改日期降序，最新的文件在最上面，文件夹都在底下。
+            // https://www.winhelponline.com/blog/sort-by-date-modified-folders-on-top/
             const da = c.attrs[a].DIRECTORY;
             const db = c.attrs[b].DIRECTORY;
-            if (da != db) return da;
+            if (da != db) return if (dir == .asc) da else db;
 
             // 属性列：没有值的总在最后（不随方向反过来）
             switch (key) {
@@ -391,22 +405,25 @@ test "统计" {
     try t.expectEqual(@as(u64, 600), list.total_file_bytes);
 }
 
-test "按名称排序：文件夹在前，自然顺序" {
+test "按名称排序：升序文件夹在前、降序在后，自然顺序" {
     var list = try testList(t.allocator);
     defer list.deinit(t.allocator);
     try list.sort(t.allocator, .name, .asc);
     try expectOrder(&list, &.{ L("Docs"), L("src"), L("a.txt"), L("B2.log"), L("b10.txt") });
     try list.sort(t.allocator, .name, .desc);
-    try expectOrder(&list, &.{ L("src"), L("Docs"), L("b10.txt"), L("B2.log"), L("a.txt") });
+    try expectOrder(&list, &.{ L("b10.txt"), L("B2.log"), L("a.txt"), L("src"), L("Docs") });
 }
 
 test "按大小、时间、类型排序" {
     var list = try testList(t.allocator);
     defer list.deinit(t.allocator);
     try list.sort(t.allocator, .size, .desc);
-    try expectOrder(&list, &.{ L("src"), L("Docs"), L("b10.txt"), L("a.txt"), L("B2.log") });
+    try expectOrder(&list, &.{ L("b10.txt"), L("a.txt"), L("B2.log"), L("src"), L("Docs") });
     try list.sort(t.allocator, .modified, .asc);
     try expectOrder(&list, &.{ L("src"), L("Docs"), L("b10.txt"), L("a.txt"), L("B2.log") });
+    // 降序：最新的文件在最上面，文件夹整段到最后（资源管理器按修改日期降序就是这样）
+    try list.sort(t.allocator, .modified, .desc);
+    try expectOrder(&list, &.{ L("B2.log"), L("a.txt"), L("b10.txt"), L("Docs"), L("src") });
     try list.sort(t.allocator, .type, .asc);
     try expectOrder(&list, &.{ L("Docs"), L("src"), L("B2.log"), L("a.txt"), L("b10.txt") });
 }
@@ -435,7 +452,7 @@ test "按属性列排序：值从 Ext 来，没有值的总在最后" {
     try list.sortWith(t.allocator, .duration, .asc, .{ .num = &nums });
     try expectOrder(&list, &.{ L("Docs"), L("src"), L("a.txt"), L("b10.txt"), L("B2.log") });
     try list.sortWith(t.allocator, .duration, .desc, .{ .num = &nums });
-    try expectOrder(&list, &.{ L("src"), L("Docs"), L("b10.txt"), L("a.txt"), L("B2.log") });
+    try expectOrder(&list, &.{ L("b10.txt"), L("a.txt"), L("B2.log"), L("src"), L("Docs") });
     const texts = [_][]const u16{ L("Zoe"), L("adam"), &.{}, &.{} };
     try list.sortWith(t.allocator, .authors, .asc, .{ .text = &texts });
     try expectOrder(&list, &.{ L("Docs"), L("src"), L("B2.log"), L("b10.txt"), L("a.txt") });

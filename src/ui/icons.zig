@@ -251,6 +251,11 @@ pub const Cache = struct {
     /// 在左上角 (x, top) 的 dip×dip 方框里画图标（缩略图保持比例、水平居中、底边对齐）；
     /// 还没有就排队去取并返回 false（调用方画占位）。
     pub fn draw(c: *Cache, rt: *d2d.HwndRenderTarget, target_gen: u32, scale: f32, ask: Ask, x: f32, top_: f32, opacity: f32) bool {
+        return c.drawBox(rt, target_gen, scale, ask, x, top_, c.dip, opacity);
+    }
+
+    /// 同 draw，但画进 box×box 的方框（比缓存的尺寸小时等比缩小，不放大）：删除确认框里的图标用。
+    pub fn drawBox(c: *Cache, rt: *d2d.HwndRenderTarget, target_gen: u32, scale: f32, ask: Ask, x: f32, top_: f32, box: f32, opacity: f32) bool {
         if (c.shared == null) return false;
         if (target_gen != c.target_gen) {
             c.releaseBitmaps();
@@ -274,12 +279,12 @@ pub const Cache = struct {
         // 按像素原样大小画；放不下就等比缩小
         var w = @as(f32, @floatFromInt(img.w)) / scale;
         var h = @as(f32, @floatFromInt(img.h)) / scale;
-        const fit = @min(1, @min(c.dip / w, c.dip / h));
+        const fit = @min(1, @min(box / w, box / h));
         w *= fit;
         h *= fit;
         // 对齐到设备像素：图标像素和屏幕像素一一对应时最清楚
-        const left = @round((x + (c.dip - w) / 2) * scale) / scale;
-        const top = @round((top_ + c.dip - h) * scale) / scale;
+        const left = @round((x + (box - w) / 2) * scale) / scale;
+        const top = @round((top_ + box - h) * scale) / scale;
         const exact = fit == 1 and @abs(w * scale - @as(f32, @floatFromInt(img.w))) < 0.01;
         rt.drawBitmap(img.bmp.?, .{ .left = left, .top = top, .right = left + w, .bottom = top + h }, opacity, if (exact) d2d.BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR else d2d.BITMAP_INTERPOLATION_MODE_LINEAR);
         return true;

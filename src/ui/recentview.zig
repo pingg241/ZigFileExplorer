@@ -134,6 +134,9 @@ fn favSelected(self: *const App) bool {
 pub fn forgetSelection(self: *App) void {
     if (quickSelected(self) or favSelected(self)) return quickpins.pin(self, false);
     var n: usize = 0;
+    var next_buf: std.ArrayList(u16) = .empty;
+    defer next_buf.deinit(self.gpa);
+    self.keepAfterDelete(self.nextAfterDelete(&next_buf));
     var it = self.selected.iterator(.{});
     var buf: [core.path.max_len + 1]u16 = undefined;
     while (it.next()) |idx| {

@@ -12,6 +12,7 @@ const win32 = @import("../platform/win/win32.zig");
 const recyclebin = @import("../platform/win/recyclebin.zig");
 const fastdelete = @import("../platform/win/fastdelete.zig");
 const App = @import("App.zig");
+const confirmdlg = @import("confirmdlg.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -76,6 +77,7 @@ pub fn restoreSelection(self: *App) void {
     if (self.selected.count() == 0) return;
     const items = selectedItems(self) catch |e| return self.report(e);
     defer self.gpa.free(items);
+    keepNext(self);
     const r = recyclebin.restore(items);
     if (r.conflicts > 0 or r.failed > 0) {
         self.setNotice("已还原 {d} 个项目；{d} 个因原位置已有同名项目没有还原，{d} 个失败", .{ r.restored, r.conflicts, r.failed }, true);
@@ -85,35 +87,32 @@ pub fn restoreSelection(self: *App) void {
     load(self) catch |e| self.report(e);
 }
 
-fn confirm(self: *App, comptime fmt: []const u8, args: anytype, title: [:0]const u16) bool {
-    var msg_buf: [400]u8 = undefined;
-    const msg = std.fmt.bufPrint(&msg_buf, fmt, args) catch return false;
-    var wmsg: [400:0]u16 = undefined;
-    const wn = std.unicode.utf8ToUtf16Le(&wmsg, msg) catch return false;
-    wmsg[wn] = 0;
-    return win32.MessageBoxW(self.hwnd, wmsg[0..wn :0], title, win32.MB_YESNO | win32.MB_ICONWARNING | win32.MB_DEFBUTTON2) == win32.IDYES;
-}
-
 pub fn deleteSelection(self: *App) void {
     const count = self.selected.count();
     if (count == 0) return;
-    if (count == 1) {
-        var it = self.selected.iterator(.{});
-        const name = self.list.baseName(@intCast(it.next().?));
-        var nb: [300]u8 = undefined;
-        const n8 = std.unicode.utf16LeToUtf8(&nb, name[0..@min(name.len, 90)]) catch 0;
-        if (!confirm(self, "确定要永久删除“{s}”吗？\n\n此操作无法撤销。", .{nb[0..n8]}, L("永久删除"))) return;
-    } else if (!confirm(self, "确定要永久删除这 {d} 个项目吗？\n\n此操作无法撤销。", .{count}, L("永久删除"))) return;
+    if (!confirmdlg.askDelete(self, count, true)) return;
     const items = selectedItems(self) catch |e| return self.report(e);
     defer self.gpa.free(items);
+    keepNext(self);
     destroyItems(self, items, "已永久删除");
+}
+
+/// 删除 / 还原以后重新列回收站：滚动位置不动，焦点落在被拿走的那些项后面那一项。
+fn keepNext(self: *App) void {
+    var buf: std.ArrayList(u16) = .empty;
+    defer buf.deinit(self.gpa);
+    self.keepAfterDelete(self.nextAfterDelete(&buf));
 }
 
 pub fn empty(self: *App) void {
     if (!active(self)) return;
     const n = self.bin_items.items.len;
     if (n == 0) return self.setNotice("回收站已经是空的", .{}, false);
-    if (!confirm(self, "确定要永久删除回收站里的全部 {d} 个项目吗？\n\n此操作无法撤销。", .{n}, L("清空回收站"))) return;
+    var qb: [80]u16 = undefined;
+    var qb_8: [120]u8 = undefined;
+    const q8 = std.fmt.bufPrint(&qb_8, "确实要永久删除回收站里的全部 {d} 项吗？", .{n}) catch return;
+    const qn = std.unicode.utf8ToUtf16Le(&qb, q8) catch return;
+    if (!confirmdlg.ask(self, .{ .title = L("清空回收站"), .question = qb[0..qn], .note = L("此操作无法撤销。"), .default_yes = false })) return;
     destroyItems(self, self.bin_items.items, "已清空回收站，删除");
 }
 

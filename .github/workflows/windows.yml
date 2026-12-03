@@ -178,8 +178,15 @@ jobs:
           Stop-Process -Id $p.Id
           "zfe.exe 运行正常"
 
+      # 对照：真资源管理器按各列升序 / 降序时文件夹和文件怎么排（zfe 的排序照它对齐），只打印
+      - name: 对照：资源管理器的排序（文件夹在前还是在后）
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        continue-on-error: true
+        shell: pwsh
+        run: ./ci/explorer-sort-probe.ps1
+
       # 端到端：真的启动 zfe，用键盘操作，检查磁盘上的结果
-      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络、文件夹选项、主文件夹收藏、第三方覆盖图标
+      - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络、文件夹选项、主文件夹收藏、第三方覆盖图标、删除后保持位置和确认框、排序时文件夹的位置
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: |
@@ -216,6 +223,32 @@ jobs:
           }
           Shot 'light' 1 'C:\Windows'
           Shot 'dark' 0 'C:\Windows\System32'
+          # 删除确认框（自己画的）浅色 / 深色各一张：选中一个文件按 Shift+Delete，截图后 Esc 取消
+          Add-Type -AssemblyName Microsoft.VisualBasic
+          $cd = New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'zfe-confirm-shot')
+          Set-Content -Path (Join-Path $cd.FullName '季度报告.txt') -Value ('zfe ' * 4000)
+          function ShotConfirm([string]$theme, [int]$light) {
+            $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+            Set-ItemProperty -Path $key -Name AppsUseLightTheme -Value $light -Type DWord
+            $p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList $cd.FullName -PassThru
+            Start-Sleep -Seconds 3
+            [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+            Start-Sleep -Milliseconds 300
+            [System.Windows.Forms.SendKeys]::SendWait('^a')
+            Start-Sleep -Milliseconds 200
+            [System.Windows.Forms.SendKeys]::SendWait('+{DEL}')
+            Start-Sleep -Milliseconds 1500
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("shots\zfe-confirm-$theme.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+            Start-Sleep -Milliseconds 300
+            Stop-Process -Id $p.Id
+            if (-not (Test-Path (Join-Path $cd.FullName '季度报告.txt'))) { throw "确认框按 Esc 以后文件没了" }
+          }
+          ShotConfirm 'light' 1
+          ShotConfirm 'dark' 0
           # 同时以 base64 打进日志：在下载不了附件的环境里也能取回截图查看
           # 转成 JPEG（质量 80）再打：PNG 太大，日志超过上限后面的会被截掉
           $jpg = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }

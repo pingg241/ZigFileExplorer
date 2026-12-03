@@ -1937,6 +1937,120 @@ if ($p.HasExited) { throw "zfe.exe 打开「网络」后退出，代码 $($p.Exi
 "✓ 网络视图"
 } catch { Fail $__test $_ }
 
+$__test = '删除后保持位置、删除确认框、文件夹在排序里的位置'; "======== $__test ========"
+try {
+# 用户报的：删掉一个文件以后列表滚回了顶部。资源管理器是滚动位置不动、焦点落在被删项后面那一项。
+# 120 个文件，选中中间的 k060.txt（列表已经往下滚了），Delete 删到回收站 → 焦点是 k061.txt，最上面一行不是 k000.txt；
+# 再 Shift+Delete 永久删 k061.txt（截一张自己画的确认框），焦点到 k062.txt，还是没滚回顶部。
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+$kp = New-Item -ItemType Directory -Force (Join-Path $root 'keeppos')
+foreach ($i in 0..119) { Set-Content -Path (Join-Path $kp.FullName ('k{0:D3}.txt' -f $i)) -Value "k $i" }
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($kp.FullName -replace '~', '{~}') + '{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*keeppos*' } '进入 keeppos 文件夹'
+Start-Sleep -Milliseconds 800
+function CopiedPath {
+  Set-Clipboard -Value 'none'
+  [System.Windows.Forms.SendKeys]::SendWait('^+c')
+  Start-Sleep -Milliseconds 400
+  return (Get-Clipboard -Raw)
+}
+function FirstVisible {
+  # 点一下列表最上面那一行，看它是谁
+  $fx = [int]($origin.X + (230 + 120) * $scale)
+  $fy = [int]($origin.Y + ($listTop + 14) * $scale)
+  MoveTo $fx $fy
+  [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+  [Zfe.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 300
+  return (CopiedPath)
+}
+SelectByName 'k060.txt'
+[System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+Start-Sleep -Milliseconds 800
+# 这台机器开着删除确认的话，Y 确认（没有对话框时 y 只是按名字跳转，这里没有 y 开头的）
+if (Test-Path (Join-Path $kp.FullName 'k060.txt')) { Snap "e2e-confirm-recycle"; [System.Windows.Forms.SendKeys]::SendWait('y') }
+WaitFor { -not (Test-Path (Join-Path $kp.FullName 'k060.txt')) } 'Delete 把 k060.txt 删到回收站'
+Start-Sleep -Milliseconds 800
+$c = CopiedPath
+if (-not ($c -and $c.TrimEnd().EndsWith('k061.txt"'))) { Snap "e2e-fail"; throw "删到回收站后焦点没落在下一项 k061.txt（复制到：$c）" }
+"✓ 删到回收站后选中下一项 k061.txt"
+Snap "e2e-after-delete"
+[System.Windows.Forms.SendKeys]::SendWait('+{DEL}')
+Start-Sleep -Milliseconds 800
+Snap "e2e-confirm-single"
+if (-not (Test-Path (Join-Path $kp.FullName 'k061.txt'))) { throw "Shift+Delete 没等确认就删了" }
+[System.Windows.Forms.SendKeys]::SendWait('y')
+WaitFor { -not (Test-Path (Join-Path $kp.FullName 'k061.txt')) } '确认框里按 Y 永久删除 k061.txt'
+Start-Sleep -Milliseconds 800
+$c = CopiedPath
+if (-not ($c -and $c.TrimEnd().EndsWith('k062.txt"'))) { Snap "e2e-fail"; throw "永久删除后焦点没落在下一项 k062.txt（复制到：$c）" }
+"✓ 永久删除后选中下一项 k062.txt"
+# 多选的确认框也截一张，按 Esc 取消（文件应该都还在）
+[System.Windows.Forms.SendKeys]::SendWait('+{DOWN 4}')
+[System.Windows.Forms.SendKeys]::SendWait('+{DEL}')
+Start-Sleep -Milliseconds 800
+Snap "e2e-confirm-multi"
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Start-Sleep -Milliseconds 500
+if (-not (Test-Path (Join-Path $kp.FullName 'k066.txt'))) { Snap "e2e-fail"; throw "确认框按 Esc 以后还是删了" }
+"✓ 确认框按 Esc 取消，文件都在"
+$top = FirstVisible
+if (-not $top -or $top.TrimEnd().EndsWith('k000.txt"')) { Snap "e2e-fail"; throw "删除以后列表滚回了顶部（最上面一行：$top）" }
+"✓ 删除以后滚动位置不动（最上面一行：$($top.Trim())）"
+
+# 排序：资源管理器里文件夹和文件不混排，升序文件夹在前，降序（比如按修改日期，最新的在上面）文件夹整段到最后
+$so = New-Item -ItemType Directory -Force (Join-Path $root 'sortdirs')
+foreach ($it in @(@('Bdir', $true, '2021-01-01'), @('Adir', $true, '2023-06-01'), @('c.txt', $false, '2020-01-01'), @('b.log', $false, '2022-01-01'), @('a.txt', $false, '2024-01-01'))) {
+  $path = Join-Path $so.FullName $it[0]
+  if ($it[1]) { New-Item -ItemType Directory -Force $path | Out-Null } else { Set-Content -Path $path -Value $it[0] }
+  (Get-Item $path).LastWriteTime = [datetime]$it[2]
+}
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($so.FullName -replace '~', '{~}') + '{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*sortdirs*' } '进入 sortdirs 文件夹'
+Start-Sleep -Milliseconds 800
+function SortBy([string]$alias) {
+  [System.Windows.Forms.SendKeys]::SendWait('^+p')
+  Start-Sleep -Milliseconds 500
+  [System.Windows.Forms.SendKeys]::SendWait($alias)
+  Start-Sleep -Milliseconds 300
+  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  Start-Sleep -Milliseconds 600
+}
+function Ends([string]$key) {
+  [System.Windows.Forms.SendKeys]::SendWait($key)
+  Start-Sleep -Milliseconds 300
+  $c = CopiedPath
+  return ($c.TrimEnd().TrimEnd('"') -split '\\')[-1]
+}
+SortBy 'sort by date modified'
+$first = Ends '{HOME}'; $last = Ends '{END}'
+"按修改日期（第一次）：第一行 $first，最后一行 $last"
+SortBy 'sort by date modified'
+$first2 = Ends '{HOME}'; $last2 = Ends '{END}'
+"按修改日期（再按一次，反过来）：第一行 $first2，最后一行 $last2"
+Snap "e2e-sort-date"
+# 两个方向里：升序那次文件夹在最前（Bdir 最旧），降序那次最新的文件 a.txt 在最前、文件夹 Bdir 在最后
+$asc = if ($first -like '*dir') { @($first, $last) } else { @($first2, $last2) }
+$desc = if ($first -like '*dir') { @($first2, $last2) } else { @($first, $last) }
+if ($asc[0] -ne 'Bdir' -or $asc[1] -ne 'a.txt') { Snap "e2e-fail"; throw "按修改日期升序应该是 Bdir … a.txt（实际 $($asc[0]) … $($asc[1])）" }
+if ($desc[0] -ne 'a.txt' -or $desc[1] -ne 'Bdir') { Snap "e2e-fail"; throw "按修改日期降序应该是 a.txt … Bdir，文件夹在最后（实际 $($desc[0]) … $($desc[1])）" }
+"✓ 按修改日期：升序文件夹在前，降序最新的文件在最上面、文件夹整段在最后（和资源管理器一样）"
+SortBy 'sort by name'
+if ((Ends '{HOME}') -ne 'Adir') { SortBy 'sort by name' }
+$n1 = Ends '{HOME}'; $n2 = Ends '{END}'
+SortBy 'sort by name'
+$n3 = Ends '{HOME}'; $n4 = Ends '{END}'
+if ($n1 -ne 'Adir' -or $n2 -ne 'c.txt' -or $n3 -ne 'c.txt' -or $n4 -ne 'Adir') { Snap "e2e-fail"; throw "按名称：升序应 Adir … c.txt，降序应 c.txt … Adir（实际 $n1 … $n2 / $n3 … $n4）" }
+"✓ 按名称：升序文件夹在前，降序文件夹在后"
+SortBy 'sort by name'
+if (-not $p.HasExited) { "✓ 删除后保持位置、删除确认框、排序里文件夹的位置" } else { throw "zfe 退出了" }
+} catch { Fail $__test $_ }
+
 $__test = '文件夹选项'; "======== $__test ========"
 try {
 # 文件夹选项：命令面板打开面板，用键盘改“打开 zfe 时打开”“单击打开”“标题栏完整路径”“状态栏”，
@@ -1995,7 +2109,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 40 项，失败 $($failed.Count) 项"
+"端到端：共 41 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }

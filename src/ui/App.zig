@@ -23,6 +23,7 @@ const shell = @import("../platform/win/shell.zig");
 const fastdelete = @import("../platform/win/fastdelete.zig");
 const fastcopy = @import("../platform/win/fastcopy.zig");
 const foldersize = @import("../platform/win/foldersize.zig");
+const confirmdlg = @import("confirmdlg.zig");
 const transfer = @import("transfer.zig");
 const propcols = @import("propcols.zig");
 const infotip = @import("infotip.zig");
@@ -234,6 +235,10 @@ keep_selected: std.ArrayList([]u16) = .empty,
 keep_scroll: ?f32 = null,
 /// 加载完成后对焦点项进入重命名（新建文件夹之后）。
 rename_after_load: bool = false,
+/// 加载完成后保证焦点项露出来（删除之后：滚动位置不动，焦点落在被删项后面那一项）。
+reveal_after_load: bool = false,
+/// 永久删除在后台线程做：开始时记下删完以后该聚焦的那一项（按名字），做完刷新时用。
+after_delete: std.ArrayList(u16) = .empty,
 
 watcher: ?*watcher_mod.Watcher = null,
 /// 每次换目录加一；旧目录监视线程发来的过期消息据此丢弃。
@@ -716,6 +721,98 @@ fn clearKeep(self: *App) void {
     self.keep_selected.clearRetainingCapacity();
     self.keep_scroll = null;
     self.rename_after_load = false;
+    self.reveal_after_load = false;
+}
+
+/// 删掉选中的项目以后焦点该落在哪一项（按名字）：和资源管理器一样，是第一个被删项后面第一个没被删的；
+/// 后面没有了就是前面最近的一个。全删光了返回 null。名字复制进 `out`，列表马上要换掉。
+pub fn nextAfterDelete(self: *const App, out: *std.ArrayList(u16)) ?[]const u16 {
+    out.clearRetainingCapacity();
+    const order = self.list.order.items;
+    var first: ?usize = null;
+    for (order, 0..) |idx, row| {
+        if (idx < self.selected.bit_length and self.selected.isSet(idx)) {
+            first = row;
+            break;
+        }
+    }
+    const r0 = first orelse return null;
+    const isSel = struct {
+        fn f(app: *const App, idx: u32) bool {
+            return idx < app.selected.bit_length and app.selected.isSet(idx);
+        }
+    }.f;
+    var pick: ?u32 = null;
+    for (order[r0..]) |idx| if (!isSel(self, idx)) {
+        pick = idx;
+        break;
+    };
+    if (pick == null) {
+        var row = r0;
+        while (row > 0) {
+            row -= 1;
+            if (!isSel(self, order[row])) {
+                pick = order[row];
+                break;
+            }
+        }
+    }
+    const idx = pick orelse return null;
+    out.appendSlice(self.gpa, self.list.name(idx)) catch return null;
+    return out.items;
+}
+
+/// 删除之后的刷新：滚动位置不动，选中并聚焦 `next`（nextAfterDelete 算出来的）。
+pub fn keepAfterDelete(self: *App, next: ?[]const u16) void {
+    self.clearKeep();
+    self.select_after_load.clearRetainingCapacity();
+    if (next) |n| {
+        self.select_after_load.appendSlice(self.gpa, n) catch {};
+        if (self.gpa.dupe(u16, n)) |d| {
+            self.keep_selected.append(self.gpa, d) catch self.gpa.free(d);
+        } else |_| {}
+    }
+    self.keep_scroll = self.scroll;
+    self.reveal_after_load = next != null;
+}
+
+/// 搜索结果里删了东西：不重新搜（重搜会清空列表、滚回顶部），只把已经不在磁盘上的那几行拿掉。
+/// `names` 是被删的那些行在列表里的名字。
+pub fn pruneDeleted(self: *App, names: []const []const u16) void {
+    var set: std.HashMapUnmanaged([]const u16, void, NameCtx, 80) = .empty;
+    defer set.deinit(self.gpa);
+    for (names) |n| set.put(self.gpa, n, {}) catch return searchbox.rerun(self);
+    var first_removed: ?usize = null;
+    var w: usize = 0;
+    var zbuf: [core.path.max_len + 1]u16 = undefined;
+    const order = self.list.order.items;
+    for (order, 0..) |idx, row| {
+        const gone = set.contains(self.list.name(idx)) and if (self.fullPathZ(&zbuf, idx)) |z| win32.GetFileAttributesW(z) == win32.INVALID_FILE_ATTRIBUTES else false;
+        if (gone) {
+            if (first_removed == null) first_removed = row;
+            self.list.uncount(idx);
+            if (idx < self.selected.bit_length) self.selected.unset(idx);
+            continue;
+        }
+        order[w] = idx;
+        w += 1;
+    }
+    self.list.order.shrinkRetainingCapacity(w);
+    if (first_removed) |r0| {
+        self.selected.unsetAll();
+        if (w > 0) {
+            const row: u32 = @intCast(@min(r0, w - 1));
+            self.focus = row;
+            self.anchor = row;
+            self.selected.set(order[row]);
+        } else {
+            self.focus = null;
+            self.anchor = null;
+        }
+        self.clampScroll();
+        self.ensureVisible();
+    }
+    self.invalidate();
 }
 
 /// 静默重扫当前目录：记下选中项（按名字）、焦点和滚动位置，扫完后恢复。
@@ -1031,7 +1128,7 @@ pub fn applyAfterLoad(self: *App) void {
             self.anchor = row;
         }
         self.jumpTo(sc);
-        if (self.rename_after_load) self.ensureVisible();
+        if (self.rename_after_load or self.reveal_after_load) self.ensureVisible();
         return;
     }
     self.jumpTo(0);
@@ -3010,20 +3107,10 @@ fn deletePermanently(self: *App) void {
     self.endRename(false);
 
     // 确认框（和资源管理器一样，永久删除前必须确认）
-    var msg_buf: [400]u8 = undefined;
-    const msg = if (count == 1) blk: {
-        var it = self.selected.iterator(.{});
-        const name = self.list.name(@intCast(it.next().?));
-        var nb: [300]u8 = undefined;
-        const n8 = std.unicode.utf16LeToUtf8(&nb, name[0..@min(name.len, 90)]) catch 0;
-        break :blk std.fmt.bufPrint(&msg_buf, "确定要永久删除“{s}”吗？\n\n此操作无法撤销，不会放入回收站。", .{nb[0..n8]}) catch "";
-    } else std.fmt.bufPrint(&msg_buf, "确定要永久删除这 {d} 个项目吗？\n\n此操作无法撤销，不会放入回收站。", .{count}) catch "";
-    var wmsg: [400:0]u16 = undefined;
-    const wn = std.unicode.utf8ToUtf16Le(&wmsg, msg) catch 0;
-    wmsg[wn] = 0;
-    if (win32.MessageBoxW(self.hwnd, wmsg[0..wn :0], L("永久删除"), win32.MB_YESNO | win32.MB_ICONWARNING | win32.MB_DEFBUTTON2) != win32.IDYES) return;
+    if (!confirmdlg.askDelete(self, count, true)) return;
 
     const job = self.makeDeleteJob(count) catch |e| return self.report(e);
+    _ = self.nextAfterDelete(&self.after_delete);
     const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, DeleteJob.run, .{job}) catch {
         job.destroy();
         return self.setNotice("无法启动删除线程", .{}, true);
@@ -3084,7 +3171,17 @@ fn onDeleteDone(self: *App, job: *DeleteJob) void {
     } else {
         self.setNotice("已永久删除 {d} 个文件、{d} 个文件夹，用时 {d:.0} ms", .{ files, dirs, job.elapsed_ms }, false);
     }
-    self.refreshSilent();
+    // 搜索结果：只拿掉删掉的那几行（job.names 就是它们在列表里的名字）；
+    // 普通文件夹：重扫，滚动位置不动，焦点落在被删项后面那一项
+    if (self.search.active and !self.fullNames()) {
+        self.after_delete.clearRetainingCapacity();
+        return self.pruneDeleted(@ptrCast(job.names));
+    }
+    if (self.path.items.len == 0) return;
+    const next: ?[]const u16 = if (self.after_delete.items.len > 0) self.after_delete.items else null;
+    self.keepAfterDelete(next);
+    self.reloadSilent();
+    self.after_delete.clearRetainingCapacity();
 }
 
 // ---- 新建文件夹（Ctrl+Shift+N）
@@ -3561,8 +3658,29 @@ pub fn recycleSelection(self: *App) void {
     }
     if (paths.items.len == 0) return;
     if (recycle.wantsConfirmation() and !confirmRecycle(self, paths.items)) return;
+    // 删之前记下：删完焦点落在哪一项；搜索结果里是哪几行（只拿掉它们，不重新搜）
+    var next_buf: std.ArrayList(u16) = .empty;
+    defer next_buf.deinit(self.gpa);
+    const next = self.nextAfterDelete(&next_buf);
+    var names: std.ArrayList([]const u16) = .empty;
+    defer {
+        for (names.items) |n| self.gpa.free(n);
+        names.deinit(self.gpa);
+    }
+    if (self.search.active) {
+        var sit = self.selected.iterator(.{});
+        while (sit.next()) |idx| {
+            const d = self.gpa.dupe(u16, self.list.name(@intCast(idx))) catch break;
+            names.append(self.gpa, d) catch {
+                self.gpa.free(d);
+                break;
+            };
+        }
+    }
     _ = undo_mod.pushRecycled(self, paths.items, false, .new) catch |e| return self.shellFailed("删除", e);
-    if (self.search.active) searchbox.rerun(self) else self.reloadSilent();
+    if (self.search.active) return self.pruneDeleted(names.items);
+    self.keepAfterDelete(next);
+    self.reloadSilent();
 }
 
 /// 命令面板里选中的命令。
@@ -3976,30 +4094,7 @@ pub fn newWindowPos(self: *App, path: []const u16, pos: ?win32.POINT) void {
 
 /// 用户在回收站属性里勾了“显示删除确认对话框”时，和资源管理器一样先问一句。
 fn confirmRecycle(self: *App, paths: []const [:0]const u16) bool {
-    var msg: [600:0]u16 = undefined;
-    var n: usize = 0;
-    const put = struct {
-        fn f(m: *[600:0]u16, at: *usize, s: []const u16) void {
-            const k = @min(s.len, m.len - at.*);
-            @memcpy(m[at.*..][0..k], s[0..k]);
-            at.* += k;
-        }
-    }.f;
-    if (paths.len == 1) {
-        const p = paths[0];
-        const base = p[(std.mem.lastIndexOfScalar(u16, p, '\\') orelse 0) + 1 ..];
-        put(&msg, &n, L("确定要把“"));
-        put(&msg, &n, base[0..@min(base.len, 200)]);
-        put(&msg, &n, L("”移到回收站吗？"));
-    } else {
-        var nb: [16]u8 = undefined;
-        const s8 = std.fmt.bufPrint(&nb, "{d}", .{paths.len}) catch "";
-        put(&msg, &n, L("确定要把这 "));
-        for (s8) |c| put(&msg, &n, &.{c});
-        put(&msg, &n, L(" 个项目移到回收站吗？"));
-    }
-    msg[n] = 0;
-    return win32.MessageBoxW(self.hwnd, msg[0..n :0], L("删除"), win32.MB_YESNO | win32.MB_ICONWARNING) == win32.IDYES;
+    return confirmdlg.askDelete(self, paths.len, false);
 }
 
 fn editColors(self: *App, hdc: win32.HDC) win32.LRESULT {
@@ -4031,6 +4126,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
     if (win32.DwmDefWindowProc(hwnd, msg, wp, lp, &dwm_r).toBool()) return dwm_r;
     if (msg == win32.WM_NCCALCSIZE and wp != 0) return self.onNcCalcSize(hwnd, wp, lp);
     if (msg == win32.WM_NCHITTEST) return self.onNcHitTest(hwnd, wp, lp);
+    if (confirmdlg.onMessage(self, msg, wp, lp)) return 0;
     if (transfer.onMessage(self, msg, wp, lp)) return 0;
     if (folderopts_mod.onMessage(self, msg, wp, lp)) return 0;
 
@@ -4143,6 +4239,8 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         },
         win32.WM_TIMER => {
             if (wp == timer_refresh) {
+                // 确认框开着时不重扫（列表一换，选中项就对不上了）：等它关了再说
+                if (confirmdlg.active()) return 0;
                 _ = win32.KillTimer(hwnd, timer_refresh);
                 self.refresh_pending = false;
                 self.refreshSilent();
@@ -4436,6 +4534,9 @@ const Gfx = struct {
     address: *dwrite.TextFormat,
     /// 列表中央的提示（空文件夹、出错）
     hint: *dwrite.TextFormat,
+    /// 对话框标题（Win11 ContentDialog：20 DIP 半粗）和正文（14 DIP，自动换行，从上往下排）
+    dlg_title: *dwrite.TextFormat,
+    dlg_body: *dwrite.TextFormat,
     /// 图标视图的文件名：居中、自动换行（长单词也断开）、超出两行末尾省略号
     grid_text: *dwrite.TextFormat,
     grid_ellipsis: *dwrite.InlineObject,
@@ -4482,6 +4583,16 @@ const Gfx = struct {
         errdefer address.release();
         const hint = try makeFormat(dw, family, 14, locale, dwrite.TEXT_ALIGNMENT_CENTER);
         errdefer hint.release();
+        const title_family = if (dw.hasFamily(L("Segoe UI Variable Display"))) L("Segoe UI Variable Display") else family;
+        const dlg_title = try dw.createTextFormat(title_family, dwrite.FONT_WEIGHT_SEMI_BOLD, 20, locale);
+        errdefer dlg_title.release();
+        try dlg_title.setTextAlignment(dwrite.TEXT_ALIGNMENT_LEADING);
+        try dlg_title.setParagraphAlignment(dwrite.PARAGRAPH_ALIGNMENT_CENTER);
+        try dlg_title.setWordWrapping(dwrite.WORD_WRAPPING_NO_WRAP);
+        const dlg_body = try makeFormat(dw, family, 14, locale, dwrite.TEXT_ALIGNMENT_LEADING);
+        errdefer dlg_body.release();
+        try dlg_body.setParagraphAlignment(dwrite.PARAGRAPH_ALIGNMENT_NEAR);
+        try dlg_body.setWordWrapping(dwrite.WORD_WRAPPING_EMERGENCY_BREAK);
         const icon: ?*dwrite.TextFormat = if (icon_family) |fam| try makeFormat(dw, fam, 16, locale, dwrite.TEXT_ALIGNMENT_CENTER) else null;
         errdefer if (icon) |i| i.release();
         const icon_small: ?*dwrite.TextFormat = if (icon_family) |fam| try makeFormat(dw, fam, 8, locale, dwrite.TEXT_ALIGNMENT_CENTER) else null;
@@ -4518,6 +4629,8 @@ const Gfx = struct {
             .text_right = text_right,
             .address = address,
             .hint = hint,
+            .dlg_title = dlg_title,
+            .dlg_body = dlg_body,
             .grid_text = grid_text,
             .grid_ellipsis = grid_ellipsis,
             .icon = icon,
@@ -4546,6 +4659,8 @@ const Gfx = struct {
         if (g.chevron) |i| i.release();
         if (g.icon) |i| i.release();
         g.hint.release();
+        g.dlg_body.release();
+        g.dlg_title.release();
         g.address.release();
         g.text_right.release();
         g.text.release();
@@ -4646,6 +4761,7 @@ fn paint(self: *App) void {
     folderopts_mod.paint(self, p);
     infotip.paint(self, p);
     tabs_mod.paintTear(self, p);
+    confirmdlg.paint(self, p);
 
     const hr = rt.endDraw();
     if (self.bench) |b| self.benchAfterPaint(b);
