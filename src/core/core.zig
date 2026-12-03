@@ -30,6 +30,7 @@ pub const wsd = @import("wsd.zig");
 pub const ssdp = @import("ssdp.zig");
 pub const nbns = @import("nbns.zig");
 pub const copyname = @import("copyname.zig");
+pub const menufilter = @import("menufilter.zig");
 pub const mediainfo = @import("mediainfo.zig");
 
 test {
@@ -64,4 +65,5 @@ test {
     _ = ssdp;
     _ = nbns;
     _ = copyname;
+    _ = menufilter;
 }

@@ -73,6 +73,8 @@ pub const Pane = struct {
     width: f32 = default_w,
     /// 正在拖动右边缘：鼠标相对边缘的偏移
     drag: ?f32 = null,
+    /// 正在拖动滚动条的滑块：鼠标相对滑块顶边的偏移
+    bar_grab: ?f32 = null,
     /// App 里的库列表（“库”节点展开时用）
     libs: ?*const libraries.Libs = null,
     /// “显示所有文件夹”：多出用户文件夹、控制面板，树里列隐藏文件夹
@@ -539,8 +541,39 @@ fn nodeTop(self: *const App, i: usize) f32 {
     return y;
 }
 
+/// 滚动条占的宽度（从窗格右边缘往里，躲开拖宽度的那条缝）。
+const bar_zone: f32 = 12;
+
+/// 滚动条滑块（内容放得下时没有）。wide = 鼠标在上面或正在拖：加粗，和文件列表的滚动条一样。
+pub fn thumbRect(self: *const App, wide: bool) ?d2d.RectF {
+    const view_h = bottom(self) - top();
+    const content_h = self.nav.contentHeight();
+    if (content_h <= view_h or view_h <= 0) return null;
+    const inset: f32 = 3;
+    const track_h = view_h - 2 * inset;
+    const thumb_h = @max(32, track_h * view_h / content_h);
+    const ms = maxScroll(self);
+    const frac = if (ms > 0) self.nav.scroll / ms else 0;
+    const t = top() + inset + (track_h - thumb_h) * frac;
+    const right = self.nav.width - grip - 1;
+    const w: f32 = if (wide) 7 else 3;
+    return .{ .left = right - w, .top = t, .right = right, .bottom = t + thumb_h };
+}
+
+/// 拖滑块：滑块顶边移到 thumb_top（窗口坐标）。
+pub fn dragThumbTo(self: *App, thumb_top: f32) void {
+    const t = thumbRect(self, true) orelse return;
+    const inset: f32 = 3;
+    const room = (bottom(self) - top() - 2 * inset) - (t.bottom - t.top);
+    if (room <= 0) return;
+    const frac = std.math.clamp((thumb_top - top() - inset) / room, 0, 1);
+    self.nav.scroll = frac * maxScroll(self);
+    self.invalidate();
+}
+
 /// 导航窗格里的命中测试（x < 窗格宽度，y 在窗格的纵向范围内）。
 pub fn hitTest(self: *const App, x: f32, y: f32) App.Hit {
+    if (x >= self.nav.width - grip - bar_zone and thumbRect(self, false) != null) return .nav_scrollbar;
     var ny = top() + 4 - self.nav.scroll;
     for (self.nav.nodes.items, 0..) |n, i| {
         if (y < ny) break;
@@ -562,6 +595,19 @@ fn canExpand(n: Node) bool {
 
 pub fn onMouseDown(self: *App, hit: App.Hit) void {
     switch (hit) {
+        .nav_scrollbar => {
+            const t = thumbRect(self, true) orelse return;
+            const y = self.mouse_y;
+            if (y >= t.top and y < t.bottom) {
+                self.nav.bar_grab = y - t.top;
+                _ = win32.SetCapture(self.hwnd);
+            } else {
+                // 点轨道空白处：翻一页（和系统滚动条一致）
+                const page = bottom(self) - top() - row_h;
+                self.nav.scroll += if (y < t.top) -page else page;
+                clampScroll(self);
+            }
+        },
         .nav_toggle => |i| {
             self.nav.toggle(self.gpa, i) catch |e| return self.setNotice("无法展开文件夹（{t}）", .{e}, true);
             clampScroll(self);
@@ -609,6 +655,7 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
     p.rt.pushClip(.{ .left = 0, .top = t, .right = w - 1, .bottom = b });
     defer p.rt.popClip();
 
+    defer paintScrollbar(self, p, hit);
     const cur = self.nav.current(self.path.items);
     var y = t + 4 - self.nav.scroll;
     for (self.nav.nodes.items, 0..) |n, i| {
@@ -651,6 +698,14 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
         };
         p.text(n.label, self.gfx.text, .{ .left = ix + 24, .top = y, .right = w - 10, .bottom = y + h }, pal.text);
     }
+}
+
+fn paintScrollbar(self: *App, p: App.Painter, hit: App.Hit) void {
+    const active = hit == .nav_scrollbar or self.nav.bar_grab != null;
+    const r = thumbRect(self, active) orelse return;
+    const pal = self.pal;
+    if (active) p.fillRound(.{ .left = r.left - 2, .top = top() + 1, .right = r.right + 2, .bottom = bottom(self) - 1 }, 4, pal.track);
+    p.fillRound(r, (r.right - r.left) / 2, if (active) pal.thumb_hover else pal.thumb);
 }
 
 /// 导航树里一个节点用哪个系统图标：已知文件夹（桌面、下载…）按路径取，才能拿到它们各自的图标。

@@ -90,6 +90,16 @@ pub const HTCLIENT = 1;
 // winuser.h：自绘标题栏（标签页放进标题栏）用到的命中码和消息
 pub const HTNOWHERE = 0;
 pub const HTCAPTION = 2;
+pub const HTMINBUTTON = 8;
+pub const HTMAXBUTTON = 9;
+pub const HTCLOSE = 20;
+pub const WM_NCLBUTTONDOWN = 0x00A1;
+pub const WM_NCLBUTTONUP = 0x00A2;
+pub const SC_MINIMIZE = 0xF020;
+pub const SC_MAXIMIZE = 0xF030;
+pub const SC_CLOSE = 0xF060;
+pub const SC_RESTORE = 0xF120;
+pub const WM_SYSCOMMAND = 0x0112;
 pub const HTTOP = 12;
 pub const WM_NCCALCSIZE = 0x0083;
 pub const WM_NCHITTEST = 0x0084;
@@ -214,6 +224,20 @@ pub extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
 pub extern "user32" fn ReleaseCapture() callconv(.winapi) BOOL;
 pub extern "user32" fn GetCapture() callconv(.winapi) ?HWND;
 pub extern "user32" fn GetSystemMetrics(i32) callconv(.winapi) i32;
+pub const SM_CXICON = 11; // winuser.h
+pub const WM_SETICON = 0x0080;
+pub const ICON_SMALL = 0;
+pub const ICON_BIG = 1;
+pub extern "user32" fn GetDpiForSystem() callconv(.winapi) u32;
+pub const SM_CXSMICON = 49;
+pub const IMAGE_ICON = 1;
+pub const LR_DEFAULTCOLOR = 0;
+pub extern "user32" fn LoadImageW(?HINSTANCE, usize, u32, i32, i32, u32) callconv(.winapi) ?*anyopaque;
+/// 程序自己的图标（res/zfe.rc 里资源号 1），按 SM_CXICON / SM_CXSMICON 取最合适的那一档。
+pub fn appIcon(hinst: HINSTANCE, metric: i32, dpi: u32) ?HICON {
+    const px = GetSystemMetricsForDpi(metric, dpi);
+    return @ptrCast(LoadImageW(hinst, 1, IMAGE_ICON, px, px, LR_DEFAULTCOLOR));
+}
 pub extern "user32" fn ScreenToClient(HWND, *POINT) callconv(.winapi) BOOL;
 /// winuser.h：拖动开始前鼠标要移动的距离（像素）
 pub const SM_CXDRAG = 68;
@@ -748,6 +772,25 @@ pub extern "user32" fn GetMenuItemCount(HMENU) callconv(.winapi) i32;
 pub extern "user32" fn GetMenuItemID(HMENU, i32) callconv(.winapi) u32;
 pub extern "user32" fn InsertMenuW(HMENU, u32, usize, usize, ?[*:0]const u16) callconv(.winapi) BOOL;
 pub extern "user32" fn GetSubMenu(HMENU, i32) callconv(.winapi) ?HMENU;
+pub const MIIM_STRING = 0x40; // winuser.h
+pub const MENUITEMINFOW = extern struct {
+    cbSize: u32 = @sizeOf(MENUITEMINFOW),
+    fMask: u32 = 0,
+    fType: u32 = 0,
+    fState: u32 = 0,
+    wID: u32 = 0,
+    hSubMenu: ?HMENU = null,
+    hbmpChecked: ?*anyopaque = null,
+    hbmpUnchecked: ?*anyopaque = null,
+    dwItemData: usize = 0,
+    dwTypeData: ?[*:0]u16 = null,
+    cch: u32 = 0,
+    hbmpItem: ?*anyopaque = null,
+};
+pub extern "user32" fn SetMenuItemInfoW(HMENU, u32, BOOL, *const MENUITEMINFOW) callconv(.winapi) BOOL;
+pub extern "user32" fn DeleteMenu(HMENU, u32, u32) callconv(.winapi) BOOL;
+pub extern "user32" fn SetMenuDefaultItem(HMENU, u32, u32) callconv(.winapi) BOOL;
+pub extern "user32" fn GetMenuState(HMENU, u32, u32) callconv(.winapi) u32;
 pub extern "user32" fn GetMenuStringW(HMENU, u32, [*]u16, i32, u32) callconv(.winapi) i32;
 // winuser.h
 pub const MF_POPUP = 0x0010;

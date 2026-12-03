@@ -46,6 +46,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "core", .module = core }},
     });
 
+    // 应用图标（res/zfe.ico，tools/make_icon.py 生成）
+    if (target.result.os.tag == .windows) exe_mod.addWin32ResourceFile(.{ .file = b.path("res/zfe.rc") });
     const exe = b.addExecutable(.{
         .name = "zfe",
         .root_module = exe_mod,

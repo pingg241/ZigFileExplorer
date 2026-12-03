@@ -910,6 +910,13 @@ WaitFor {
   ($labels -match '在新标签页中打开') -and ($labels -match '复制文件地址') -and ($labels -match '显示更多选项')
 } '文件夹项目显示精简菜单'
 Snap "e2e-menu-item"
+# 精简菜单里除了自己的固定项，还应有系统菜单里 Win11 精简菜单也显示的项（固定到快速访问 / 开始屏幕、在终端中打开……）
+$compact = @(PopupItems)
+"精简菜单：$($compact -join ' | ')"
+$own = '打开|在新标签页中打开|剪切|复制|重命名|删除|复制文件地址|属性|显示更多选项'
+$extra = @($compact | Where-Object { ($_ -replace '\(&.\)|&', '') -notmatch "^($own)$" })
+if ($extra.Count -eq 0) { Snap "e2e-fail"; throw "精简菜单里没有系统菜单的项" }
+if (@($compact | Where-Object { $_ -match '发送到|Send to|授予访问权限|Give access' }).Count -gt 0) { Snap "e2e-fail"; throw "精简菜单里出现了只该在 显示更多选项 里的项" }
 [System.Windows.Forms.SendKeys]::SendWait('s') # “显示更多选项(&S)”
 WaitFor {
   $labels = (PopupItems) -join '|'
@@ -2051,6 +2058,67 @@ SortBy 'sort by name'
 if (-not $p.HasExited) { "✓ 删除后保持位置、删除确认框、排序里文件夹的位置" } else { throw "zfe 退出了" }
 } catch { Fail $__test $_ }
 
+$__test = '最大化后标题栏按钮'; "======== $__test ========"
+try {
+# 用户报的：最大化以后标题栏的最小化 / 还原 / 关闭都点不了。最大化后用真实鼠标点 DWM 报的按钮位置：
+# 中间那个（还原）点了应该不再最大化；再最大化，点左边那个（最小化）应该最小化
+Add-Type -Namespace Zfe -Name WinMax -MemberDefinition @'
+public struct R { public int L; public int T; public int Rt; public int B; }
+[DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(System.IntPtr hwnd, int attr, out R r, int size);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr hwnd, out R r);
+[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr hwnd, int cmd);
+[DllImport("user32.dll")] public static extern bool IsZoomed(System.IntPtr hwnd);
+[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr hwnd);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hwnd);
+[DllImport("user32.dll")] public static extern System.IntPtr SendMessage(System.IntPtr hwnd, int msg, System.IntPtr wp, System.IntPtr lp);
+'@
+$p.Refresh()
+$h = $p.MainWindowHandle
+# 应用图标：窗口的大小图标都设上了（WM_GETICON），exe 里也带着图标资源
+foreach ($which in 0, 1) {
+  if ([Zfe.WinMax]::SendMessage($h, 0x7F, [System.IntPtr]$which, [System.IntPtr]::Zero) -eq [System.IntPtr]::Zero) { throw "窗口没有图标（WM_GETICON $which）" }
+}
+Add-Type -AssemblyName System.Drawing
+if (-not [System.Drawing.Icon]::ExtractAssociatedIcon($p.Path)) { throw "zfe.exe 里没有图标" }
+"✓ 窗口和 exe 都带着应用图标"
+function CaptionButton([int]$k) {
+  $b = New-Object Zfe.WinMax+R
+  $w = New-Object Zfe.WinMax+R
+  if ([Zfe.WinMax]::DwmGetWindowAttribute($h, 5, [ref]$b, 16) -ne 0) { throw "取不到标题栏按钮的位置" }
+  [Zfe.WinMax]::GetWindowRect($h, [ref]$w) | Out-Null
+  $bw = ($b.Rt - $b.L) / 3
+  return @([int]($w.L + $b.L + $bw * $k + $bw / 2), [int]($w.T + ($b.T + $b.B) / 2))
+}
+function ClickAt($xy) {
+  MoveTo $xy[0] $xy[1]
+  Start-Sleep -Milliseconds 200
+  [Zfe.Mouse]::mouse_event(0x0002, 0, 0, 0, [System.UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 60
+  [Zfe.Mouse]::mouse_event(0x0004, 0, 0, 0, [System.UIntPtr]::Zero)
+}
+[Zfe.WinMax]::ShowWindow($h, 3) | Out-Null # SW_MAXIMIZE
+Start-Sleep -Milliseconds 800
+[Zfe.WinMax]::SetForegroundWindow($h) | Out-Null
+if (-not [Zfe.WinMax]::IsZoomed($h)) { throw "没能最大化" }
+Snap "e2e-maximized"
+ClickAt (CaptionButton 1)
+WaitFor { -not [Zfe.WinMax]::IsZoomed($h) } '最大化后点“还原”按钮，窗口还原'
+[Zfe.WinMax]::ShowWindow($h, 3) | Out-Null
+Start-Sleep -Milliseconds 800
+[Zfe.WinMax]::SetForegroundWindow($h) | Out-Null
+ClickAt (CaptionButton 0)
+WaitFor { [Zfe.WinMax]::IsIconic($h) } '最大化后点“最小化”按钮，窗口最小化'
+[Zfe.WinMax]::ShowWindow($h, 9) | Out-Null # SW_RESTORE
+Start-Sleep -Milliseconds 500
+[Zfe.WinMax]::ShowWindow($h, 9) | Out-Null
+Start-Sleep -Milliseconds 500
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+Recover
+if ($p.HasExited) { throw "zfe 退出了" }
+"✓ 最大化后标题栏按钮能用"
+} catch { Fail $__test $_; [Zfe.WinMax]::ShowWindow($h, 9) | Out-Null }
+
 $__test = '文件夹选项'; "======== $__test ========"
 try {
 # 文件夹选项：命令面板打开面板，用键盘改“打开 zfe 时打开”“单击打开”“标题栏完整路径”“状态栏”，
@@ -2109,7 +2177,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 41 项，失败 $($failed.Count) 项"
+"端到端：共 42 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }

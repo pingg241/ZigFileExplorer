@@ -163,6 +163,7 @@ pub const Hit = union(enum) {
     nav_row: u32,
     nav_toggle: u32,
     nav_blank,
+    nav_scrollbar,
     splitter,
     /// 标签栏：标签页 / 它的关闭按钮 / “+”
     tab: u16,
@@ -300,6 +301,8 @@ last_frame_qpc: i64 = 0,
 status: Status = .idle,
 
 dpi: f32 = 96,
+/// 窗口自己的图标（大、小），按所在显示器的 DPI 取；换 DPI 时重取
+app_icons: [2]?win32.HICON = .{ null, null },
 width: f32 = 0,
 height: f32 = 0,
 focused: bool = true,
@@ -375,6 +378,8 @@ theme_mode: settings_mod.ThemeMode = .system,
 mica: bool = false,
 /// 系统标题栏按钮（最小化 / 最大化 / 关闭）占的宽度（DIP），标签页不画到它们下面
 caption_w: f32 = 138,
+/// 自己处理的标题栏按钮按下时是哪个（HTMINBUTTON / HTMAXBUTTON / HTCLOSE；0 = 没有）
+nc_pressed: win32.LRESULT = 0,
 /// 用过键盘（还没再点鼠标）：这时才画焦点框，和资源管理器一样
 kb_cues: bool = false,
 
@@ -423,6 +428,8 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
         .lpfnWndProc = wndProc,
         .hInstance = hinst,
         .hCursor = win32.LoadCursorW(null, win32.IDC_ARROW),
+        .hIcon = win32.appIcon(hinst, win32.SM_CXICON, win32.GetDpiForSystem()),
+        .hIconSm = win32.appIcon(hinst, win32.SM_CXSMICON, win32.GetDpiForSystem()),
         .lpszClassName = class_name,
     };
     if (win32.RegisterClassExW(&wc) == 0) return error.RegisterClassFailed;
@@ -1263,6 +1270,9 @@ fn onNcCalcSize(self: *App, hwnd: win32.HWND, wp: win32.WPARAM, lp: win32.LPARAM
 
 /// 系统给的边框（左右下）照用；客户区最上面一条是“上边框”；标签栏里没有标签页的地方当标题栏（拖动、双击最大化、右键系统菜单）。
 fn onNcHitTest(self: *App, hwnd: win32.HWND, wp: win32.WPARAM, lp: win32.LPARAM) win32.LRESULT {
+    // 到这里说明 DwmDefWindowProc 没认领：最大化时它有时认不出自己画的标题栏按钮（用户报的：最大化后
+    // 最小化 / 还原 / 关闭都点不了），按 DWM 报的按钮位置自己判断，点击在 onNcButton 里处理
+    if (captionButtonAt(hwnd, win32.xParam(lp), win32.yParam(lp))) |ht| return ht;
     const r = win32.DefWindowProcW(hwnd, win32.WM_NCHITTEST, wp, lp);
     if (r != win32.HTCLIENT) return r;
     var pt: win32.POINT = .{ .x = win32.xParam(lp), .y = win32.yParam(lp) };
@@ -1272,6 +1282,48 @@ fn onNcHitTest(self: *App, hwnd: win32.HWND, wp: win32.WPARAM, lp: win32.LPARAM)
     const y = self.toDip(pt.y);
     if (y < tabs_h and self.hitTest(x, y) == .none) return win32.HTCAPTION;
     return win32.HTCLIENT;
+}
+
+/// 屏幕坐标 (sx, sy) 落在哪个标题栏按钮上（DWMWA_CAPTION_BUTTON_BOUNDS 是相对窗口左上角的矩形，
+/// 三个按钮等宽：最小化、最大化 / 还原、关闭）。
+fn captionButtonAt(hwnd: win32.HWND, sx: i32, sy: i32) ?win32.LRESULT {
+    var b: win32.RECT = undefined;
+    if (win32.DwmGetWindowAttribute(hwnd, win32.DWMWA_CAPTION_BUTTON_BOUNDS, &b, @sizeOf(win32.RECT)) < 0 or b.right <= b.left) return null;
+    var wr: win32.RECT = undefined;
+    if (!win32.GetWindowRect(hwnd, &wr).toBool()) return null;
+    const x = sx - wr.left;
+    const y = sy - wr.top;
+    if (x < b.left or x >= b.right or y < b.top or y >= b.bottom) return null;
+    const w = @divTrunc(b.right - b.left, 3);
+    if (w <= 0) return null;
+    return switch (@min(2, @divTrunc(x - b.left, w))) {
+        0 => win32.HTMINBUTTON,
+        1 => win32.HTMAXBUTTON,
+        else => win32.HTCLOSE,
+    };
+}
+
+/// DWM 没接手的标题栏按钮点击：按下记住是哪个，在同一个按钮上松开才执行（和系统按钮一样）。
+fn onNcButton(self: *App, hwnd: win32.HWND, msg: u32, wp: win32.WPARAM) bool {
+    const ht: win32.LRESULT = @bitCast(wp);
+    if (ht != win32.HTMINBUTTON and ht != win32.HTMAXBUTTON and ht != win32.HTCLOSE) {
+        self.nc_pressed = 0;
+        return false;
+    }
+    if (msg == win32.WM_NCLBUTTONDOWN) {
+        self.nc_pressed = ht;
+        return true;
+    }
+    const pressed = self.nc_pressed;
+    self.nc_pressed = 0;
+    if (pressed != ht) return true;
+    const sc: usize = switch (ht) {
+        win32.HTMINBUTTON => win32.SC_MINIMIZE,
+        win32.HTMAXBUTTON => if (win32.IsZoomed(hwnd).toBool()) win32.SC_RESTORE else win32.SC_MAXIMIZE,
+        else => win32.SC_CLOSE,
+    };
+    _ = win32.PostMessageW(hwnd, win32.WM_SYSCOMMAND, sc, 0);
+    return true;
 }
 
 // ======================================================================== 几何
@@ -1827,6 +1879,7 @@ fn onMouseMove(self: *App, x: f32, y: f32) void {
         self.dragThumbTo((if (grid.horizontal(self)) x else y) - grab);
         return;
     }
+    if (self.nav.bar_grab) |grab| return navpane.dragThumbTo(self, y - grab);
     if (self.split.drag != null) {
         split_mod.dragTo(self, x);
         return;
@@ -1973,7 +2026,7 @@ fn onMouseDown(self: *App, x: f32, y: f32) void {
             }
         },
         .address, .crumb, .crumb_chev, .crumb_overflow => addressbar.onMouseDown(self, hit),
-        .nav_row, .nav_toggle => navpane.onMouseDown(self, hit),
+        .nav_row, .nav_toggle, .nav_scrollbar => navpane.onMouseDown(self, hit),
         .splitter => {
             self.nav.drag = x - self.nav.width;
             _ = win32.SetCapture(self.hwnd);
@@ -2035,6 +2088,7 @@ fn onMouseUp(self: *App, x: f32, y: f32) void {
         self.pressed = null;
         self.drag_grab = null;
         self.nav.drag = null;
+        self.nav.bar_grab = null;
         self.split.drag = null;
         self.preview.drag = null;
         self.tabs.drag = null;
@@ -2925,9 +2979,13 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     self.showQuickItemMenu(pt);
 }
 
+/// 精简右键菜单（Win11 资源管理器那种）：自己的固定项（打开、剪切、复制、重命名、删除、复制文件地址、属性），
+/// 中间是系统菜单里 Win11 精简菜单也会显示的项和各软件加的命令（打开方式、以管理员身份运行、固定到“开始”、
+/// 共享、压缩、编辑……，留哪些见 core.menufilter），最后是“显示更多选项”。
+/// 系统菜单取不到（比如 Shell 扩展出错）时只显示固定项。
 fn showQuickItemMenu(self: *App, pt: win32.POINT) void {
     const Item = enum(u32) {
-        open = 1,
+        open = 0x8001,
         open_tab,
         cut,
         copy,
@@ -2942,18 +3000,42 @@ fn showQuickItemMenu(self: *App, pt: win32.POINT) void {
             _ = win32.AppendMenuW(menu, flags, @backingInt(id), label);
         }
     }.item;
+    const shell_first: u32 = 1;
 
+    // 系统菜单：先取完整的，再删掉不要的，把自己的项插在前后
+    var set: shell.ItemSet = .{};
+    defer set.deinit(self.gpa);
+    const cm: ?*shell.IContextMenu = blk: {
+        self.collectSelection(&set) catch break :blk null;
+        break :blk set.contextMenu(self.gpa, self.hwnd) catch null;
+    };
+    defer if (cm) |c| c.release();
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
+    if (cm) |c| {
+        c.queryContextMenu(menu, shell_first, 0x7FFF, shell.CMF_NORMAL | shell.CMF_EXPLORE | shell.CMF_CANRENAME) catch {};
+        pruneShellMenu(c, menu, shell_first);
+    }
+
     const focus = self.focus;
     const single = self.selected.count() == 1;
     const can_open = single and focus != null and focus.? < self.list.rows() and self.selected.isSet(self.rowIdx(focus.?));
+    var top: u32 = 0;
+    const ins = struct {
+        fn item(m: win32.HMENU, pos: *u32, flags: u32, id: usize, label: ?[*:0]const u16) void {
+            _ = win32.InsertMenuW(m, pos.*, win32.MF_BYPOSITION | flags, id, label);
+            pos.* += 1;
+        }
+    }.item;
     if (can_open) {
-        add(menu, .open, L("打开(&O)"), win32.MF_DEFAULT);
+        ins(menu, &top, 0, @backingInt(Item.open), L("打开(&O)"));
         if (!self.flatView() and self.list.items.items(.attrs)[self.rowIdx(focus.?)].DIRECTORY)
-            add(menu, .open_tab, L("在新标签页中打开(&T)"), 0);
-        _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+            ins(menu, &top, 0, @backingInt(Item.open_tab), L("在新标签页中打开(&T)"));
+        _ = win32.SetMenuDefaultItem(menu, @backingInt(Item.open), 0);
     }
+    if (top > 0 and win32.GetMenuItemCount(menu) > @as(i32, @intCast(top))) ins(menu, &top, win32.MF_SEPARATOR, 0, null);
+    if (win32.GetMenuItemCount(menu) > 0) _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
+
     const allow_edit = self.path.items.len != 0 and !netview.active(self) and !networkview.active(self);
     if (allow_edit) add(menu, .cut, L("剪切(&X)"), 0);
     add(menu, .copy, L("复制(&C)"), 0);
@@ -2967,9 +3049,21 @@ fn showQuickItemMenu(self: *App, pt: win32.POINT) void {
     _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
     add(menu, .more, L("显示更多选项(&S)"), 0);
 
+    if (cm) |c| self.menu_handler = .init(c);
+    defer if (cm != null) self.menu_handler.deinit();
     const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
     if (cmd <= 0) return;
-    switch (std.enums.fromInt(Item, @as(u32, @intCast(cmd))) orelse return) {
+    const id: u32 = @intCast(cmd);
+    if (id < 0x8000) {
+        const c = cm orelse return;
+        var vb: [64]u16 = undefined;
+        if (c.verb(id - shell_first, &vb)) |v| {
+            if (std.mem.eql(u16, v, L("rename"))) return self.beginRename();
+            if (std.mem.eql(u16, v, L("delete")) and !keyDown(win32.VK_SHIFT)) return self.recycleSelection();
+        }
+        return self.invokeMenuId(c, id, shell_first, pt);
+    }
+    switch (std.enums.fromInt(Item, id) orelse return) {
         .open => self.openFocused(),
         .open_tab => {
             const row = self.focus orelse return;
@@ -2983,6 +3077,54 @@ fn showQuickItemMenu(self: *App, pt: win32.POINT) void {
         .properties => self.invokeOnSelection("properties"),
         .more => self.showClassicItemMenu(pt),
     }
+}
+
+/// GetMenuState 的结果是不是分隔线：子菜单项的高字节是子菜单项数，不能直接看 MF_SEPARATOR 那一位。
+fn isMenuSeparator(state: u32) bool {
+    if (state == 0xFFFF_FFFF or state & win32.MF_POPUP != 0) return false;
+    return state & win32.MF_SEPARATOR != 0;
+}
+
+/// 从系统的完整右键菜单里删掉精简菜单不显示的项（规则在 core.menufilter），再收拾多余的分隔线。
+fn pruneShellMenu(cm: *shell.IContextMenu, menu: win32.HMENU, first: u32) void {
+    var i: i32 = win32.GetMenuItemCount(menu) - 1;
+    while (i >= 0) : (i -= 1) {
+        const pos: u32 = @intCast(i);
+        const state = win32.GetMenuState(menu, pos, win32.MF_BYPOSITION);
+        if (state == 0xFFFF_FFFF or isMenuSeparator(state)) continue;
+        var label_buf: [128]u16 = undefined;
+        const n = win32.GetMenuStringW(menu, pos, &label_buf, label_buf.len, win32.MF_BYPOSITION);
+        const label = label_buf[0..@intCast(@max(0, n))];
+        var vb: [64]u16 = undefined;
+        const id = win32.GetMenuItemID(menu, i);
+        const verb: ?[]const u16 = if (state & win32.MF_POPUP == 0 and id != 0xFFFF_FFFF and id >= first) cm.verb(id - first, &vb) else null;
+        if (!core.menufilter.keep(verb, label)) {
+            _ = win32.DeleteMenu(menu, pos, win32.MF_BYPOSITION);
+            continue;
+        }
+        var fixed: [128:0]u16 = @splat(0);
+        if (core.menufilter.dropClashingAccel(label, fixed[0 .. fixed.len - 1])) |t| {
+            fixed[t.len] = 0;
+            const mii: win32.MENUITEMINFOW = .{ .fMask = win32.MIIM_STRING, .dwTypeData = &fixed };
+            _ = win32.SetMenuItemInfoW(menu, pos, .TRUE, &mii);
+        }
+    }
+    // 分隔线：开头、结尾、连着的都去掉
+    var prev_sep = true;
+    var j: i32 = 0;
+    while (j < win32.GetMenuItemCount(menu)) {
+        const pos: u32 = @intCast(j);
+        const is_sep = isMenuSeparator(win32.GetMenuState(menu, pos, win32.MF_BYPOSITION));
+        if (is_sep and prev_sep) {
+            _ = win32.DeleteMenu(menu, pos, win32.MF_BYPOSITION);
+            continue;
+        }
+        prev_sep = is_sep;
+        j += 1;
+    }
+    const last = win32.GetMenuItemCount(menu) - 1;
+    if (last >= 0 and isMenuSeparator(win32.GetMenuState(menu, @intCast(last), win32.MF_BYPOSITION)))
+        _ = win32.DeleteMenu(menu, @intCast(last), win32.MF_BYPOSITION);
 }
 
 fn showClassicItemMenu(self: *App, pt: win32.POINT) void {
@@ -4108,6 +4250,17 @@ fn editColors(self: *App, hdc: win32.HDC) win32.LRESULT {
     return @bitCast(@intFromPtr(self.edit_brush));
 }
 
+/// 标题栏 / 任务栏 / Alt+Tab 用的图标：按窗口所在显示器的 DPI 取对应尺寸，高 DPI 下也清楚。
+fn setWindowIcons(self: *App, dpi: u32) void {
+    const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null) orelse return);
+    for ([_]i32{ win32.SM_CXSMICON, win32.SM_CXICON }, [_]usize{ win32.ICON_SMALL, win32.ICON_BIG }, 0..) |metric, which, i| {
+        const icon = win32.appIcon(hinst, metric, dpi) orelse continue;
+        _ = win32.SendMessageW(self.hwnd, win32.WM_SETICON, which, @bitCast(@intFromPtr(icon)));
+        if (self.app_icons[i]) |old| _ = win32.DestroyIcon(old);
+        self.app_icons[i] = icon;
+    }
+}
+
 // ======================================================================== 窗口过程
 
 fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callconv(.winapi) win32.LRESULT {
@@ -4116,6 +4269,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
         const self: *App = @ptrCast(@alignCast(cs.lpCreateParams.?));
         self.hwnd = hwnd;
         _ = win32.SetWindowLongPtrW(hwnd, win32.GWLP_USERDATA, @bitCast(@intFromPtr(self)));
+        self.setWindowIcons(win32.GetDpiForWindow(hwnd));
         return win32.DefWindowProcW(hwnd, msg, wp, lp);
     }
     const ptr = win32.GetWindowLongPtrW(hwnd, win32.GWLP_USERDATA);
@@ -4126,6 +4280,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
     if (win32.DwmDefWindowProc(hwnd, msg, wp, lp, &dwm_r).toBool()) return dwm_r;
     if (msg == win32.WM_NCCALCSIZE and wp != 0) return self.onNcCalcSize(hwnd, wp, lp);
     if (msg == win32.WM_NCHITTEST) return self.onNcHitTest(hwnd, wp, lp);
+    if ((msg == win32.WM_NCLBUTTONDOWN or msg == win32.WM_NCLBUTTONUP) and self.onNcButton(hwnd, msg, wp)) return 0;
     if (confirmdlg.onMessage(self, msg, wp, lp)) return 0;
     if (transfer.onMessage(self, msg, wp, lp)) return 0;
     if (folderopts_mod.onMessage(self, msg, wp, lp)) return 0;
@@ -4157,6 +4312,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             if (self.gfx.rt) |rt| rt.setDpi(self.dpi, self.dpi);
             self.icons.setScale(self.dpi / 96.0);
             self.icons_big.setScale(self.dpi / 96.0);
+            self.setWindowIcons(win32.hiword(@as(isize, @bitCast(wp))));
             const r: *const win32.RECT = @ptrFromInt(@as(usize, @bitCast(lp)));
             _ = win32.SetWindowPos(hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, win32.SWP_NOZORDER | win32.SWP_NOACTIVATE);
             self.syncClientSize();
@@ -4207,6 +4363,7 @@ fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callc
             marquee.end(self);
             self.pressed = null;
             self.drag_grab = null;
+            self.nav.bar_grab = null;
             self.invalidate();
             return 0;
         },
