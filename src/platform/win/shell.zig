@@ -272,10 +272,25 @@ pub const IContextMenu = opaque {
 
 pub extern "shell32" fn SHBindToParent(*const ITEMIDLIST, *const GUID, *?*anyopaque, ?*?*const ITEMIDLIST) callconv(.winapi) HRESULT;
 
-/// 绝对 PIDL 末项之前的字节就是父文件夹身份。严格比较可避免把另一目录的相对项交给错误的 IShellFolder。
-fn parentBytes(absolute: *const ITEMIDLIST, last: *const ITEMIDLIST) []const u8 {
-    const bytes: [*]const u8 = @ptrCast(absolute);
-    return bytes[0 .. @intFromPtr(last) - @intFromPtr(absolute)];
+extern "shell32" fn ILClone(*const ITEMIDLIST) callconv(.winapi) ?*ITEMIDLIST;
+extern "shell32" fn ILFree(*ITEMIDLIST) callconv(.winapi) void;
+extern "shell32" fn ILRemoveLastID(*ITEMIDLIST) callconv(.winapi) win32.BOOL;
+extern "shell32" fn ILIsEqual(*const ITEMIDLIST, *const ITEMIDLIST) callconv(.winapi) win32.BOOL;
+
+fn cloneParent(absolute: *const ITEMIDLIST) !*ITEMIDLIST {
+    const parent = ILClone(absolute) orelse return error.OutOfMemory;
+    errdefer ILFree(parent);
+    if (!ILRemoveLastID(parent).toBool()) return error.ComCallFailed;
+    return parent;
+}
+
+fn sameShellFolder(desktop: *IShellFolder, a: *const ITEMIDLIST, b: *const ITEMIDLIST) !bool {
+    if (ILIsEqual(a, b).toBool()) return true;
+    // PIDL 可以带附加字段；由 Shell 比较规范身份而非直接比较这些字节。
+    const canonical_only: win32.LPARAM = 0x10000000; // SHCIDS_CANONICALONLY
+    const hr = com.call(fn (*IShellFolder, win32.LPARAM, *const ITEMIDLIST, *const ITEMIDLIST) callconv(.winapi) HRESULT, desktop, 7, .{ canonical_only, a, b });
+    try com.check(hr);
+    return @as(u16, @truncate(@as(u32, @bitCast(hr)))) == 0; // HRESULT 的低 16 位是比较结果
 }
 
 /// 一组同一文件夹下条目的绝对 PIDL（菜单用完之前必须一直活着）。
@@ -312,10 +327,19 @@ pub const ItemSet = struct {
         const children = try gpa.alloc(*const ITEMIDLIST, s.pidls.items.len);
         defer gpa.free(children);
         children[0] = last orelse return error.ComCallFailed;
-        const parent = parentBytes(s.pidls.items[0], children[0]);
-        for (s.pidls.items[1..], children[1..]) |p, *c| {
-            c.* = ILFindLastID(p);
-            if (!std.mem.eql(u8, parent, parentBytes(p, c.*))) return error.MixedFolders;
+        if (children.len > 1) {
+            var desktop_ptr: ?*IShellFolder = null;
+            try com.check(SHGetDesktopFolder(&desktop_ptr));
+            const desktop = desktop_ptr orelse return error.ComCallFailed;
+            defer desktop.release();
+            const parent = try cloneParent(s.pidls.items[0]);
+            defer ILFree(parent);
+            for (s.pidls.items[1..], children[1..]) |p, *child| {
+                const candidate = try cloneParent(p);
+                defer ILFree(candidate);
+                if (!try sameShellFolder(desktop, parent, candidate)) return error.MixedFolders;
+                child.* = ILFindLastID(p);
+            }
         }
         var out: ?*anyopaque = null;
         try com.check(com.call(
