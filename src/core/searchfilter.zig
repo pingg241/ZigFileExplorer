@@ -66,8 +66,18 @@ pub const Filter = struct {
 
     /// 只看名字和是不是文件夹就能判断的部分。
     pub fn okName(f: *const Filter, name: []align(1) const u16, is_dir: bool) bool {
+        return f.okDir(is_dir) and f.okNameText(name);
+    }
+
+    /// okName 里只看“是不是文件夹”的那一半。
+    pub fn okDir(f: *const Filter, is_dir: bool) bool {
         if (f.dir) |d| if (d != is_dir) return false;
         if (f.n_ext > 0 or f.kinds != 0 or f.has_size or f.content.len > 0) if (is_dir) return false;
+        return true;
+    }
+
+    /// okName 里只看名字的那一半（整卷索引按不重复的名字先算一遍，再逐条看是不是文件夹）。
+    pub fn okNameText(f: *const Filter, name: []align(1) const u16) bool {
         if (f.n_ext > 0) {
             const ext = extOf(name);
             var hit = false;

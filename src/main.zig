@@ -37,15 +37,18 @@ pub fn main(init: std.process.Init) !void {
         else => {},
     };
 
+    // 计时对象在建窗口之前就要有：App.create 里 UpdateWindow 画的就是第一帧
     var startup: benchmode.Startup = undefined;
-    const app = App.create(gpa, start) catch |e| {
+    if (bench) |b| {
+        startup = .{ .io = init.io, .gpa = gpa, .out = b.out, .mode = b.mode };
+        benchmode.recording = b.mode == .startup;
+    }
+    benchmode.phase("args");
+    _ = App.create(gpa, start, if (bench != null) &startup else null) catch |e| {
         fatal(e);
         return e;
     };
-    if (bench) |b| {
-        startup = .{ .io = init.io, .gpa = gpa, .out = b.out, .mode = b.mode };
-        app.bench = &startup;
-    } else {
+    if (bench == null) {
         // 以管理员运行时给本地 NTFS 卷建文件名索引（搜索用）；不是管理员什么也不做。启动计时时不建，免得干扰。
         mft.startIndexing(gpa);
     }

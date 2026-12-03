@@ -1661,8 +1661,7 @@ fn asciiLower(s: []const u16) []const u8 {
 // ============================================================================ 11. 整卷索引（MFT）
 
 fn indexBytes(ix: *const core.index.Index) usize {
-    return ix.frn.capacity * 8 + ix.parent.capacity * 8 + ix.attrs.capacity * 4 + ix.name_off.capacity * 4 +
-        ix.name_len.capacity * 2 + ix.names.capacity * 2 + ix.by_record.len * 4;
+    return (ix.parent.base.len + ix.meta.base.len + ix.name.base.len + ix.by_record.base.len + ix.name_off.base.len) * 4 + ix.pool.base.len;
 }
 
 /// 建好索引以后新建、删除一个文件，读 USN 日志把变化应用到索引，量“从文件出现到能搜到”的时间。
@@ -1730,14 +1729,20 @@ fn benchIndex(gpa: std.mem.Allocator, base: [:0]const u16) !void {
         },
         .err => |e| try out.print("USN 日志：查询失败，Win32 错误 {d}（HighUsn 用最大值）。\n\n", .{e}),
     }
-    var ix: core.index.Index = .{};
-    defer ix.deinit(gpa);
     const t0 = qpc();
-    const br = try mft.build(gpa, vol, &ix, high);
-    try ix.finish(gpa);
+    var b: core.index.Builder = .{};
+    defer b.deinit(gpa);
+    const br = try mft.build(gpa, vol, &b, high);
+    var ix = try b.finish(gpa);
+    defer ix.deinit(gpa);
     const build_ms = msSince(t0);
     try out.print("| 建索引 | 耗时 | 读到的记录 | 留下的条目 | DeviceIoControl 次数 | 结束时的错误码 | 内存 |\n|---|---:|---:|---:|---:|---:|---:|\n", .{});
     try out.print("| C: 整卷 | {d:.0} ms | {d} | {d} | {d} | {d} | {d:.1} MiB |\n\n", .{ build_ms, br.records, ix.len(), br.calls, br.last_error, @as(f64, @floatFromInt(indexBytes(&ix))) / (1 << 20) });
+    try out.print("每条 12 字节（父下标、序号和属性、名字编号）；名字去重后 {d} 个（条目的 {d:.0}%），池子 {d:.1} MiB。\n\n", .{
+        ix.name_off.len(),
+        @as(f64, @floatFromInt(ix.name_off.len())) * 100 / @as(f64, @floatFromInt(@max(1, ix.len()))),
+        @as(f64, @floatFromInt(ix.pool.base.len)) / (1 << 20),
+    });
     try out.flush();
     if (ix.len() == 0) return;
 

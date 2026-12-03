@@ -328,7 +328,7 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
         var buf: [core.path.max_len]u16 = undefined;
         // 索引里得有这个文件夹（刚建的文件夹上面 sync 过了，一般都在）
         if (root_record != core.index.root_record) {
-            if (root_record >= ix.by_record.len or ix.by_record[@intCast(root_record)] == core.index.none) return false;
+            if (ix.indexOfRecord(root_record) == null) return false;
         }
 
         const hits = core.index.searchParallel(ix, gpa, matcher, root_record, std.math.maxInt(usize), 0) catch return false;
@@ -339,7 +339,7 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
             const p = ix.relPathUnder(&buf, i, root_record) orelse continue;
             found.paths.appendSlice(gpa, p) catch return false;
             found.ends.appendAssumeCapacity(@intCast(found.paths.items.len));
-            found.attrs.appendAssumeCapacity(ix.attrs.items[i]);
+            found.attrs.appendAssumeCapacity(ix.attrsOf(i));
         }
     }
     sink.indexed.store(true, .monotonic);

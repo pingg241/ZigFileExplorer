@@ -16,6 +16,7 @@
 const std = @import("std");
 const core = @import("core");
 const win32 = @import("win32.zig");
+const indexfile = @import("indexfile.zig");
 const windows = std.os.windows;
 
 /// CTL_CODE(9, 44, METHOD_NEITHER, 0)
@@ -68,7 +69,7 @@ pub const BuildResult = struct {
 };
 
 /// 把整卷的文件名读进 `ix`（之后调用 ix.finish）。`high_usn` 用日志的 NextUsn，没有日志时用最大值。
-pub fn build(gpa: std.mem.Allocator, vol: windows.HANDLE, ix: *core.index.Index, high_usn: i64) !BuildResult {
+pub fn build(gpa: std.mem.Allocator, vol: windows.HANDLE, ix: *core.index.Builder, high_usn: i64) !BuildResult {
     const buf = try gpa.alignedAlloc(u8, .@"8", 1 << 20);
     defer gpa.free(buf);
     var in: EnumData = .{ .start_frn = 0, .low_usn = 0, .high_usn = high_usn };
@@ -111,7 +112,7 @@ pub fn build(gpa: std.mem.Allocator, vol: windows.HANDLE, ix: *core.index.Index,
             };
             if (@as(usize, noff) + nlen <= rlen and nlen % 2 == 0) {
                 const name: []align(1) const u16 = @ptrCast(rec[noff..][0..nlen]);
-                try ix.addUnaligned(gpa, frn, parent, attrs, name);
+                try ix.add(gpa, frn, parent, attrs, name);
                 res.records += 1;
             }
             off += rlen;
@@ -184,8 +185,11 @@ pub fn applyJournal(gpa: std.mem.Allocator, vol: windows.HANDLE, journal_id: u64
                 const noff = std.mem.readInt(u16, rec[58..60], .little);
                 if (@as(usize, noff) + nlen <= rlen and nlen % 2 == 0) {
                     const name: []align(1) const u16 = @ptrCast(rec[noff..][0..nlen]);
-                    if (reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0) {
+                    if (reason & USN_REASON_FILE_DELETE != 0) {
                         ix.remove(frn);
+                    } else if (reason & USN_REASON_RENAME_OLD_NAME != 0 and reason & USN_REASON_RENAME_NEW_NAME == 0) {
+                        // 改名 / 移动的前一半（旧名字）：不删，等后一半（新名字）就地更新，
+                        // 这样文件夹改名以后，里面的条目还指着同一条
                     } else {
                         try ix.upsert(gpa, frn, parent, attrs, name);
                     }
@@ -215,6 +219,10 @@ pub const Volume = struct {
     next_usn: i64 = 0,
     /// 日志可用，索引会跟着变化更新
     live: bool = false,
+    /// 索引的前一段映射着的文件（没存成文件时为 null，前一段在堆上）
+    mapped: ?indexfile.Mapped = null,
+    /// 文件的代数（两个槽轮流写，载入时取大的）
+    generation: u64 = 0,
 
     /// 读完日志里还没处理的变化（拿写锁）。搜索前调用一次，刚建的文件马上就能搜到。
     pub fn sync(v: *Volume, gpa: std.mem.Allocator, buf: []align(8) u8) void {
@@ -265,11 +273,128 @@ fn localNtfs(letter: u16) ?u32 {
     return serial;
 }
 
+/// 从头建一个卷的索引：读 MFT，`path` 不为 null 时存成文件再映射回来（堆上那份随即释放）。
+/// 存不了或映射不了就留在堆上（mapped 为 null）。
+pub const Built = struct {
+    ix: core.index.Index,
+    mapped: ?indexfile.Mapped = null,
+    result: BuildResult,
+    file_bytes: usize = 0,
+};
+
+pub fn buildMapped(gpa: std.mem.Allocator, vol: windows.HANDLE, high: i64, path: ?[*:0]const u16, hdr: core.index.Index.Header) !Built {
+    var b: core.index.Builder = .{};
+    defer b.deinit(gpa);
+    const res = try build(gpa, vol, &b, high);
+    var ix = try b.finish(gpa);
+    errdefer ix.deinit(gpa);
+    if (path) |p| if (indexfile.save(p, &ix, hdr)) {
+        if (indexfile.map(p)) |m| {
+            // 刚写的文件不逐项检查（那样会把每一页都读一遍）
+            if (core.index.Index.attach(m.bytes(), false)) |mix| {
+                ix.deinit(gpa);
+                return .{ .ix = mix, .mapped = m, .result = res, .file_bytes = m.len };
+            }
+            m.close();
+        }
+    };
+    return .{ .ix = ix, .result = res };
+}
+
+/// 两个槽里已存的文件的最大代数（没有返回 0）。
+fn savedGeneration(serial: u32) u64 {
+    var g: u64 = 0;
+    for ([_]u1{ 0, 1 }) |slot| {
+        var pb: [300]u16 = undefined;
+        const p = indexfile.slotPath(&pb, serial, slot) orelse continue;
+        if (indexfile.peekHeader(p)) |h| if (h.volume_serial == serial) {
+            g = @max(g, h.generation);
+        };
+    }
+    return g;
+}
+
+/// 读日志直到读完（载入旧索引后补上关掉期间的变化）。出错返回 null。
+fn catchUp(gpa: std.mem.Allocator, vol: windows.HANDLE, journal_id: u64, from: i64, ix: *core.index.Index, changes: *usize) ?i64 {
+    const buf = gpa.alignedAlloc(u8, .@"8", 256 * 1024) catch return null;
+    defer gpa.free(buf);
+    var next = from;
+    while (true) {
+        const r = applyJournal(gpa, vol, journal_id, next, ix, buf) catch return null;
+        if (r.err != 0) return null;
+        changes.* += r.changes;
+        if (r.next_usn == next) return next;
+        next = r.next_usn;
+    }
+}
+
+/// 载入之前存的索引：两个槽里取代数大、卷和日志都对得上、还能接着读日志的那个，读日志补上变化。
+/// 返回补上的变化数；没有能用的返回 null。
+fn loadSaved(gpa: std.mem.Allocator, v: *Volume, j: Journal) ?usize {
+    var best: ?struct { slot: u1, h: core.index.Index.Header } = null;
+    for ([_]u1{ 0, 1 }) |slot| {
+        var pb: [300]u16 = undefined;
+        const p = indexfile.slotPath(&pb, v.serial, slot) orelse continue;
+        const h = indexfile.peekHeader(p) orelse continue;
+        if (h.volume_serial != v.serial or h.journal_id != j.id) continue;
+        // 日志被截掉了一段（存的位置之前的记录已经没了）就补不上
+        if (h.next_usn < j.first_usn or h.next_usn < j.lowest_valid_usn or h.next_usn > j.next_usn) continue;
+        if (best == null or h.generation > best.?.h.generation) best = .{ .slot = slot, .h = h };
+    }
+    const b = best orelse return null;
+    var pb: [300]u16 = undefined;
+    const p = indexfile.slotPath(&pb, v.serial, b.slot) orelse return null;
+    const m = indexfile.map(p) orelse return null;
+    var ix = core.index.Index.attach(m.bytes(), true) orelse {
+        m.close();
+        return null;
+    };
+    var changes: usize = 0;
+    const next = catchUp(gpa, v.handle, j.id, b.h.next_usn, &ix, &changes) orelse {
+        ix.deinit(gpa);
+        m.close();
+        return null;
+    };
+    v.ix = ix;
+    v.mapped = m;
+    v.next_usn = next;
+    v.generation = b.h.generation;
+    return changes;
+}
+
+/// 重新从 MFT 建，存进另一个槽，换下正在用的（拿写锁）。之后的变化由 sync 从建索引时的位置补上。
+fn rebuild(gpa: std.mem.Allocator, v: *Volume) void {
+    const j = switch (queryJournal(v.handle)) {
+        .ok => |jj| jj,
+        .err => return,
+    };
+    const gen = v.generation + 1;
+    var pb: [300]u16 = undefined;
+    const p = indexfile.slotPath(&pb, v.serial, @intCast(gen % 2));
+    const built = buildMapped(gpa, v.handle, j.next_usn, if (p) |pp| pp.ptr else null, .{
+        .volume_serial = v.serial,
+        .journal_id = j.id,
+        .next_usn = j.next_usn,
+        .generation = gen,
+    }) catch return;
+    win32.AcquireSRWLockExclusive(&v.lock);
+    defer win32.ReleaseSRWLockExclusive(&v.lock);
+    v.ix.deinit(gpa);
+    if (v.mapped) |m| m.close();
+    v.ix = built.ix;
+    v.mapped = built.mapped;
+    v.generation = gen;
+    v.journal_id = j.id;
+    v.next_usn = j.next_usn;
+    v.live = true;
+}
+
 fn indexThread(gpa: std.mem.Allocator) void {
     // 后台活：别和界面线程抢 CPU
     _ = win32.SetThreadPriority(win32.GetCurrentThread(), -1); // THREAD_PRIORITY_BELOW_NORMAL
     const mask = win32.GetLogicalDrives();
     var mine: [26]?*Volume = @splat(null);
+    var stale: [26]bool = @splat(false);
     for (0..26) |k| {
         if (mask & (@as(u32, 1) << @intCast(k)) == 0) continue;
         const letter: u16 = @intCast('A' + k);
@@ -280,30 +405,45 @@ fn indexThread(gpa: std.mem.Allocator) void {
         };
         const v = gpa.create(Volume) catch continue;
         v.* = .{ .letter = letter, .handle = h, .serial = serial };
-        var high: i64 = std.math.maxInt(i64);
+        var journal: ?Journal = null;
         switch (queryJournal(h)) {
             .ok => |j| {
-                high = j.next_usn;
+                journal = j;
                 v.journal_id = j.id;
                 v.next_usn = j.next_usn;
                 v.live = true;
             },
             .err => {},
         }
-        _ = build(gpa, h, &v.ix, high) catch {
-            v.ix.deinit(gpa);
-            gpa.destroy(v);
-            continue;
-        };
-        v.ix.finish(gpa) catch {
-            v.ix.deinit(gpa);
-            gpa.destroy(v);
-            continue;
-        };
+        // 先试上次存的（几十毫秒），不行再从 MFT 建（几秒）
+        const loaded = if (journal) |j| loadSaved(gpa, v, j) else null;
+        if (loaded) |changes| {
+            // 关掉期间变了很多：先用着，等会儿在后台重建一份紧凑的
+            stale[k] = changes > 100_000 or v.ix.len() - v.ix.meta.base.len > 100_000;
+        } else {
+            const high: i64 = if (journal) |j| j.next_usn else std.math.maxInt(i64);
+            const gen = savedGeneration(serial) + 1;
+            var pb: [300]u16 = undefined;
+            // 没有日志就不存文件：下次没法补上变化，存了也用不上
+            const p: ?[*:0]const u16 = if (journal != null) (if (indexfile.slotPath(&pb, serial, @intCast(gen % 2))) |pp| pp.ptr else null) else null;
+            const built = buildMapped(gpa, h, high, p, .{
+                .volume_serial = serial,
+                .journal_id = v.journal_id,
+                .next_usn = high,
+                .generation = gen,
+            }) catch {
+                gpa.destroy(v);
+                continue;
+            };
+            v.ix = built.ix;
+            v.mapped = built.mapped;
+            v.generation = gen;
+        }
         v.ready.store(true, .release);
         volumes[k].store(v, .release);
         mine[k] = v;
     }
+    for (mine, stale) |mv, s| if (mv) |v| if (s) rebuild(gpa, v);
     const buf = gpa.alignedAlloc(u8, .@"8", 256 * 1024) catch return;
     while (true) {
         win32.Sleep(1000);

@@ -151,6 +151,11 @@ function Invoke-Index([string] $exe) {
     if ($raw -match '(?m)^\s*time\s+([0-9.]+) s') { $r['index_s'] = [double]$Matches[1] }
     if ($raw -match '(?m)^\s*memory\s+peak ([0-9]+) MB, after ([0-9]+) MB') { $r['index_peak_mb'] = [double]$Matches[1]; $r['index_after_mb'] = [double]$Matches[2] }
     if ($raw -match '(?m)^\s*private\s+peak ([0-9]+) MB, after ([0-9]+) MB') { $r['index_private_after_mb'] = [double]$Matches[2] }
+    # zfe 另外报告的（Arke 没有）：索引文件大小、第一次搜索以后的工作集
+    if ($raw -match '(?m)^index_file_bytes: ([0-9]+)') { $r['index_file_mb'] = [double]$Matches[1] / 1MB }
+    if ($raw -match '(?m)^search_ms: ([0-9.]+)') { $r['index_search_ms'] = [double]$Matches[1] }
+    if ($raw -match '(?m)^working_set_after_search_bytes: ([0-9]+)') { $r['index_ws_search_mb'] = [double]$Matches[1] / 1MB }
+    if ($raw -match '(?m)^private_after_search_bytes: ([0-9]+)') { $r['index_private_search_mb'] = [double]$Matches[1] / 1MB }
     $script:indexRaw[$(if ($exe -eq $Arke) { 'arke' } else { 'zfe' })] = $raw
     return $r
 }
@@ -182,7 +187,7 @@ function Add-Table([string] $title, $samples, $rows) {
         $a = if ($samples.arke.ContainsKey($key)) { Get-Median $samples.arke[$key] } else { $null }
         $fmt = if ($unit -eq '项' -or $unit -eq '帧') { '{0:N0} {1}' } else { '{0:N1} {1}' }
         $zs = if ($null -eq $z) { '没测到' } else { $fmt -f $z, $unit }
-        $as = if ($null -eq $a) { '没测到' } else { $fmt -f $a, $unit }
+        $as = if ($null -eq $a) { if ($label.StartsWith('zfe')) { '—' } else { '没测到' } } else { $fmt -f $a, $unit }
         $ratio = if ($null -ne $z -and $null -ne $a -and $a -gt 0) { '{0:N2}×' -f ($z / $a) } else { '' }
         $lines += "| $label | $zs | $as | $ratio |"
     }
@@ -223,6 +228,18 @@ Add-Table "冷启动打开 $sys32（带窗口）" $real @(
     , @('launch_to_frame_ms', '进程创建 → 第一帧', 'ms')
     , @('launch_to_listing_ms', '进程创建 → 完整列出', 'ms')
     , @('peak_mb', '峰值内存', 'MB')
+    , @('phase_process_to_main_ms', 'zfe 自己拆：进程创建 → main()', 'ms')
+    , @('phase_settings_ms', 'zfe 自己拆：main() → 读完设置', 'ms')
+    , @('phase_gfx_ms', 'zfe 自己拆：→ Direct2D / DirectWrite 初始化完', 'ms')
+    , @('phase_navpane_ms', 'zfe 自己拆：→ 导航窗格（库、云盘、网络、WSL）', 'ms')
+    , @('phase_window_ms', 'zfe 自己拆：→ 建好窗口', 'ms')
+    , @('phase_icons_ms', 'zfe 自己拆：→ 系统图标列表', 'ms')
+    , @('phase_navigate_ms', 'zfe 自己拆：→ 开始加载文件夹', 'ms')
+    , @('phase_droptarget_ms', 'zfe 自己拆：→ 注册拖放', 'ms')
+    , @('phase_show_ms', 'zfe 自己拆：→ 显示窗口', 'ms')
+    , @('phase_paint_target_ms', 'zfe 自己拆：→ 第一帧建好渲染目标', 'ms')
+    , @('phase_paint_drawn_ms', 'zfe 自己拆：→ 第一帧画完', 'ms')
+    , @('phase_paint_presented_ms', 'zfe 自己拆：→ 第一帧提交', 'ms')
 )
 
 # ---- 滚动 10 万项（详细信息视图，每帧 40 行）
@@ -292,10 +309,14 @@ Add-Table '从头建全盘文件名索引（本机所有本地磁盘）' $index 
     , @('index_peak_mb', '峰值内存（工作集）', 'MB')
     , @('index_after_mb', '建完后内存（工作集）', 'MB')
     , @('index_private_after_mb', '建完后私有内存', 'MB')
+    , @('index_file_mb', 'zfe：索引文件大小（映射着，页在系统文件缓存里）', 'MB')
+    , @('index_search_ms', 'zfe：建完后第一次全盘搜 *.dll', 'ms')
+    , @('index_ws_search_mb', 'zfe：第一次搜索以后的工作集', 'MB')
+    , @('index_private_search_mb', 'zfe：第一次搜索以后的私有内存', 'MB')
 )
 $how = @('两边各自报告的做法（原样）：', '', '```')
 foreach ($side in 'zfe', 'arke') {
-    if ($script:indexRaw.ContainsKey($side)) { $how += ($script:indexRaw[$side] -split "`n" | Where-Object { $_ -match '^\s+\S+:\\|^==|^Arke|^error|search service' }) }
+    if ($script:indexRaw.ContainsKey($side)) { $how += ($script:indexRaw[$side] -split "`n" | Where-Object { $_ -match '^\s+\S+:\\|^==|^Arke|^error|search service|^\s+first search' }) }
 }
 $how += @('```', '')
 $how | Write-Output

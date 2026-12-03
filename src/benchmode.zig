@@ -83,6 +83,34 @@ pub fn markStart() void {
     t0_unix_ms = unixMs();
 }
 
+extern "kernel32" fn GetProcessTimes(std.os.windows.HANDLE, *std.os.windows.FILETIME, *std.os.windows.FILETIME, *std.os.windows.FILETIME, *std.os.windows.FILETIME) callconv(.winapi) win32.BOOL;
+
+/// 冷启动各阶段（startup 模式才记）：从 main() 开始的毫秒数。
+pub var recording: bool = false;
+const max_phases = 16;
+var phase_names: [max_phases][]const u8 = undefined;
+var phase_at: [max_phases]f64 = undefined;
+var n_phases: usize = 0;
+
+pub fn phase(name: []const u8) void {
+    if (!recording or n_phases >= max_phases) return;
+    phase_names[n_phases] = name;
+    phase_at[n_phases] = msBetween(t0_qpc, qpc());
+    n_phases += 1;
+}
+
+/// 进程创建（内核记的时刻）到 main() 开头：加载器映射 exe 和导入的 DLL、运行库初始化。
+fn processToMainMs() ?f64 {
+    var c: std.os.windows.FILETIME = undefined;
+    var e: std.os.windows.FILETIME = undefined;
+    var k: std.os.windows.FILETIME = undefined;
+    var u: std.os.windows.FILETIME = undefined;
+    if (!GetProcessTimes(win32.GetCurrentProcess(), &c, &e, &k, &u).toBool()) return null;
+    const ticks: u64 = (@as(u64, c.dwHighDateTime) << 32) | c.dwLowDateTime;
+    const created = @as(f64, @floatFromInt(ticks - 116444736000000000)) / 10_000.0;
+    return t0_unix_ms - created;
+}
+
 pub fn qpc() i64 {
     var v: i64 = 0;
     _ = ntdll.RtlQueryPerformanceCounter(&v);
@@ -129,8 +157,9 @@ fn localNtfs(letter: u16) bool {
     return std.mem.eql(u16, fs[0..n], &[_]u16{ 'N', 'T', 'F', 'S' });
 }
 
-/// `--bench index`：和后台建索引同一套代码（mft.build + Index.finish），每个本地 NTFS 卷从头建一遍。
-/// 索引留在内存里再量“建完以后”的内存（和 Arke 一样：建完的索引就是要常驻的那份）。
+/// `--bench index`：和后台建索引同一套代码（mft.buildMapped：读 MFT、存成文件、映射回来），每个本地 NTFS 卷从头建一遍。
+/// 索引留着再量“建完以后”的内存（和 Arke 一样：建完的索引就是要常驻的那份）。
+/// 文件放在 %TEMP%，量完删掉（Arke 的基准也是建在临时文件夹里）。
 pub fn runIndex(io: std.Io, gpa: std.mem.Allocator, out: ?[]const u8) !void {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
@@ -140,13 +169,19 @@ pub fn runIndex(io: std.Io, gpa: std.mem.Allocator, out: ?[]const u8) !void {
         }
     }.print;
     w(&text, gpa, "== zfe bench index\n", .{});
-    var indexes: [26]?*core.index.Index = @splat(null);
-    defer for (indexes) |mi| if (mi) |ix| {
-        ix.deinit(gpa);
-        gpa.destroy(ix);
+    var built: [26]?mft.Built = @splat(null);
+    var paths: [26][300]u16 = undefined;
+    var has_path: [26]bool = @splat(false);
+    defer for (&built, 0..) |*mb, k| if (mb.*) |*b| {
+        b.ix.deinit(gpa);
+        if (b.mapped) |m| m.close();
+        if (has_path[k]) _ = win32.DeleteFileW(@ptrCast(&paths[k]));
     };
     var items: usize = 0;
     var volumes: usize = 0;
+    var file_bytes: usize = 0;
+    var tmp: [261]u16 = undefined;
+    const tmp_len = win32.GetTempPathW(tmp.len, &tmp);
     const t0 = qpc();
     const mask = win32.GetLogicalDrives();
     for (0..26) |k| {
@@ -161,18 +196,37 @@ pub fn runIndex(io: std.Io, gpa: std.mem.Allocator, out: ?[]const u8) !void {
             },
         };
         defer std.os.windows.CloseHandle(vol);
-        const high: i64 = switch (mft.queryJournal(vol)) {
-            .ok => |j| j.next_usn,
-            .err => std.math.maxInt(i64),
-        };
-        const ix = try gpa.create(core.index.Index);
-        ix.* = .{};
-        indexes[k] = ix;
+        var hdr: core.index.Index.Header = .{ .next_usn = std.math.maxInt(i64) };
+        switch (mft.queryJournal(vol)) {
+            .ok => |j| {
+                hdr.journal_id = j.id;
+                hdr.next_usn = j.next_usn;
+            },
+            .err => {},
+        }
+        if (tmp_len > 0 and tmp_len + 32 < paths[k].len) {
+            const name = std.unicode.utf8ToUtf16LeStringLiteral("zfe-bench-index-");
+            @memcpy(paths[k][0..tmp_len], tmp[0..tmp_len]);
+            @memcpy(paths[k][tmp_len..][0..name.len], name);
+            paths[k][tmp_len + name.len] = letter;
+            const ext = std.unicode.utf8ToUtf16LeStringLiteral(".bin");
+            @memcpy(paths[k][tmp_len + name.len + 1 ..][0..ext.len], ext);
+            paths[k][tmp_len + name.len + 1 + ext.len] = 0;
+            has_path[k] = true;
+        }
         const v0 = qpc();
-        _ = try mft.build(gpa, vol, ix, high);
-        try ix.finish(gpa);
-        w(&text, gpa, "  {c}:\\  NTFS master file table，{d} 项，{d:.1} s\n", .{ @as(u8, @intCast(letter)), ix.len(), msBetween(v0, qpc()) / 1000 });
-        items += ix.len();
+        built[k] = try mft.buildMapped(gpa, vol, hdr.next_usn, if (has_path[k]) @ptrCast(&paths[k]) else null, hdr);
+        const b = &built[k].?;
+        w(&text, gpa, "  {c}:\\  NTFS master file table，{d} 项（{d} 个不同的名字），{d:.1} s，{s} {d:.1} MB\n", .{
+            @as(u8, @intCast(letter)),
+            b.ix.len(),
+            b.ix.name_off.len(),
+            msBetween(v0, qpc()) / 1000,
+            if (b.mapped != null) "映射的索引文件" else "没存成文件，堆上",
+            @as(f64, @floatFromInt(if (b.mapped != null) b.file_bytes else heapBytes(&b.ix))) / (1024.0 * 1024.0),
+        });
+        items += b.ix.len();
+        file_bytes += b.file_bytes;
         volumes += 1;
     }
     const total_ms = msBetween(t0, qpc());
@@ -181,10 +235,33 @@ pub fn runIndex(io: std.Io, gpa: std.mem.Allocator, out: ?[]const u8) !void {
     w(&text, gpa, "  items      {d}\n  time       {d:.1} s\n", .{ items, total_ms / 1000 });
     w(&text, gpa, "  memory     peak {d:.0} MB, after {d:.0} MB (working set)\n", .{ @as(f64, @floatFromInt(c.PeakWorkingSetSize)) / mb, @as(f64, @floatFromInt(c.WorkingSetSize)) / mb });
     w(&text, gpa, "  private    peak {d:.0} MB, after {d:.0} MB\n", .{ @as(f64, @floatFromInt(c.PeakPagefileUsage)) / mb, @as(f64, @floatFromInt(c.PagefileUsage)) / mb });
-    w(&text, gpa, "volumes: {d}\nindex_items: {d}\nindex_ms: {d:.1}\npeak_working_set_bytes: {d}\nworking_set_bytes: {d}\npeak_private_bytes: {d}\nprivate_bytes: {d}\n\n", .{
-        volumes, items, total_ms, c.PeakWorkingSetSize, c.WorkingSetSize, c.PeakPagefileUsage, c.PagefileUsage,
+
+    // 映射的页要到第一次搜索时才进工作集：搜一次全部卷（每个名字和每一条都会碰到），再量一次，如实报告
+    var hits: usize = 0;
+    const s0 = qpc();
+    if (core.search.Matcher.init(gpa, std.unicode.utf8ToUtf16LeStringLiteral("*.dll")) catch null) |m0| {
+        var m = m0;
+        defer m.deinit(gpa);
+        for (&built) |*mb2| if (mb2.*) |*b| {
+            const found = core.index.searchParallel(&b.ix, gpa, &m, core.index.root_record, std.math.maxInt(usize), 0) catch continue;
+            hits += found.len;
+            gpa.free(found);
+        };
+    }
+    const search_ms = msBetween(s0, qpc());
+    const c2 = memoryCounters() orelse win32.PROCESS_MEMORY_COUNTERS{};
+    w(&text, gpa, "  first search *.dll: {d} hits, {d:.1} ms; then working set {d:.0} MB, private {d:.0} MB\n", .{
+        hits, search_ms, @as(f64, @floatFromInt(c2.WorkingSetSize)) / mb, @as(f64, @floatFromInt(c2.PagefileUsage)) / mb,
+    });
+    w(&text, gpa, "volumes: {d}\nindex_items: {d}\nindex_ms: {d:.1}\npeak_working_set_bytes: {d}\nworking_set_bytes: {d}\npeak_private_bytes: {d}\nprivate_bytes: {d}\nindex_file_bytes: {d}\nsearch_ms: {d:.1}\nsearch_hits: {d}\nworking_set_after_search_bytes: {d}\nprivate_after_search_bytes: {d}\n\n", .{
+        volumes,    items,     total_ms, c.PeakWorkingSetSize, c.WorkingSetSize, c.PeakPagefileUsage, c.PagefileUsage,
+        file_bytes, search_ms, hits,     c2.WorkingSetSize,    c2.PagefileUsage,
     });
     writeReport(io, out, text.items);
+}
+
+fn heapBytes(ix: *const core.index.Index) usize {
+    return (ix.parent.base.len + ix.meta.base.len + ix.name.base.len + ix.by_record.base.len + ix.name_off.base.len) * 4 + ix.pool.base.len;
 }
 
 /// 把报告追加到 --bench-out（GUI 程序没有控制台，所以只写文件）。
@@ -303,6 +380,12 @@ pub const Startup = struct {
             unixAt(listing_ms),
         }) catch return;
         writeReport(s.io, s.out, text);
+        var pt: std.ArrayList(u8) = .empty;
+        defer pt.deinit(s.gpa);
+        if (processToMainMs()) |ms| pt.print(s.gpa, "phase_process_to_main_ms: {d:.1}\n", .{ms}) catch {};
+        for (phase_names[0..n_phases], phase_at[0..n_phases]) |name, at| pt.print(s.gpa, "phase_{s}_ms: {d:.1}\n", .{ name, at }) catch {};
+        pt.appendSlice(s.gpa, "\n") catch {};
+        writeReport(s.io, s.out, pt.items);
         s.done = true;
     }
 

@@ -391,10 +391,10 @@ typeahead_len: usize = 0,
 typeahead_time: u32 = 0,
 
 /// `start_path` 为 null（没给命令行参数）时按 LaunchTo 打开主文件夹 / 此电脑 / 下载。
-pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
+pub fn create(gpa: Allocator, start_path_in: ?[]const u16, bench: ?*benchmode.Startup) !*App {
     const self = try gpa.create(App);
     errdefer gpa.destroy(self);
-    self.* = .{ .gpa = gpa, .pal = theme.current() };
+    self.* = .{ .gpa = gpa, .pal = theme.current(), .bench = bench };
     self.theme_mode = settings_mod.readTheme();
     self.folder_sizes = settings_mod.readFolderSizes();
     self.columns = columns_mod.load();
@@ -408,8 +408,10 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
         .downloads => libraries.knownFolder(&win32.FOLDERID_Downloads, &dl_buf) orelse recentview.home_path,
         .home, .onedrive => recentview.home_path,
     };
+    benchmode.phase("settings");
     self.gfx = try Gfx.init();
     errdefer self.gfx.deinit();
+    benchmode.phase("gfx");
     try self.nav.init(gpa);
     self.cloud = cloudroots.list(gpa) catch .{};
     {
@@ -424,6 +426,7 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
     self.nav.setShowAll(gpa, self.view_opts.nav_all);
     self.nav.hide_empty = self.view_opts.hide_empty_drives;
     try self.tabs.init(gpa);
+    benchmode.phase("navpane");
 
     const hinst: win32.HINSTANCE = @ptrCast(win32.GetModuleHandleW(null) orelse return error.NoModule);
     const wc: win32.WNDCLASSEXW = .{
@@ -452,6 +455,7 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
         hinst,
         self,
     ) orelse return error.CreateWindowFailed;
+    benchmode.phase("window");
 
     self.mica = theme.micaWanted();
     // 标签栏总是透明（露出标题栏颜色或 Mica，以及 DWM 画的标题栏按钮），所以渲染目标总带 alpha
@@ -467,16 +471,21 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16) !*App {
     self.icons.setScale(self.dpi / 96.0);
     self.icons_big.init(gpa, self.hwnd);
     self.icons_big.setSize(grid.cell(.medium).icon, self.dpi / 96.0);
+    benchmode.phase("icons");
     self.fitToWorkArea();
     self.syncClientSize();
     self.nav.scans = folderscan.Mailbox.create(gpa, self.hwnd) catch null;
     errdefer self.nav.stopScans();
     try self.navigate(start_path, .no_history);
+    benchmode.phase("navigate");
     self.drop_target = dragdrop.Target.register(gpa, self.hwnd, .{ .ctx = self, .resolve = resolveDrop, .done = dropDone });
+    benchmode.phase("droptarget");
     // 让 WM_NCCALCSIZE 立刻生效（文档：处理结果要到客户区需要重算大小时才看得到）
     _ = win32.SetWindowPos(self.hwnd, null, 0, 0, 0, 0, win32.SWP_NOMOVE | win32.SWP_NOSIZE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE | win32.SWP_FRAMECHANGED);
     _ = win32.ShowWindow(self.hwnd, win32.SW_SHOWDEFAULT);
+    benchmode.phase("show");
     _ = win32.UpdateWindow(self.hwnd); // 立即画第一帧，避免先闪一下空白窗口
+    benchmode.phase("first_paint");
     quickpins.refresh(self, true);
     return self;
 }
@@ -4911,7 +4920,10 @@ pub const Painter = struct {
 
 fn paint(self: *App) void {
     const frame_t0 = if (self.bench != null) benchmode.qpc() else 0;
+    const first = if (self.bench) |b| b.first_frame_ms == null else false;
+    if (first) benchmode.phase("paint_start");
     const rt = self.gfx.ensureTarget(self.hwnd, self.dpi) catch return;
+    if (first) benchmode.phase("paint_target");
     self.text_cache.beginFrame(self.gpa);
     const p: Painter = .{ .rt = rt, .brush = self.gfx.brush.?, .tc = &self.text_cache, .dw = self.gfx.dw, .gpa = self.gpa };
     const pal = self.pal;
@@ -4948,7 +4960,9 @@ fn paint(self: *App) void {
     confirmdlg.paint(self, p);
 
     const cpu_end = if (self.bench != null) benchmode.qpc() else 0;
+    if (first) benchmode.phase("paint_drawn");
     const hr = rt.endDraw();
+    if (first) benchmode.phase("paint_presented");
     if (benchmode.profile) benchmode.present_ticks += benchmode.qpc() - cpu_end;
     if (self.bench) |b| self.benchAfterPaint(b, frame_t0, cpu_end);
     if (hr == d2d.ERR_RECREATE_TARGET) {
