@@ -580,6 +580,40 @@ test "NT 同目录重命名：成功、目标已存在时不覆盖" {
     try t.expectEqual(std.os.windows.NTSTATUS.SUCCESS, nt.renameAt(root, L("c.txt"), L("C.txt")));
 }
 
+test "checked local recycle rejects a different file ID and retains restore record" {
+    const recyclebin = @import("recyclebin.zig");
+    const Identity = @import("fileidentity.zig").Identity;
+    const gpa = t.allocator;
+    var wbuf: [600]u16 = undefined;
+    const base = tempDir(&wbuf, "checked-recycle");
+    var nbuf: [700]u16 = undefined;
+    const root = try mkdirAt(null, try core.path.toNt(&nbuf, base));
+    defer removeTestDir(base);
+    defer nt.close(root);
+    try touchAt(root, L("file.txt"), false);
+    try touchAt(root, L("other.txt"), false);
+    const path = try std.mem.concatWithSentinel(gpa, u16, &.{ base, L("\\file.txt") }, 0);
+    defer gpa.free(path);
+    const other = try std.mem.concatWithSentinel(gpa, u16, &.{ base, L("\\other.txt") }, 0);
+    defer gpa.free(other);
+    const expected = Identity.at(path) orelse return error.SkipZigTest;
+    const wrong = Identity.at(other) orelse return error.SkipZigTest;
+    var items: std.ArrayList(recyclebin.Item) = .empty;
+    defer recyclebin.freeItems(gpa, &items);
+    var fallback: std.ArrayList(usize) = .empty;
+    defer fallback.deinit(gpa);
+    var done: [1]bool = undefined;
+
+    _ = try recyclebin.moveToBinChecked(gpa, &.{path}, &.{wrong}, &done, &items, &fallback);
+    try t.expect(!done[0] and items.items.len == 0 and Identity.matches(expected, path));
+    fallback.clearRetainingCapacity();
+    _ = try recyclebin.moveToBinChecked(gpa, &.{path}, &.{expected}, &done, &items, &fallback);
+    if (!done[0]) return error.SkipZigTest; // 无本地回收站的主机
+    try t.expectEqual(@as(usize, 1), items.items.len);
+    try t.expectEqual(@as(usize, 1), recyclebin.restore(items.items).restored);
+    try t.expect(Identity.matches(expected, path));
+}
+
 test "IFileOperation / IShellFolder 能创建（核对 CLSID、IID 和 vtable 槽位）" {
     _ = win32.CoInitializeEx(null, win32.COINIT_APARTMENTTHREADED | win32.COINIT_DISABLE_OLE1DDE);
     const op = try shell.IFileOperation.create();

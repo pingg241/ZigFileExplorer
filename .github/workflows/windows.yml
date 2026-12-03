@@ -5,6 +5,15 @@ name: windows
 # 推送 milestone-* 标签也会跑。
 on:
   workflow_dispatch:
+    inputs:
+      benchmarks:
+        description: "运行性能基准"
+        type: boolean
+        default: false
+      publish:
+        description: "显式发布到 GitHub Releases"
+        type: boolean
+        default: false
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
   push:
@@ -65,7 +74,11 @@ jobs:
 
       - name: 测试（核心 + 真实 NT / Direct2D / DirectWrite 调用）
         if: ${{ !cancelled() && steps.zig.outcome == 'success' }}
-        run: python -m ziglang build test --summary all
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ci-results | Out-Null
+          python -m ziglang build test --summary all 2>&1 | Tee-Object ci-results/unit-tests.log
+          exit $LASTEXITCODE
 
       - name: 构建 ReleaseFast
         id: build
@@ -76,7 +89,7 @@ jobs:
       # 基准第 14 节用的压缩包：2000 个文件（含中文名、子文件夹，内容可压缩），用系统自带的 Compress-Archive 生成
       - name: 准备基准用的 zip 和 tar.gz
         id: bench-fixtures
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.event_name != 'pull_request' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.benchmarks)) }}
         shell: pwsh
         run: |
           $src = Join-Path $env:RUNNER_TEMP 'zfe-zipsrc'
@@ -146,7 +159,7 @@ jobs:
 
       # 用户要求：和 Arke（另一个 Windows 文件管理器）比速度。同机、同一个 10 万项文件夹、交替运行。
       - name: 对比 Arke：10 万项文件夹的枚举、排序、冷启动和内存
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.event_name != 'pull_request' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.benchmarks)) }}
         continue-on-error: true
         shell: pwsh
         env:
@@ -167,7 +180,17 @@ jobs:
       - name: 端到端：粘贴、同名冲突、新建、重命名、永久删除、地址栏、标签页、剪切移动、搜索、拼音搜索、撤销重做、批量重命名、命令面板、搜索历史和建议、压缩包（zip / tar.gz / 7z）、新建 zip / tar.gz / 7z、隐藏项、拖放、框选、快速访问、主文件夹、搜索筛选、文件夹大小、记住视图、分组、网络共享、回收站、双栏、图标视图、预览、库（含写操作）、图库、详细信息窗格、网络、文件夹选项、主文件夹收藏、第三方覆盖图标
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
-        run: ./ci/e2e.ps1
+        run: |
+          New-Item -ItemType Directory -Force ci-results | Out-Null
+          pwsh -NoProfile -File ci/e2e.ps1 2>&1 | ForEach-Object {
+            $line = "$_"
+            $line
+            # 图片仍由截图工件保留，短日志不重复存 base64。
+            if ($line -notmatch '^[A-Za-z0-9+/=]{200,}$') {
+              Add-Content -Path ci-results/e2e.log -Value $line -Encoding utf8
+            }
+          }
+          exit $LASTEXITCODE
 
       - name: 截图：浅色和深色主题各一张
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -222,10 +245,16 @@ jobs:
           name: screenshots
           path: shots/*.png
 
-      # 每次手动跑出来的 ReleaseFast 版都发布到 GitHub Releases（不然跑完只留在 Actions 里 90 天就没了）。
-      # 测试全过的是正式版；没全过的标成预发布，说明里写清楚，程序本身照样能下载试用。PR 不发布。
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && hashFiles('ci-results/*.log') != '' }}
+        with:
+          name: windows-test-logs
+          path: ci-results/*.log
+
+      # 里程碑标签或明确勾选 publish 时才发布；普通手动验证不会发布。
+      # 测试全过的是正式版，其他已构建版本标为预发布。PR 从不发布。
       - name: 发布到 GitHub Releases
-        if: always() && steps.build.outcome == 'success' && github.event_name != 'pull_request'
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

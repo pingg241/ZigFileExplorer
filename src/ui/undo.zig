@@ -313,7 +313,21 @@ fn applyDelete(self: *App, r: Record, opposite: *std.ArrayList(Record)) !Outcome
     }
 
     if (n == 0) return result;
-    const sr = recycle.recycleChecked(gpa, self.hwnd, paths[0..n], expected[0..n], completed[0..n]) catch null;
+    // 本地删除的重做继续走本地回收站，保住随后撤销所需的 $R 路径和身份。
+    // 如果本地回收站现在不可用，不降级为可能无法记录撤销的删除，保留未完成项。
+    var local: std.ArrayList(recyclebin.Item) = .empty;
+    defer recyclebin.freeItems(gpa, &local);
+    var fallback: std.ArrayList(usize) = .empty;
+    defer fallback.deinit(gpa);
+    const sr = if (r.data.op == .bin) blk: {
+        _ = recyclebin.moveToBinChecked(gpa, paths[0..n], expected[0..n], completed[0..n], &local, &fallback) catch null;
+        if (local.items.len > 0) {
+            if (local.toOwnedSlice(gpa)) |entries| {
+                pushRecord(opposite, gpa, .{ .bin = entries });
+            } else |_| {}
+        }
+        break :blk null;
+    } else recycle.recycleChecked(gpa, self.hwnd, paths[0..n], expected[0..n], completed[0..n]) catch null;
     for (completed[0..n], indices[0..n]) |done, i| {
         if (done) {
             r.slots[i].active = false;
