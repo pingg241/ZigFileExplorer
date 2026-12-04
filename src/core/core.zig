@@ -12,6 +12,8 @@ pub const searchhist = @import("searchhist.zig");
 pub const contentmatch = @import("contentmatch.zig");
 pub const officetext = @import("officetext.zig");
 pub const i18n = @import("i18n.zig");
+pub const ssh = @import("ssh.zig");
+pub const sftp = @import("sftp.zig");
 pub const groups = @import("groups.zig");
 pub const textsniff = @import("textsniff.zig");
 pub const index = @import("index.zig");
@@ -49,6 +51,8 @@ test {
     _ = contentmatch;
     _ = officetext;
     _ = i18n;
+    _ = ssh;
+    _ = sftp;
     _ = groups;
     _ = textsniff;
     _ = index;

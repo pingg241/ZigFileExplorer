@@ -1245,7 +1245,8 @@ function SearchNames([string]$q) {
   [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
   Start-Sleep -Milliseconds 500
   if ($c -eq 'none' -or -not $c) { return @() }
-  return @($c.Trim() -split "`r`n" | ForEach-Object { Split-Path -Leaf $_.Trim('"') } | Sort-Object)
+  # 没有结果时没选中任何项，Ctrl+Shift+C 复制的是当前文件夹本身（和资源管理器一样），不算结果
+  return @($c.Trim() -split "`r`n" | Where-Object { -not (Test-Path -LiteralPath $_.Trim('"') -PathType Container) } | ForEach-Object { Split-Path -Leaf $_.Trim('"') } | Sort-Object)
 }
 $r1 = SearchNames 'size:>1mb'
 "size:>1mb → $($r1 -join ' ')"
@@ -2192,7 +2193,8 @@ $addr = Find 'Address'
 $list = Find 'ItemsView'
 $val = $addr.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
 $val.SetValue($tree)
-Wait { $val.Current.Value -eq $tree } "address SetValue navigates to $tree"
+# $tree 可能是 8.3 短路径（RUNNER~1），zfe 进去以后显示长路径，所以只比后半截
+Wait { $val.Current.Value -like '*\zfe-e2e\src\tree' } "address SetValue navigates to $tree"
 Wait { ((Kids $list | ForEach-Object { $_.Current.Name }) -join ',') -eq 'd0,d1,d2' } 'list children are d0,d1,d2'
 $items = Kids $list
 if ($items[0].Current.ControlType.Id -ne 50007) { throw "item control type $($items[0].Current.ControlType.ProgrammaticName)" }
@@ -2361,13 +2363,15 @@ Start-Sleep -Milliseconds 300
 WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*此电脑*' } '进入此电脑'
 # 设备在后台列出来，列到了此电脑会重列一次
 $rows = ''
-for ($i = 0; $i -lt 30 -and $rows -notmatch [regex]::Escape($devPath); $i++) {
+# 系统设成隐藏已知扩展名时（英文版 Windows 的默认）显示名是 ZfeTestPhone，没有 .zip
+for ($i = 0; $i -lt 30 -and $rows -notmatch '此电脑\\ZfeTestPhone'; $i++) {
   Start-Sleep -Milliseconds 500
   [System.Windows.Forms.SendKeys]::SendWait('^a')
   Start-Sleep -Milliseconds 100
   $rows = CopiedPath
 }
 "此电脑里的项目：$rows"
+if ($rows -notmatch [regex]::Escape($devPath)) { $devName = 'ZfeTestPhone'; $devPath = "此电脑\$devName" }
 if ($rows -notmatch [regex]::Escape($devPath)) { Snap "e2e-fail"; throw "此电脑里没列出测试设备 $devName" }
 "✓ 此电脑里列出了设备 $devName"
 Snap "e2e-device-in-pc"
