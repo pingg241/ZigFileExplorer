@@ -1252,6 +1252,53 @@ if (($r4 -join ',') -ne 'notes.md') { Snap "e2e-fail"; throw "content: 的结果
 if (-not $p.HasExited) { "✓ 搜索筛选：size: / datemodified: / kind: / ext: / content:" } else { throw "zfe 退出了" }
 } catch { Fail $__test $_ }
 
+$__test = '文档内容搜索'; "======== $__test ========"
+try {
+# content: 搜文档里的字：docx（一个词拆在三个 <w:t> 里，deflate 压缩）、xlsx（共享字符串表）直接解 XML；
+# eml 的正文是 base64，直接读字节找不到，只有系统的 MIME 筛选器（IFilter）解开以后才找得到
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$dc = New-Item -ItemType Directory -Force (Join-Path $root 'docs')
+function NewZipXml([string]$path, [hashtable]$parts) {
+  $z = [IO.Compression.ZipFile]::Open($path, 'Create')
+  foreach ($k in $parts.Keys) {
+    $w = New-Object IO.StreamWriter(($z.CreateEntry($k)).Open())
+    $w.Write($parts[$k])
+    $w.Dispose()
+  }
+  $z.Dispose()
+}
+NewZipXml (Join-Path $dc.FullName 'report.docx') @{ 'word/document.xml' = '<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>Zfe</w:t></w:r><w:r><w:t>Docx</w:t></w:r><w:r><w:t xml:space="preserve">Word &amp; more</w:t></w:r></w:p></w:body></w:document>'; 'word/styles.xml' = '<s>zfestyleonly</s>' }
+NewZipXml (Join-Path $dc.FullName 'budget.xlsx') @{ 'xl/sharedStrings.xml' = '<sst><si><t>ZfeXlsxCell</t></si></sst>'; 'xl/worksheets/sheet1.xml' = '<worksheet><sheetData><row><c t="s"><v>0</v></c></row></sheetData></worksheet>' }
+$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('hello ZfeMimeWord inside the mail body'))
+Set-Content -Path (Join-Path $dc.FullName 'mail.eml') -Value "From: a@example.com`r`nTo: b@example.com`r`nSubject: test`r`nMIME-Version: 1.0`r`nContent-Type: text/plain; charset=utf-8`r`nContent-Transfer-Encoding: base64`r`n`r`n$b64`r`n"
+Set-Content -Path (Join-Path $dc.FullName 'plain.txt') -Value 'nothing here'
+$emlHandler = (Get-ItemProperty -Path 'Registry::HKEY_CLASSES_ROOT\.eml\PersistentHandler' -ErrorAction SilentlyContinue).'(default)'
+$pdfHandler = (Get-ItemProperty -Path 'Registry::HKEY_CLASSES_ROOT\.pdf\PersistentHandler' -ErrorAction SilentlyContinue).'(default)'
+"系统注册的筛选器：.eml → $emlHandler，.pdf → $pdfHandler，query.dll：$(Test-Path (Join-Path $env:windir 'System32\query.dll'))"
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($dc.FullName -replace '~', '{~}') + '{ENTER}')
+Start-Sleep -Milliseconds 800
+$d1 = SearchNames 'content:zfedocxword'
+"content:zfedocxword → $($d1 -join ' ')"
+if (($d1 -join ',') -ne 'report.docx') { Snap "e2e-fail"; throw "docx 里拆成几段的词没搜到" }
+$d2 = SearchNames 'content:zfestyleonly'
+"content:zfestyleonly → $($d2 -join ' ')"
+if ($d2.Count -ne 0) { Snap "e2e-fail"; throw "docx 的样式表不该算正文" }
+$d3 = SearchNames 'content:zfexlsxcell'
+"content:zfexlsxcell → $($d3 -join ' ')"
+if (($d3 -join ',') -ne 'budget.xlsx') { Snap "e2e-fail"; throw "xlsx 共享字符串里的字没搜到" }
+$d4 = SearchNames 'content:zfemimeword'
+"content:zfemimeword → $($d4 -join ' ')"
+if ($emlHandler) {
+  if (($d4 -join ',') -ne 'mail.eml') { Snap "e2e-fail"; throw "eml 有注册的筛选器，但 base64 正文里的字没搜到（IFilter 没用上）" }
+  $how = '，eml 经系统筛选器（IFilter）'
+} else {
+  $how = '（这台机器没有 .eml 的筛选器，IFilter 那条路没测到）'
+}
+if (-not $p.HasExited) { "✓ 文档内容搜索：docx、xlsx$how" } else { throw "zfe 退出了" }
+} catch { Fail $__test $_ }
+
 $__test = '文件夹大小'; "======== $__test ========"
 try {
 # 文件夹大小：a-big（3 MB，在子文件夹里）、m-small（10 B）、z-mid（1 MB）。按名字是 a、m、z；
@@ -2580,7 +2627,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 48 项，失败 $($failed.Count) 项"
+"端到端：共 49 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }

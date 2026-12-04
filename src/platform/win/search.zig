@@ -136,6 +136,7 @@ const Ctx = struct {
     }
 
     fn worker(c: *Ctx, buf: *align(8) [scan_buf_size]u8, rbuf: []u8) void {
+        defer contentsearch.threadDone();
         var local: core.entries.List = .{};
         defer {
             c.sink.merge(c.gpa, &local);
@@ -267,7 +268,7 @@ pub fn run(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const core.se
     defer for (threads_buf[0..spawned]) |t| t.join();
     while (spawned + 1 < n_threads) : (spawned += 1) {
         const b: *align(8) [scan_buf_size]u8 = @alignCast(bufs[(spawned + 1) * scan_buf_size ..][0..scan_buf_size]);
-        threads_buf[spawned] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Ctx.worker, .{ &ctx, b, rbufs[(spawned + 1) * rsz ..][0..rsz] }) catch break;
+        threads_buf[spawned] = std.Thread.spawn(.{ .stack_size = stackFor(want_content) }, Ctx.worker, .{ &ctx, b, rbufs[(spawned + 1) * rsz ..][0..rsz] }) catch break;
     }
     ctx.worker(bufs[0..scan_buf_size], rbufs[0..rsz]);
 }
@@ -369,6 +370,7 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
     if (want_content) nd = contentsearch.needles(matcher.filter.content);
     const Part = struct {
         fn run(gpa_: std.mem.Allocator, f: *const Found, root: ?HANDLE, m: *const core.search.Matcher, s: *Sink, c: Cancel, needles: ?*const core.contentmatch.Needles, from: usize, to: usize) void {
+            defer contentsearch.threadDone();
             var local: core.entries.List = .{};
             const rbuf: []u8 = if (needles != null) (gpa_.alloc(u8, contentsearch.buf_size) catch return) else &.{};
             defer gpa_.free(rbuf);
@@ -409,7 +411,7 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
     for (1..n_threads) |k| {
         const from = @min(n, k * chunk);
         const to = @min(n, (k + 1) * chunk);
-        threads[k] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, Part.run, .{ gpa, &found, root_h, matcher, sink, cancel, if (want_content) &nd else null, from, to }) catch blk: {
+        threads[k] = std.Thread.spawn(.{ .stack_size = stackFor(want_content) }, Part.run, .{ gpa, &found, root_h, matcher, sink, cancel, if (want_content) &nd else null, from, to }) catch blk: {
             Part.run(gpa, &found, root_h, matcher, sink, cancel, if (want_content) &nd else null, from, to);
             break :blk null;
         };
@@ -417,4 +419,9 @@ pub fn runIndexed(gpa: std.mem.Allocator, root_nt: []const u16, matcher: *const 
     Part.run(gpa, &found, root_h, matcher, sink, cancel, if (want_content) &nd else null, 0, @min(n, chunk));
     for (threads) |th| if (th) |t| t.join();
     return true;
+}
+
+/// 搜索线程的栈：只看名字 128 KiB 够了；要读内容时 IFilter（第三方的 PDF 筛选器之类）栈用得多，给 2 MiB（只是保留，用到才提交）。
+fn stackFor(content: bool) usize {
+    return if (content) 2 * 1024 * 1024 else 128 * 1024;
 }

@@ -255,7 +255,7 @@ fn start(self: *App) void {
         .sink = .{ .hwnd = self.hwnd, .msg = WM_SEARCH, .gen = gen },
         .global = s.global,
     };
-    const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Job.run, .{job}) catch {
+    const t = std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, Job.run, .{job}) catch {
         job.destroy();
         return fail(self);
     };
