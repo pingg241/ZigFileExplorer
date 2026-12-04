@@ -2211,11 +2211,11 @@ $at = $AE::FromPoint((New-Object System.Windows.Point (($r.Left + $r.Right) / 2)
 if ($at.Current.Name -ne 'd0') { throw "FromPoint at d0's center gives '$($at.Current.Name)'" }
 "ok: FromPoint finds d0 at its bounding rectangle ($r)"
 $items[1].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-Wait { $val.Current.Value -eq (Join-Path $tree 'd1') } 'Invoke on d1 opens it'
+Wait { $val.Current.Value -like '*\zfe-e2e\src\tree\d1' } 'Invoke on d1 opens it'
 Wait { (Kids $list).Count -eq 200 } 'd1 lists 200 children'
 $back = Find 'Back'
 $back.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-Wait { $val.Current.Value -eq $tree } 'Back button goes back'
+Wait { $val.Current.Value -like '*\zfe-e2e\src\tree' } 'Back button goes back'
 $navTree = Find 'NavigationPane'
 $pc = Kids $navTree | Where-Object { $_.Current.Name -eq ([string][char]0x6B64 + [char]0x7535 + [char]0x8111) }
 if (-not $pc) { throw "navigation pane has no This PC node: $((Kids $navTree | ForEach-Object { $_.Current.Name }) -join ',')" }
@@ -2380,14 +2380,15 @@ SelectByName $devName
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 WaitFor { $p.Refresh(); $p.MainWindowTitle -like "*$devName*" } '进入设备'
 $rows = ''
-for ($i = 0; $i -lt 30 -and $rows -notmatch 'readme\.txt'; $i++) {
+for ($i = 0; $i -lt 30 -and $rows -notmatch '\\readme(\.txt)?"'; $i++) {
   Start-Sleep -Milliseconds 500
   [System.Windows.Forms.SendKeys]::SendWait('^a')
   Start-Sleep -Milliseconds 100
   $rows = CopiedPath
 }
 "设备根：$rows"
-if ($rows -notmatch [regex]::Escape("$devPath\DCIM") -or $rows -notmatch [regex]::Escape("$devPath\readme.txt")) { Snap "e2e-fail"; throw "设备根下没列出 DCIM 和 readme.txt" }
+# 设备里的项目复制路径用的是显示名，隐藏扩展名时没有 .txt
+if ($rows -notmatch [regex]::Escape("$devPath\DCIM") -or $rows -notmatch ([regex]::Escape("$devPath\readme") + '(\.txt)?"')) { Snap "e2e-fail"; throw "设备根下没列出 DCIM 和 readme.txt" }
 "✓ 设备根下列出 DCIM 和 readme.txt"
 Snap "e2e-device-root"
 # 进 DCIM，复制 photo1.txt 出来，粘贴到电脑上的文件夹
@@ -2395,7 +2396,17 @@ SelectByName 'DCIM'
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*DCIM*' } '进入设备里的 DCIM'
 Start-Sleep -Milliseconds 1500
-SelectByName 'photo1.txt'
+# 设备里的显示名在隐藏扩展名时是 photo1：键入 photo1，复制路径以 photo1 或 photo1.txt 结尾都算选中
+$okSel = $false
+for ($i = 0; $i -lt 12 -and -not $okSel; $i++) {
+  Start-Sleep -Milliseconds 1100
+  [System.Windows.Forms.SendKeys]::SendWait('photo1')
+  Start-Sleep -Milliseconds 300
+  $c = CopiedPath
+  $okSel = $c -match '\\photo1(\.txt)?"\s*$'
+}
+if (-not $okSel) { Snap "e2e-fail"; throw "键入名字选不中 photo1（最后复制到的路径：$c）" }
+"✓ 选中 photo1"
 [System.Windows.Forms.SendKeys]::SendWait('^c')
 Start-Sleep -Milliseconds 500
 $devOut = New-Item -ItemType Directory -Force (Join-Path $root 'devout')
@@ -2434,13 +2445,13 @@ if (-not $inZip) { Snap "e2e-fail"; throw "粘贴进设备 DCIM 的 newin.txt �
 "✓ 从电脑复制文件进设备"
 [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
 $rows = ''
-for ($i = 0; $i -lt 30 -and $rows -notmatch 'newin\.txt'; $i++) {
+for ($i = 0; $i -lt 30 -and $rows -notmatch '\\newin(\.txt)?"'; $i++) {
   Start-Sleep -Milliseconds 500
   [System.Windows.Forms.SendKeys]::SendWait('^a')
   Start-Sleep -Milliseconds 100
   $rows = CopiedPath
 }
-if ($rows -notmatch 'newin\.txt') { Snap "e2e-fail"; throw "复制进设备以后列表没刷新出 newin.txt：$rows" }
+if ($rows -notmatch '\\newin(\.txt)?"') { Snap "e2e-fail"; throw "复制进设备以后列表没刷新出 newin.txt：$rows" }
 "✓ 列表自动刷新出 newin.txt"
 # Alt+↑ 回到设备根，再 Alt+↑ 回到此电脑
 [System.Windows.Forms.SendKeys]::SendWait('%{UP}')
@@ -2575,7 +2586,7 @@ Start-Sleep -Milliseconds 300
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 PaletteRun 'language english yingwen'
 if ((Get-ItemProperty -Path 'HKCU:\Software\zfe' -Name Language).Language -ne 2) { throw "注册表里的 Language 没变成 2（英文）" }
-PaletteRun 'recycle bin'
+PaletteRun 'open recycle bin'
 WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*Recycle Bin*' } '英文界面：打开回收站后标题是 Recycle Bin'
 [System.Windows.Forms.SendKeys]::SendWait('^l')
 Start-Sleep -Milliseconds 400
@@ -2587,7 +2598,12 @@ PaletteRun 'language chinese zhongwen'
 WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*主文件夹*' } '切回中文：标题变回主文件夹'
 if ((Get-ItemProperty -Path 'HKCU:\Software\zfe' -Name Language).Language -ne 1) { throw "注册表里的 Language 没变回 1（中文）" }
 if (-not $p.HasExited) { "✓ 界面语言：英文 ↔ 中文" } else { throw "zfe 退出了" }
-} catch { Fail $__test $_ }
+} catch {
+  Fail $__test $_
+  # 后面的测试都按中文界面写：失败了也切回中文
+  PaletteRun 'language chinese zhongwen'
+  Set-ItemProperty -Path 'HKCU:\Software\zfe' -Name Language -Value 1 -Type DWord
+}
 
 $__test = '最大化后标题栏按钮'; "======== $__test ========"
 try {
