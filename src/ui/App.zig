@@ -500,6 +500,8 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16, bench: ?*benchmode.St
         setCloak(self.hwnd, false);
         benchmode.phase("uncloak");
         _ = win32.ShowWindow(self.hwnd, win32.SW_SHOW);
+        // 一步显示时系统给启动的程序的第一个窗口前台权限；分两步时第二步也要真的到前台
+        if (win32.GetForegroundWindow() != self.hwnd) _ = win32.SetForegroundWindow(self.hwnd);
         benchmode.phase("activate");
     }
     @import("../platform/win/gpuwarm.zig").done();
@@ -5059,7 +5061,7 @@ fn benchAfterPaint(self: *App, b: *benchmode.Startup, frame_t0: i64, cpu_end: i6
                 if (b.mode == .@"scroll-grid") grid.setView(self, .large);
                 self.jumpTo(0);
             } else if (self.scroll >= self.maxScroll() - 0.5 or self.list.rows() == 0) {
-                b.reportScroll(self.list.len());
+                b.reportScroll(self.list.len(), win32.GetForegroundWindow() == self.hwnd);
                 _ = win32.PostMessageW(self.hwnd, win32.WM_CLOSE, 0, 0);
                 return;
             } else {

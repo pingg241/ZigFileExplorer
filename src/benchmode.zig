@@ -413,11 +413,22 @@ pub const Startup = struct {
     }
 
     /// scroll / scroll-grid 滚到底以后：写报告（格式见文件开头）。
-    pub fn reportScroll(s: *Startup, entries: usize) void {
+    pub fn reportScroll(s: *Startup, entries: usize, foreground: bool) void {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(s.gpa);
         const a = s.gpa;
-        text.print(a, "== zfe bench {t}\nentries: {d}\nmode: {s}\n", .{ s.mode, entries, if (s.mode == .scroll) "Scroll" else "ScrollGrid" }) catch {};
+        text.print(a, "== zfe bench {t}\nentries: {d}\nmode: {s}\nforeground: {d}\n", .{ s.mode, entries, if (s.mode == .scroll) "Scroll" else "ScrollGrid", @intFromBool(foreground) }) catch {};
+        // 慢帧（超过 33 ms）逐个列出：第几帧、帧间隔、CPU、EndDraw，看它们是不是集中在某处、慢在哪一段
+        text.appendSlice(a, "slow_frames:") catch {};
+        var listed: usize = 0;
+        for (s.scroll_frames.items, 0..) |f, i| {
+            if (f <= 33.4 or listed == 24) continue;
+            listed += 1;
+            const cpu = if (i < s.scroll_cpu.items.len) s.scroll_cpu.items[i] else 0;
+            const pr = if (i < s.scroll_present.items.len) s.scroll_present.items[i] else 0;
+            text.print(a, " #{d}={d:.0}/{d:.1}/{d:.1}", .{ i, f, cpu, pr }) catch {};
+        }
+        text.appendSlice(a, "\n") catch {};
         statsLine(&text, a, "loading_frames", s.loading_frames.items);
         statsLine(&text, a, "scroll_frames", s.scroll_frames.items);
         var over: usize = 0;

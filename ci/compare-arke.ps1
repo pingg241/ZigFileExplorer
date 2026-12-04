@@ -120,6 +120,10 @@ function Invoke-Window([string] $exe, [string] $dir = $folder, [string] $mode = 
         elseif ($r.ContainsKey('first_frame_unix_ms')) { $r['launch_to_frame_start_ms'] = $r['launch_to_frame_ms'] }
         return $r
     }
+    if ($exe -ne $Arke) {
+        # zfe 的诊断：滚完时窗口在不在前台、慢帧逐个（第几帧=间隔/CPU/EndDraw）
+        foreach ($m in [regex]::Matches($raw, '(?m)^(foreground|slow_frames):.*$')) { Write-Host "zfe $mode $($m.Value)" }
+    }
     # scroll / scroll-grid：两边都写 `scroll_frames: n=… avg=… p50=… p95=… p99=… max=…`
     if ($raw -match '(?m)^scroll_frames: n=(\d+) avg=([0-9.]+) p50=([0-9.]+) p95=([0-9.]+) p99=([0-9.]+) max=([0-9.]+)') {
         $n = [int]$Matches[1]
