@@ -14,7 +14,8 @@
 | 功能 | 状态 | 说明 |
 |---|---|---|
 | 快速访问（固定的文件夹，固定 / 取消固定） | ✅ | 和资源管理器共用同一份列表 |
-| 此电脑、各个驱动器 | 🟡 | 支持盘符与已映射的驱动器；不显示 MTP 手机、相机等没有盘符的 Shell 设备。侧栏在展开时枚举，未订阅设备变动。 |
+| 此电脑、各个驱动器 | 🟡 | 支持盘符、已映射的驱动器和 MTP 手机、相机（便携设备像文件夹一样浏览，复制进出）。侧栏在展开时枚举，未订阅设备变动。 |
+| SFTP 服务器（`sftp://用户@主机:端口/路径`） | ✅ | 资源管理器没有，zfe 多的：自写 SSH（curve25519 密钥交换，ed25519 / ECDSA / RSA 主机密钥，ChaCha20-Poly1305 / AES-CTR），主机密钥按 OpenSSH 的 known_hosts 核对，第一次连接弹窗确认指纹；登录依次试 ssh-agent、~\.ssh 里的钥匙、Windows 凭据里存的密码、系统的密码框；浏览、Ctrl+C 下载、Ctrl+V 上传、新建文件夹、重命名、永久删除。端到端测试对本机的 paramiko 服务器走一遍 |
 | 回收站 | ✅ | 自己读 `$Recycle.Bin`，可拖放删除 |
 | 网络共享（`\\服务器`） | ✅ | NetShareEnum，后台线程 |
 | 主文件夹（Home：快速访问 + 最近使用的文件 + 收藏） | ✅ | 导航窗格最上面是“主文件夹”：快速访问的文件夹、收藏的文件和最近使用的文件合成一页，分“快速访问 / 收藏 / 最近使用的文件”三组；在快速访问那组按 Delete 是取消固定，在最近使用那组是从最近使用中删除（基准第 26 节）。“最近使用的文件”单独一页还在（地址栏 shell:Recent、命令面板）。“收藏”和资源管理器共用（快速访问文件夹里 System.Home.IsPinned 为真的文件）；选中文件用命令面板“固定到快速访问 / 添加到收藏夹”，在收藏那组按 Delete 是从收藏夹中删除 |
@@ -35,8 +36,8 @@
 | 地址栏自动补全 | ✅ | |
 | 后退 / 前进 / 上一级 / 刷新，鼠标侧键 | ✅ | |
 | 后退 / 前进按钮的历史下拉列表 | ✅ | 按钮上点右键，和资源管理器一样一步跳到列表里的任一位置 |
-| 压缩包当文件夹浏览（zip / 7z / tar / tar.gz / tar.xz / tar.zst） | 🟡 | 不支持直接浏览 RAR； 比资源管理器多 7z 的 BCJ2、ARM64 等；gzip / deflate、xz、LZMA 是自写解码器，zstd 用标准库 |
-| 搜索框（当前文件夹递归、属性筛选、内容搜索） | 🟡 | 支持拼音、属性、原始字节内容搜索和整卷 MFT 索引；不支持从主文件夹 / 此电脑进行跨位置搜索，也不经 Windows 索引解析 Office／PDF 文本。 |
+| 压缩包当文件夹浏览（zip / 7z / tar / tar.gz / tar.xz / tar.zst / RAR） | ✅ | RAR 用 Windows 自带的 libarchive（archiveint.dll）；比资源管理器多 7z 的 BCJ2、ARM64 等；gzip / deflate、xz、LZMA 是自写解码器，zstd 用标准库 |
+| 搜索框（当前文件夹递归、属性筛选、内容搜索） | ✅ | 支持拼音、属性、原始字节内容搜索和整卷 MFT 索引；在主文件夹 / 此电脑里搜所有本地盘；内容搜索也读 Word / Excel / PowerPoint、PDF 里的文字（自己解析，不经 Windows 索引）。 |
 | 搜索历史、搜索建议 | ✅ | 点进搜索框就列出最近搜过的（zfe 自己的历史存在 HKCU\Software\zfe，资源管理器的 WordWheelQuery 只读合并进来），边打字边筛；打到一半的筛选关键词给补全（`si` → `size:`、`kind:p` → `kind:picture`）；↑↓ 回车或点一下就搜，Delete 删一条；命令面板“清除搜索历史”连资源管理器的一起清（core/searchhist.zig、ui/searchsuggest.zig） |
 
 ## 标签页与窗口
@@ -116,14 +117,14 @@
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| Narrator / NVDA 等屏幕阅读器 | ⬜ | 自绘文件列表、导航树和标签页尚未提供 UI Automation/MSAA 控件语义。键盘快捷键不等于屏幕阅读器支持。 |
+| Narrator / NVDA 等屏幕阅读器 | 🟡 | 工具栏按钮、地址栏、导航树、文件列表提供 UI Automation（名称、选中、展开、调用）；标签页、对话框里自绘的部分还没有。 |
 
 ## 本轮审查后的优先级
 
 1. **先保障数据**：继续在 Windows 实测撤销/重做的身份校验、取消和部分完成。路径式系统调用的最后一瞬仍可能有竞态；对复制后被编辑的目录还缺少整棵树级别的保护。为跨文件夹选择提供正确的 Shell 数据对象，而不是让同一个上下文菜单处理不同目录。
 2. **测量交互响应**：侧栏展开、地址栏下拉现在通过后台读取；只保留子目录再排序，丢弃已取消的结果。为 UNC 和 WSL 限制并发，避免占满目录读取线程。仍需在 Windows 验证冷启动的 WSL、离线共享及大目录，并测量首次弹菜单和展开的 p50 / p95。
-3. **日常使用的缺口**：先做设备热插拔刷新与重启恢复标签页；然后为 MTP 等对象补独立的 Shell 导航后端，保留本地磁盘的 NT 快速路径。
-4. **替代系统资源管理器的门槛**：优先补自绘界面的 [UI Automation](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-uiautomationoverview)，再接 [Windows Search / IFilter](https://learn.microsoft.com/en-us/windows/win32/search/-search-ifilter-about)。[外接便携设备](https://learn.microsoft.com/en-us/windows/win32/windows-portable-devices)、[会话恢复](https://support.microsoft.com/en-au/servicing/os/windows-11/2025/01/january-28-2025-kb5050094-os-build-26100-3037-preview)和 [RAR](https://support.microsoft.com/en-gb/windows/experience/storage-filemanagement/zip-and-unzip-files) 不应标为完整覆盖。
+3. **日常使用的缺口**：先做设备热插拔刷新与重启恢复标签页（MTP 设备已有独立的导航后端，本地磁盘仍走 NT 快速路径）。
+4. **替代系统资源管理器的门槛**：[UI Automation](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-uiautomationoverview) 已覆盖主要控件，还差标签页和对话框；接管 Win+E 和打开文件夹已做。[会话恢复](https://support.microsoft.com/en-au/servicing/os/windows-11/2025/01/january-28-2025-kb5050094-os-build-26100-3037-preview)仍不应标为完整覆盖。
 
 ## 快捷键
 

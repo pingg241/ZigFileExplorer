@@ -2,7 +2,8 @@
 //! 下载、上传都是流水线：一次发出多个 READ / WRITE 请求，再按顺序收回复，延迟高的链接上也能跑满带宽。
 
 const std = @import("std");
-const ssh = @import("ssh.zig");
+pub const ssh = @import("ssh.zig");
+pub const sshkey = @import("sshkey.zig");
 
 pub const Error = ssh.Error || error{ SftpFailure, NoSuchFile, PermissionDenied, BadMessage, Unsupported, WriteFailed, ReadFailed };
 

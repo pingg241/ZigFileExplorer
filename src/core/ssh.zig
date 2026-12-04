@@ -610,7 +610,7 @@ pub const Conn = struct {
         var secret: [32]u8 = undefined;
         c.random(&secret);
         defer crypto.secureZero(u8, &secret);
-        const q_c = X25519.recoverPublicKey(secret) catch return error.ProtocolError;
+        const q_c = X25519.recoverPublicKey(secret);
         var eb: [64]u8 = undefined;
         var ew: W = .{ .b = &eb };
         ew.byte(Msg.kex_ecdh_init);
@@ -791,7 +791,25 @@ pub const Conn = struct {
         return false;
     }
 
-    /// 公钥登录：直接带签名去（不先问服务器认不认这把钥匙）。
+    /// 先问服务器认不认这把钥匙（不签名；ssh-agent 签名可能要用户确认，不认的钥匙就别去签）。
+    pub fn authPublicKeyOk(c: *Conn, user: []const u8, alg: []const u8, pub_blob: []const u8) Error!bool {
+        const gpa = c.gpa;
+        const buf = try gpa.alloc(u8, 128 + user.len + alg.len + pub_blob.len);
+        defer gpa.free(buf);
+        var w: W = .{ .b = buf };
+        w.byte(Msg.userauth_request);
+        w.str(user);
+        w.str("ssh-connection");
+        w.str("publickey");
+        w.boolean(false);
+        w.str(alg);
+        w.str(pub_blob);
+        try c.writePacket(w.slice());
+        const res = try c.authReply(null, null);
+        return res.p[0] == Msg.userauth_60;
+    }
+
+    /// 公钥登录：带签名去。
     pub fn authPublicKey(c: *Conn, user: []const u8, s: Signer) Error!bool {
         const gpa = c.gpa;
         const need = 256 + user.len + s.pub_blob.len + s.alg.len;

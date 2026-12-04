@@ -105,6 +105,7 @@ pub const Tabs = struct {
 fn titleOf(path: []const u16) []const u16 {
     if (path.len == 0) return i18n.T("此电脑");
     if (@import("devview.zig").isDevPath(path)) return path[std.mem.lastIndexOfScalar(u16, path, '\\').? + 1 ..];
+    if (@import("sftpview.zig").isSftpPath(path)) return @import("sftpview.zig").title(path);
     if (@import("../platform/win/wsl.zig").isRoot(path)) return @import("../platform/win/wsl.zig").label;
     var it = core.path.crumbs(path);
     var last: []const u16 = path;

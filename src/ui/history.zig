@@ -17,6 +17,7 @@ const id_back = 2000;
 pub fn label(p: []const u16) []const u16 {
     if (p.len == 0) return i18n.T("此电脑");
     if (wsl.isRoot(p)) return wsl.label;
+    if (@import("sftpview.zig").isSftpPath(p)) return @import("sftpview.zig").title(p);
     const trimmed = if (p.len > 3 and p[p.len - 1] == '\\') p[0 .. p.len - 1] else p;
     // 没有反斜杠的是虚拟位置（回收站、主文件夹……）：英文界面显示英文名
     const cut = std.mem.lastIndexOfScalar(u16, trimmed, '\\') orelse return i18n.tr16(trimmed);

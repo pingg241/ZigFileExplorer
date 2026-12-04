@@ -61,6 +61,7 @@ zig build run -- D:\               # 在 Windows 上直接运行，可带起始�
   命令面板“压缩为 ZIP 文件”把选中项多线程 deflate 成一个 zip（UTF-8 文件名、保留修改时间，超过 4 GiB 自动用 ZIP64，基准第 15 节）；
   “压缩为 TAR / TAR.GZ 文件”分段并行打包（tar.gz 每 1 MiB 一个 gzip 成员，中文名写进 PAX，系统的 tar.exe 能解开，基准第 29 节）；
   “压缩为 7z 文件”用自写的 LZMA2 编码器，每 8 MiB 一块各自重置字典、多线程并行压（7-Zip 能校验能解开，基准第 31 节和 7z.exe 对比）
+- **SFTP 服务器**：地址栏输入 `sftp://用户名@主机:端口/路径`（用户名、端口、路径可以不写）像本地文件夹一样浏览，Ctrl+C 下载、Ctrl+V 上传、新建文件夹、重命名、删除（服务器上没有回收站，会先确认）。SSH 是自写的（curve25519 密钥交换，ChaCha20-Poly1305 / AES-CTR 加密），主机密钥按 `~\.ssh\known_hosts` 核对，第一次连接弹窗给出指纹让你确认；登录依次试 ssh-agent、`~\.ssh\id_ed25519` / `id_ecdsa`、Windows 凭据里存过的密码，最后弹系统的密码框（可勾选保存）
 - **命令面板**（Ctrl+Shift+P）：所有命令都能搜，拼音首字母也行（`xjwjj` → 新建文件夹）；复制路径、在终端中打开
 - **删到回收站**：本地 NTFS 盘上自己写 `$I` 记录、把文件改名成 `$R`（和 Shell 在磁盘上做的完全一样，Shell 的回收站视图照常显示、能还原），
   比走 IFileOperation 快（基准第 13 节）；回收站设置成“直接删除”、超过容量、组策略、文件被占用等情况都交回 Shell 按它的规则处理
@@ -144,6 +145,9 @@ src/core/        与平台无关的核心（可在 Linux 上测试）
   lnk.zig          解析 .lnk 快捷方式（按 MS-SHLLINK 规范取目标路径、属性、大小）
   mediainfo.zig    读文件头取图片尺寸（PNG / GIF / BMP / WebP / JPEG）和音视频时长（WAV / FLAC / MP4 / MP3）
   index.zig        整卷文件名索引（按列存储、父文件夹链判断范围、多线程搜索、增量更新）
+  ssh.zig          SSH 客户端协议：curve25519 密钥交换、主机签名校验（ed25519 / ECDSA / RSA）、ChaCha20-Poly1305 / AES-CTR、重新协商、各种登录方式
+  sftp.zig         SFTP v3：列文件夹、多请求流水线上传下载、改名、删除、改修改时间；sftp:// 地址解析
+  sshkey.zig       OpenSSH 私钥（含 bcrypt 加密的）、ssh-agent 报文、known_hosts 核对
   dirinfo.zig path.zig format.zig filetype.zig copyname.zig
 src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文件核对过）
   dirscan.zig      NtOpenFile + NtQueryDirectoryFile
@@ -164,6 +168,7 @@ src/platform/win/  Windows 绑定（全部对照 Zig 自带的 mingw-w64 头文�
   libraries.zig    列出库和它们包含的文件夹（解析不了的才用 IShellLibrary，基准第 27 节）
   recent.zig       最近使用的文件（列“最近使用的项目”文件夹里的 .lnk，自己解析，解析不了才用 IShellLink，基准第 26 节）
   contentsearch.zig 搜文件内容：相对父目录句柄打开文件，256 KiB 分块读，跳过媒体 / 压缩包 / 可执行文件
+  sftpconn.zig     SFTP 连接：TCP、Windows 凭据、主机密钥确认、登录顺序、连接池
   quickaccess.zig  快速访问（读 Shell 的快速访问文件夹，pintohome / unpinfromhome）
   dragdrop.zig     拖出（SHDoDragDrop）和放置目标（转给目标文件夹的 Shell 放置目标）
   fastdelete.zig fastcopy.zig search.zig watcher.zig shell.zig prevhost.zig
@@ -177,6 +182,7 @@ src/ui/
   propcols.zig     Shell 属性列：后台线程读、按路径缓存
   infotip.zig      悬停提示（文件信息提示）
   zipview.zig      压缩包视图
+  sftpview.zig     SFTP 视图：后台线程列文件夹、上传下载、改名删除
   settings.zig     显示设置（隐藏项、扩展名，与资源管理器共用）和主题
   undo.zig         撤销 / 重做
   marquee.zig      框选

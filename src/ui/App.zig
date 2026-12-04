@@ -68,6 +68,7 @@ const searchsuggest = @import("searchsuggest.zig");
 const galleryview = @import("galleryview.zig");
 const networkview = @import("networkview.zig");
 const devview = @import("devview.zig");
+const sftpview = @import("sftpview.zig");
 const history = @import("history.zig");
 const libraries = @import("../platform/win/libraries.zig");
 const recent_mod = @import("../platform/win/recent.zig");
@@ -571,9 +572,12 @@ var watch_tag_counter: usize = 0;
 const HistoryMode = enum { push, no_history, silent };
 
 pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
+    var sftp_buf: [2048]u16 = undefined;
     // “shell:RecycleBinFolder” 等写法统一成回收站自己的路径
     // `\\server\` 统一成 `\\server`（列出共享，见 netview.zig）
-    const target = if (binview.isBinPath(target_in))
+    const target = if (sftpview.isSftpPath(target_in))
+        sftpview.normalize(&sftp_buf, target_in)
+    else if (binview.isBinPath(target_in))
         binview.path
     else if (recentview.isRecentPath(target_in))
         recentview.path
@@ -614,6 +618,24 @@ pub fn navigate(self: *App, target_in: []const u16, mode: HistoryMode) !void {
     if (!recentview.active(self)) recentview.clear(self);
     if (!galleryview.active(self)) galleryview.clear(self);
     if (!devview.active(self)) devview.clear(self);
+    if (sftpview.active(self)) {
+        self.loader.invalidate();
+        self.stopWatcher();
+        zipview.close(self);
+        if (mode != .silent) {
+            if (viewmem.get(target)) |sv| {
+                self.sort_key = sv.sort_key;
+                self.sort_dir = sv.sort_dir;
+                self.group_by = sv.group;
+            } else {
+                self.sort_key = .name;
+                self.sort_dir = .asc;
+                self.group_by = .none;
+            }
+        }
+        try sftpview.load(self, mode == .silent);
+        return;
+    }
     if (devview.active(self)) {
         self.loader.invalidate();
         self.stopWatcher();
@@ -959,7 +981,7 @@ pub fn writeDir(self: *const App) ?[]const u16 {
         const lib = libview.current(self) orelse return null;
         return if (lib.folders.len > 0) lib.folders[0] else null;
     }
-    if (self.path.items.len == 0 or self.flatView() or netview.active(self) or zipview.active(self) or devview.active(self)) return null;
+    if (self.path.items.len == 0 or self.flatView() or netview.active(self) or zipview.active(self) or devview.active(self) or sftpview.active(self)) return null;
     return self.path.items;
 }
 
@@ -973,6 +995,17 @@ pub fn keepNew(self: *App, dir: []const u16, name: []const u16, rename: bool) vo
 
 fn goUp(self: *App) !void {
     if (self.path.items.len == 0) return;
+    // SFTP：按 / 一级级往上，到服务器根为止
+    if (sftpview.active(self)) {
+        const cur = self.path.items;
+        const up = sftpview.parent(cur) orelse return;
+        self.select_after_load.clearRetainingCapacity();
+        try self.select_after_load.appendSlice(self.gpa, sftpview.title(cur));
+        var ub: [2048]u16 = undefined;
+        if (up.len > ub.len) return;
+        @memcpy(ub[0..up.len], up);
+        return self.navigate(ub[0..up.len], .push);
+    }
     // 设备里：一层层往上，设备根的上一级是此电脑（选中刚才所在的那一项）
     if (devview.active(self)) {
         const cur = self.path.items;
@@ -1076,6 +1109,7 @@ fn openSelected(self: *App) !void {
     // 回收站：和资源管理器一样，打开 = 看属性（原位置、删除日期）
     if (binview.active(self)) return self.invokeOnSelection("properties");
     if (devview.active(self)) return devview.open(self, idx);
+    if (sftpview.active(self)) return sftpview.open(self, idx);
     var buf: [core.path.max_len + 1]u16 = undefined;
     if (drivesview.active(self) and devview.isDeviceRow(name)) {
         const full = try core.path.join(buf[0..core.path.max_len], devview.computer, name);
@@ -2344,8 +2378,8 @@ pub fn setNotice(self: *App, comptime fmt: []const u8, args: anytype, is_error: 
 
 /// 第 `idx` 个条目的完整路径，以 0 结尾。驱动器视图里 "C:" → "C:\"。
 pub fn fullPathZ(self: *const App, buf: *[core.path.max_len + 1]u16, idx: u32) ?[:0]const u16 {
-    // 压缩包里的条目不是文件系统上的文件：预览、属性、Shell 菜单都不适用
-    if (zipview.active(self)) return null;
+    // 压缩包里的条目不是文件系统上的文件：预览、属性、Shell 菜单都不适用（SFTP 服务器上的也一样）
+    if (zipview.active(self) or sftpview.active(self)) return null;
     if (libview.active(self) and !libview.inLibrary(self)) return null;
     if (networkview.active(self)) {
         const r = networkview.uncOf(self, buf[0..core.path.max_len], idx) orelse return null;
@@ -2414,6 +2448,12 @@ pub fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
     // 回收站里的条目是 $R… 文件：只给看属性，复制 / 剪切出去名字会是 $R…
     if (binview.active(self) and !std.mem.eql(u8, verb, "properties")) return;
     if (zipview.active(self)) return zipview.readOnly(self);
+    if (sftpview.active(self)) {
+        if (std.mem.eql(u8, verb, "copy")) return sftpview.copyOut(self);
+        if (std.mem.eql(u8, verb, "delete")) return sftpview.delete(self);
+        if (std.mem.eql(u8, verb, "cut")) return self.setNotice("服务器上的文件不能剪切：先复制（Ctrl+C）下来，再删掉服务器上的", .{}, false);
+        return;
+    }
     // 驱动器视图里只允许“复制”和“属性”，不对整个盘执行删除 / 剪切
     if ((drivesview.active(self) or netview.active(self)) and !(std.mem.eql(u8, verb, "copy") or std.mem.eql(u8, verb, "properties"))) return;
     self.endRename(true);
@@ -2435,6 +2475,7 @@ pub fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
 ///     移动时文件夹和文件夹同名）：交给 Shell 的 paste 动词，由系统处理。
 fn pasteHere(self: *App) void {
     if (zipview.active(self)) return zipview.readOnly(self);
+    if (sftpview.active(self)) return sftpview.paste(self);
     if (devview.active(self)) {
         self.endRename(true);
         return devview.paste(self);
@@ -3113,6 +3154,42 @@ fn shellPaste(self: *App) void {
     shell.invokeVerb(cm, self.hwnd, "paste", 0) catch |e| self.shellFailed(i18n.t("粘贴"), e);
 }
 
+/// SFTP 服务器上的右键菜单（Shell 的菜单对远程文件不适用）。
+fn sftpMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
+    const m = win32.CreatePopupMenu() orelse return;
+    defer _ = win32.DestroyMenu(m);
+    const MF_STRING = 0;
+    const MF_SEPARATOR = 0x800;
+    const sel = on_selection and self.selected.count() > 0;
+    if (sel) {
+        _ = win32.AppendMenuW(m, MF_STRING, 1, i18n.T("打开(&O)"));
+        _ = win32.AppendMenuW(m, MF_SEPARATOR, 0, null);
+        _ = win32.AppendMenuW(m, MF_STRING, 2, i18n.T("复制(&C)"));
+        _ = win32.AppendMenuW(m, MF_STRING, 6, i18n.T("复制地址(&A)"));
+        _ = win32.AppendMenuW(m, MF_SEPARATOR, 0, null);
+        _ = win32.AppendMenuW(m, MF_STRING, 4, i18n.T("删除(&D)"));
+        if (self.selected.count() == 1) _ = win32.AppendMenuW(m, MF_STRING, 5, i18n.T("重命名(&M)"));
+    } else {
+        _ = win32.AppendMenuW(m, MF_STRING, 3, i18n.T("粘贴(&P)"));
+        _ = win32.AppendMenuW(m, MF_STRING, 7, i18n.T("新建文件夹(&W)"));
+        _ = win32.AppendMenuW(m, MF_SEPARATOR, 0, null);
+        _ = win32.AppendMenuW(m, MF_STRING, 6, i18n.T("复制地址(&A)"));
+        _ = win32.AppendMenuW(m, MF_STRING, 8, i18n.T("刷新(&E)"));
+    }
+    const id = win32.TrackPopupMenuEx(m, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
+    switch (id) {
+        1 => self.openSelected() catch |e| self.report(e),
+        2 => sftpview.copyOut(self),
+        3 => sftpview.paste(self),
+        4 => sftpview.delete(self),
+        5 => self.beginRename(),
+        6 => self.copyPath(),
+        7 => sftpview.newFolder(self),
+        8 => self.refresh() catch |e| self.report(e),
+        else => {},
+    }
+}
+
 /// 对选中项或文件夹空白处弹出对应的菜单；完整 Shell 扩展菜单按需加载。
 fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     self.endRename(true);
@@ -3122,6 +3199,7 @@ fn showContextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     if (!on_selection and (networkview.active(self) or netview.active(self))) return; // 网络 / UNC 服务器根不是普通文件夹
     if (!on_selection and devview.active(self)) return devview.backgroundMenu(self, pt);
     if (zipview.active(self)) return zipview.contextMenu(self, pt, on_selection);
+    if (sftpview.active(self)) return self.sftpMenu(pt, on_selection);
     var buf: [core.path.max_len + 1]u16 = undefined;
     if (!on_selection) {
         const p = self.currentPathZ(&buf) orelse return;
@@ -3393,6 +3471,7 @@ fn deletePermanently(self: *App) void {
     if (drivesview.active(self) or netview.active(self)) return;
     // 设备上没有回收站：Delete 和 Shift+Delete 都交给 Shell 的删除（它自己确认）
     if (devview.active(self)) return self.invokeOnSelection("delete");
+    if (sftpview.active(self)) return sftpview.delete(self);
     if (binview.active(self)) return binview.deleteSelection(self);
     if (recentview.active(self)) return recentview.forgetSelection(self);
     if (zipview.active(self)) return zipview.readOnly(self);
@@ -3486,6 +3565,7 @@ fn onDeleteDone(self: *App, job: *DeleteJob) void {
 pub fn newFolder(self: *App) void {
     if (zipview.active(self)) return zipview.readOnly(self);
     if (devview.active(self)) return devview.newFolder(self);
+    if (sftpview.active(self)) return sftpview.newFolder(self);
     const dir = self.writeDir() orelse {
         if (libview.inLibrary(self)) self.setNotice("这个库还没有默认保存位置：先在“管理库”里添加一个文件夹", .{}, true);
         if (libview.active(self) and !libview.inLibrary(self)) libview.newLibrary(self);
@@ -3684,6 +3764,7 @@ fn doRename(self: *App, old: []const u16, new_raw: []const u16) void {
     }
     if (libview.active(self) and !libview.inLibrary(self)) return libview.renameLibrary(self, old, new);
     if (devview.active(self)) return devview.rename(self, old, new);
+    if (sftpview.active(self)) return sftpview.rename(self, old, new);
     var a: [core.path.max_len + 1]u16 = undefined;
     var b: [core.path.max_len + 1]u16 = undefined;
     // 库里的名字本身就是完整路径
@@ -3936,6 +4017,7 @@ fn recordRename(self: *App, from_full: []const u16, to_full: []const u16, identi
 pub fn recycleSelection(self: *App) void {
     if (self.selected.count() == 0 or drivesview.active(self) or netview.active(self)) return;
     if (devview.active(self)) return self.invokeOnSelection("delete");
+    if (sftpview.active(self)) return sftpview.delete(self);
     if (binview.active(self)) return binview.deleteSelection(self);
     if (recentview.active(self)) return recentview.forgetSelection(self);
     if (zipview.active(self)) return zipview.readOnly(self);
@@ -4318,9 +4400,14 @@ pub fn copyPath(self: *App) void {
     var it = self.selected.iterator(.{});
     while (it.next()) |idx| {
         // 回收站：原来的完整路径；压缩包里：压缩包路径接上里面的相对路径（“…\a.zip\内层\b.txt”）
+        var owned: ?[]u16 = null;
+        defer if (owned) |o| self.gpa.free(o);
         const p: []const u16 = if (binview.active(self))
             self.list.name(@intCast(idx))
-        else if (zipview.active(self))
+        else if (sftpview.active(self)) blk: {
+            owned = sftpview.childPath(self, self.list.name(@intCast(idx))) catch continue;
+            break :blk owned.?;
+        } else if (zipview.active(self))
             (core.path.join(buf[0..core.path.max_len], self.path.items, self.list.name(@intCast(idx))) catch continue)
         else
             (self.fullPathZ(buf, @intCast(idx)) orelse continue);
@@ -4739,6 +4826,14 @@ fn handleMessage(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM)
         },
         devview.WM_DEV_DONE => {
             devview.onDone(self, lp);
+            return 0;
+        },
+        sftpview.WM_SFTP_DONE => {
+            sftpview.onDone(self, lp);
+            return 0;
+        },
+        sftpview.WM_SFTP_PROGRESS => {
+            sftpview.onProgress(self, wp, lp);
             return 0;
         },
         devview.WM_DEV_LIST => {

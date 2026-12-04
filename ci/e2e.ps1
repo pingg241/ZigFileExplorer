@@ -2650,6 +2650,127 @@ if ($p.HasExited) { throw "zfe 退出了" }
 "✓ 最大化后标题栏按钮能用"
 } catch { Fail $__test $_; [Zfe.WinMax]::ShowWindow($h, 9) | Out-Null }
 
+$__test = 'SFTP'; "======== $__test ========"
+$sftpSrv = $null
+try {
+# 本机起一个 SFTP 服务器（ci/sftp-server.py，paramiko，用哈希锁定版本），它顺便写好 known_hosts 和不带密码的
+# ~\.ssh\id_ed25519，zfe 不弹任何对话框就用这把钥匙登录。然后：地址栏进 sftp://、列文件夹、进子文件夹、
+# Ctrl+C 下载再粘贴到本地、从本地 Ctrl+V 上传、新建文件夹、F2 重命名、Delete（确认框按 y）删除，每一步都到服务器的磁盘上核对
+python -m pip install --disable-pip-version-check --require-hashes --no-deps -q -r ci/sftp-requirements.txt
+if ($LASTEXITCODE -ne 0) { throw "装 paramiko 失败" }
+$sRoot = New-Item -ItemType Directory -Force (Join-Path $root 'sftproot')
+New-Item -ItemType Directory -Force (Join-Path $sRoot.FullName 'sub') | Out-Null
+Set-Content -Path (Join-Path $sRoot.FullName 'hello.txt') -Value 'hello sftp' -NoNewline
+Set-Content -Path (Join-Path $sRoot.FullName 'sub\inner.txt') -Value 'inner' -NoNewline
+$sReady = Join-Path $root 'sftp-ready.txt'
+Remove-Item $sReady -ErrorAction SilentlyContinue
+$sftpSrv = Start-Process -FilePath python -ArgumentList '-I', (Resolve-Path ci/sftp-server.py).Path, $sRoot.FullName, '2222', $sReady -PassThru -WindowStyle Hidden
+WaitFor { Test-Path $sReady } 'SFTP 测试服务器起来了'
+$sUrl = 'sftp://zfe@127.0.0.1:2222'
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait("$sUrl/{ENTER}")
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*127.0.0.1*' } '地址栏输入 sftp:// 地址后进入服务器'
+$rows = ''
+for ($i = 0; $i -lt 40 -and $rows -notmatch 'hello\.txt'; $i++) {
+  Start-Sleep -Milliseconds 500
+  [System.Windows.Forms.SendKeys]::SendWait('^a')
+  Start-Sleep -Milliseconds 100
+  $rows = CopiedPath
+}
+"服务器根：$rows"
+if ($rows -notmatch [regex]::Escape("$sUrl/hello.txt") -or $rows -notmatch [regex]::Escape("$sUrl/sub")) { Snap "e2e-fail"; throw "服务器根下没列出 hello.txt 和 sub" }
+"✓ 列出服务器上的文件夹"
+Snap "e2e-sftp-root"
+function SftpSelect([string]$name) {
+  for ($i = 0; $i -lt 12; $i++) {
+    Start-Sleep -Milliseconds 1100
+    [System.Windows.Forms.SendKeys]::SendWait($name)
+    Start-Sleep -Milliseconds 300
+    $c = CopiedPath
+    if ($c -and $c.TrimEnd().EndsWith('/' + $name + '"')) { "✓ 选中 $name"; return }
+  }
+  Snap "e2e-fail"
+  throw "键入名字选不中 $name（最后复制到的路径：$c）"
+}
+# 进 sub 再 Alt+↑ 回来
+SftpSelect 'sub'
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*sub*' } '进入服务器上的 sub'
+$rows = ''
+for ($i = 0; $i -lt 30 -and $rows -notmatch 'inner\.txt'; $i++) { Start-Sleep -Milliseconds 400; [System.Windows.Forms.SendKeys]::SendWait('^a'); Start-Sleep -Milliseconds 100; $rows = CopiedPath }
+if ($rows -notmatch [regex]::Escape("$sUrl/sub/inner.txt")) { Snap "e2e-fail"; throw "sub 里没列出 inner.txt：$rows" }
+"✓ 子文件夹列出 inner.txt"
+[System.Windows.Forms.SendKeys]::SendWait('%{UP}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*127.0.0.1*' } 'Alt+↑ 回到服务器根'
+# Ctrl+C 下载 hello.txt，粘贴到本地文件夹
+SftpSelect 'hello.txt'
+[System.Windows.Forms.SendKeys]::SendWait('^c')
+$drop = ''
+for ($i = 0; $i -lt 40 -and $drop -notmatch 'hello\.txt'; $i++) {
+  Start-Sleep -Milliseconds 250
+  $drop = powershell.exe -NoProfile -Command "(Get-Clipboard -Format FileDropList).FullName"
+}
+if ($drop -notmatch 'hello\.txt') { Snap "e2e-fail"; throw "Ctrl+C 以后剪贴板上没有下载好的 hello.txt：$drop" }
+"✓ Ctrl+C 下载到临时文件夹并放上剪贴板：$drop"
+$sOut = New-Item -ItemType Directory -Force (Join-Path $root 'sftpout')
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($sOut.FullName -replace '~', '{~}') + '{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*sftpout*' } '进入本地 sftpout'
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+WaitFor { (Test-Path (Join-Path $sOut.FullName 'hello.txt')) -and (Get-Content (Join-Path $sOut.FullName 'hello.txt') -Raw) -eq 'hello sftp' } '从服务器复制下来的 hello.txt 粘贴到本地，内容对'
+# 本地文件 Ctrl+V 上传（200 KB，走几个分块）
+$upFile = Join-Path $root 'upload.bin'
+$rnd = New-Object byte[] 200000
+(New-Object Random 7).NextBytes($rnd)
+[IO.File]::WriteAllBytes($upFile, $rnd)
+powershell.exe -NoProfile -Command "Set-Clipboard -Path '$upFile'"
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait("$sUrl/{ENTER}")
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*127.0.0.1*' } '回到服务器根'
+Start-Sleep -Milliseconds 1000
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+$sUp = Join-Path $sRoot.FullName 'upload.bin'
+WaitFor { (Test-Path $sUp) -and (Get-Item $sUp).Length -eq 200000 } 'Ctrl+V 把本地文件上传到服务器'
+Start-Sleep -Milliseconds 500
+if ((Get-FileHash $sUp).Hash -ne (Get-FileHash $upFile).Hash) { throw "上传到服务器的 upload.bin 内容不对" }
+"✓ 上传的内容一字不差"
+# 新建文件夹，原地编辑框改名
+[System.Windows.Forms.SendKeys]::SendWait('^+n')
+WaitFor { Test-Path (Join-Path $sRoot.FullName '新建文件夹') } '服务器上 Ctrl+Shift+N 新建了文件夹'
+Start-Sleep -Milliseconds 800
+[System.Windows.Forms.SendKeys]::SendWait('made{ENTER}')
+WaitFor { Test-Path (Join-Path $sRoot.FullName 'made') } '新建的文件夹在编辑框里改名为 made'
+# F2 重命名 upload.bin
+SftpSelect 'upload.bin'
+[System.Windows.Forms.SendKeys]::SendWait('{F2}')
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('{HOME}+{END}moved.bin{ENTER}')
+WaitFor { (Test-Path (Join-Path $sRoot.FullName 'moved.bin')) -and -not (Test-Path $sUp) } 'F2 把服务器上的 upload.bin 改名为 moved.bin'
+# Delete：确认框（服务器上没有回收站）按 y
+SftpSelect 'moved.bin'
+[System.Windows.Forms.SendKeys]::SendWait('{DEL}')
+Start-Sleep -Milliseconds 800
+Snap "e2e-sftp-confirm"
+[System.Windows.Forms.SendKeys]::SendWait('y')
+WaitFor { -not (Test-Path (Join-Path $sRoot.FullName 'moved.bin')) } '确认后删掉了服务器上的 moved.bin'
+Snap "e2e-sftp-done"
+if ($p.HasExited) { throw "zfe 退出了" }
+} catch {
+  $sLog = Join-Path $root 'sftp-server.log'
+  if (Test-Path $sLog) { "----- sftp-server.log -----"; Get-Content $sLog | Select-Object -Last 40; "----- end -----" }
+  Fail $__test $_
+}
+if ($sftpSrv) { Stop-Process -Id $sftpSrv.Id -ErrorAction SilentlyContinue }
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+
 $__test = '文件夹选项'; "======== $__test ========"
 try {
 # 文件夹选项：命令面板打开面板，用键盘改“打开 zfe 时打开”“单击打开”“标题栏完整路径”“状态栏”，
@@ -2708,7 +2829,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 51 项，失败 $($failed.Count) 项"
+"端到端：共 52 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }

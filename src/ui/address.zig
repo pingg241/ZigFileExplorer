@@ -15,6 +15,7 @@ const d2d = @import("../platform/win/d2d.zig");
 const folderscan = @import("folderscan.zig");
 const App = @import("App.zig");
 const devview = @import("devview.zig");
+const sftpview = @import("sftpview.zig");
 const binview = @import("binview.zig");
 const recentview = @import("recentview.zig");
 const libview = @import("libview.zig");
@@ -91,6 +92,15 @@ pub fn rebuild(self: *App) void {
         self.crumbs.append(self.gpa, .{ .label_start = 0, .label_end = @intCast(n), .prefix_end = @intCast(n), .w = dw.measure(i18n.tr16(self.path.items), f) }) catch return;
         return;
     }
+    if (sftpview.active(self)) {
+        // sftp://用户@主机 › home › 用户 › …
+        var cs: std.ArrayList(sftpview.Crumb) = .empty;
+        defer cs.deinit(self.gpa);
+        sftpview.crumbs(self.path.items, &cs, self.gpa);
+        const p = self.path.items;
+        for (cs.items) |c| self.crumbs.append(self.gpa, .{ .label_start = @intCast(c.label_start), .label_end = @intCast(c.label_end), .prefix_end = @intCast(c.prefix_end), .w = dw.measure(p[c.label_start..c.label_end], f) }) catch return;
+        return;
+    }
     if (devview.active(self)) {
         // 此电脑 › 设备 › 内部共享存储空间 › DCIM
         const p = self.path.items;
@@ -123,6 +133,7 @@ fn label(self: *const App, i: usize) []const u16 {
 /// 一段的文字；第一段是虚拟位置（回收站、库……）的话英文界面显示英文名。
 fn crumbText(p: []const u16, start: usize, end: usize) []const u16 {
     const t = p[start..end];
+    if (sftpview.isSftpPath(p)) return t;
     return if (start == 0) i18n.tr16(t) else t;
 }
 
@@ -476,6 +487,7 @@ pub fn commit(self: *App, raw: []u16) void {
         while (s.len > 0 and s[s.len - 1] == '\\') s = s[0 .. s.len - 1];
         return self.navigate(s, .push) catch |e| self.report(e);
     }
+    if (sftpview.isSftpPath(s)) return self.navigate(s, .push) catch |e| self.report(e);
 
     // 长路径最长 32767 个字符，几块缓冲区放在堆上，不占 UI 线程的栈
     const n_max = core.path.max_len + 1;
