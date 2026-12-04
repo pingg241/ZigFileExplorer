@@ -8,6 +8,7 @@
 //!   * 右键空白处“清空回收站”。
 
 const std = @import("std");
+const i18n = @import("core").i18n;
 const win32 = @import("../platform/win/win32.zig");
 const recyclebin = @import("../platform/win/recyclebin.zig");
 const fastdelete = @import("../platform/win/fastdelete.zig");
@@ -110,9 +111,9 @@ pub fn empty(self: *App) void {
     if (n == 0) return self.setNotice("回收站已经是空的", .{}, false);
     var qb: [80]u16 = undefined;
     var qb_8: [120]u8 = undefined;
-    const q8 = std.fmt.bufPrint(&qb_8, "确实要永久删除回收站里的全部 {d} 项吗？", .{n}) catch return;
+    const q8 = i18n.bufPrint(&qb_8, "确实要永久删除回收站里的全部 {d} 项吗？", .{n}) catch return;
     const qn = std.unicode.utf8ToUtf16Le(&qb, q8) catch return;
-    if (!confirmdlg.ask(self, .{ .title = L("清空回收站"), .question = qb[0..qn], .note = L("此操作无法撤销。"), .default_yes = false })) return;
+    if (!confirmdlg.ask(self, .{ .title = i18n.T("清空回收站"), .question = qb[0..qn], .note = i18n.T("此操作无法撤销。"), .default_yes = false })) return;
     destroyItems(self, self.bin_items.items, "已清空回收站，删除");
 }
 
@@ -144,15 +145,15 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
     if (on_selection and self.selected.count() > 0) {
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_restore, L("还原(&E)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_restore, i18n.T("还原(&E)"));
         _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_delete, L("删除(&D)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_delete, i18n.T("删除(&D)"));
         _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_properties, L("属性(&R)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_properties, i18n.T("属性(&R)"));
     } else {
-        _ = win32.AppendMenuW(menu, win32.MF_STRING | @as(u32, if (self.bin_items.items.len == 0) win32.MF_GRAYED else 0), cmd_empty, L("清空回收站(&B)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING | @as(u32, if (self.bin_items.items.len == 0) win32.MF_GRAYED else 0), cmd_empty, i18n.T("清空回收站(&B)"));
         _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_refresh, L("刷新(&E)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_refresh, i18n.T("刷新(&E)"));
     }
     const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
     switch (cmd) {

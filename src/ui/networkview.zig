@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const netdiscover = @import("../platform/win/netdiscover.zig");
 const split_mod = @import("split.zig");
@@ -30,11 +31,11 @@ pub const Kind = enum {
 
     pub fn label(k: Kind) []const u16 {
         return switch (k) {
-            .computer => L("计算机"),
-            .media => L("媒体设备"),
-            .infrastructure => L("网络基础设施"),
-            .printer => L("打印机"),
-            .other => L("其他设备"),
+            .computer => i18n.T("计算机"),
+            .media => i18n.T("媒体设备"),
+            .infrastructure => i18n.T("网络基础设施"),
+            .printer => i18n.T("打印机"),
+            .other => i18n.T("其他设备"),
         };
     }
 };

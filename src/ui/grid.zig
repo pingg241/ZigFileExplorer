@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
 const theme = @import("theme.zig");
@@ -35,14 +36,14 @@ pub const View = enum(u8) {
 
     pub fn label(v: View) []const u8 {
         return switch (v) {
-            .details => "详细信息",
-            .small => "小图标",
-            .medium => "中等图标",
-            .large => "大图标",
-            .xlarge => "超大图标",
-            .tiles => "平铺",
-            .content => "内容",
-            .list => "列表",
+            .details => i18n.t("详细信息"),
+            .small => i18n.t("小图标"),
+            .medium => i18n.t("中等图标"),
+            .large => i18n.t("大图标"),
+            .xlarge => i18n.t("超大图标"),
+            .tiles => i18n.t("平铺"),
+            .content => i18n.t("内容"),
+            .list => i18n.t("列表"),
         };
     }
 };
@@ -408,12 +409,12 @@ fn paintContent(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, tx: f32, idx:
     const mtime = self.list.items.items(.mtime)[idx];
     if (mtime != 0) if (App.localDateTime(mtime)) |dt| {
         var db: [40]u16 = undefined;
-        labeled(self, p, .{ .left = split, .top = line, .right = r.right - 8, .bottom = line + tile_line }, L("修改日期："), core.format.dateTime(&db, dt));
+        labeled(self, p, .{ .left = split, .top = line, .right = r.right - 8, .bottom = line + tile_line }, i18n.T("修改日期："), core.format.dateTime(&db, dt));
         line += tile_line;
     };
     if (!a.DIRECTORY or self.dirSizeKnown(idx)) {
         var sb: [40]u16 = undefined;
-        labeled(self, p, .{ .left = split, .top = line, .right = r.right - 8, .bottom = line + tile_line }, L("大小："), core.format.sizeHuman(&sb, self.list.items.items(.size)[idx]));
+        labeled(self, p, .{ .left = split, .top = line, .right = r.right - 8, .bottom = line + tile_line }, i18n.T("大小："), core.format.sizeHuman(&sb, self.list.items.items(.size)[idx]));
     }
 }
 

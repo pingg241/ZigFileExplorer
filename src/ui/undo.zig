@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const recycle = @import("../platform/win/recycle.zig");
 const recyclebin = @import("../platform/win/recyclebin.zig");
@@ -58,11 +59,11 @@ pub const Op = union(enum) {
 
     fn label(op: Op) []const u8 {
         return switch (op) {
-            .rename => "重命名",
-            .new_folder => "新建文件夹",
-            .move => "移动",
-            .copy => "复制",
-            .recycle, .bin => "删除",
+            .rename => i18n.t("重命名"),
+            .new_folder => i18n.t("新建文件夹"),
+            .move => i18n.t("移动"),
+            .copy => i18n.t("复制"),
+            .recycle, .bin => i18n.t("删除"),
         };
     }
 };
@@ -359,7 +360,7 @@ fn runHistory(self: *App, dir: Direction) void {
     self.endRename(true);
     const revision = self.undo.revision;
     const gpa = self.gpa;
-    const which: []const u8 = if (dir == .undo) "撤销" else "重做";
+    const which: []const u8 = if (dir == .undo) i18n.t("撤销") else i18n.t("重做");
     const list = if (dir == .undo) &self.undo.undo else &self.undo.redo;
     const opposite = if (dir == .undo) &self.undo.redo else &self.undo.undo;
     const r = list.pop() orelse return self.setNotice("没有可以{s}的操作", .{which}, false);
@@ -420,7 +421,7 @@ fn runHistory(self: *App, dir: Direction) void {
     if (result.retry > 0 or result.stale > 0 or result.aborted) {
         self.setNotice("{s}{s}：已处理 {d} 项；身份已变或无法核对 {d} 项；未完成 {d} 项{s}", .{
             which, what, result.changed, result.stale, result.retry,
-            if (result.aborted) "（已取消）" else "",
+            if (result.aborted) i18n.t("（已取消）") else "",
         }, true);
     } else if (result.changed > 0) {
         self.setNotice("已{s}{s}", .{ which, what }, false);

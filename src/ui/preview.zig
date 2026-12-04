@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const dwrite = @import("../platform/win/dwrite.zig");
@@ -522,20 +523,20 @@ fn paintBody(self: *App, p: App.Painter, r: d2d.RectF) void {
 
     const inner: d2d.RectF = .{ .left = r.left + pad, .top = r.top + pad, .right = r.right - pad, .bottom = r.bottom - pad };
     if (pv.path.items.len == 0) {
-        p.text(L("选择要预览的文件"), self.gfx.hint, inner, pal.text3);
+        p.text(i18n.T("选择要预览的文件"), self.gfx.hint, inner, pal.text3);
         return;
     }
     const body = bodyRect(self);
     paintInfo(self, p, .{ .left = inner.left, .top = body.bottom + 8, .right = inner.right, .bottom = inner.bottom });
     switch (pv.content) {
-        .none => if (!pv.pending) p.text(L("没有预览"), self.gfx.hint, body, pal.text3),
-        .failed => p.text(L("没有预览"), self.gfx.hint, body, pal.text3),
+        .none => if (!pv.pending) p.text(i18n.T("没有预览"), self.gfx.hint, body, pal.text3),
+        .failed => p.text(i18n.T("没有预览"), self.gfx.hint, body, pal.text3),
         .image => |im| paintImage(self, p, body, im.img, im.icon),
         .handler => {
             pv.host.place(self, body);
             switch (pv.host.state) {
-                .loading => p.text(L("正在加载预览…"), self.gfx.hint, body, pal.text3),
-                .failed => p.text(L("没有预览"), self.gfx.hint, body, pal.text3),
+                .loading => p.text(i18n.T("正在加载预览…"), self.gfx.hint, body, pal.text3),
+                .failed => p.text(i18n.T("没有预览"), self.gfx.hint, body, pal.text3),
                 else => {},
             }
         },
@@ -610,7 +611,7 @@ fn paintText(self: *App, p: App.Painter, box: d2d.RectF, chars: []const u16, tru
     p.rt.drawTextLayout(.{ .x = box.left, .y = box.top - pv.scroll }, layout, p.b(), 0);
     if (truncated) {
         const y = box.top - pv.scroll + pv.layout_h - 22;
-        p.text(L("（只显示文件开头的一部分）"), self.gfx.text, .{ .left = box.left, .top = y, .right = box.right, .bottom = y + 20 }, pal.text3);
+        p.text(i18n.T("（只显示文件开头的一部分）"), self.gfx.text, .{ .left = box.left, .top = y, .right = box.right, .bottom = y + 20 }, pal.text3);
     }
 }
 
@@ -636,7 +637,7 @@ fn paintInfo(self: *App, p: App.Painter, r: d2d.RectF) void {
     }.f;
     var tbuf: [40]u16 = undefined;
     if (pv.dir) {
-        put(&line, &n, L("文件夹"));
+        put(&line, &n, i18n.T("文件夹"));
     } else {
         put(&line, &n, core.format.sizeHuman(&tbuf, self.list.items.items(.size)[idx]));
     }

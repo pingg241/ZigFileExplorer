@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
 const history = @import("history.zig");
@@ -99,21 +100,21 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
         p.text(self.type_names.get(self.list.baseName(idx), a.DIRECTORY), self.gfx.text, .{ .left = inner.left, .top = y, .right = inner.right, .bottom = y + line_h }, pal.text2);
         y += line_h + 8;
         p.hline(inner.left, inner.right, y - 4, pal.line);
-        if (dateOf(&tb, mtimes[idx])) |t| row(self, p, inner, &y, L("修改日期"), t);
+        if (dateOf(&tb, mtimes[idx])) |t| row(self, p, inner, &y, i18n.T("修改日期"), t);
         if (!a.DIRECTORY or self.dirSizeKnown(idx)) {
             var big: [80]u16 = undefined;
-            row(self, p, inner, &y, L("大小"), sizeWithBytes(&big, sizes[idx]));
+            row(self, p, inner, &y, i18n.T("大小"), sizeWithBytes(&big, sizes[idx]));
         }
-        if (dateOf(&tb, self.list.items.items(.ctime)[idx])) |t| row(self, p, inner, &y, L("创建日期"), t);
-        if (dateOf(&tb, self.list.items.items(.atime)[idx])) |t| row(self, p, inner, &y, L("访问日期"), t);
+        if (dateOf(&tb, self.list.items.items(.ctime)[idx])) |t| row(self, p, inner, &y, i18n.T("创建日期"), t);
+        if (dateOf(&tb, self.list.items.items(.atime)[idx])) |t| row(self, p, inner, &y, i18n.T("访问日期"), t);
         var ab: [8]u16 = undefined;
         const letters = core.entries.attrLetters(a, &ab);
-        if (letters.len > 0) row(self, p, inner, &y, L("属性"), letters);
+        if (letters.len > 0) row(self, p, inner, &y, i18n.T("属性"), letters);
         // Shell 属性（尺寸、时长、作者、标题、标记、分级）：后台读，读到了才有这几行
         if (propcols.detail(self, idx)) |pr| {
             const shown = [_]struct { k: columns.Kind, l: []const u16 }{
-                .{ .k = .dimensions, .l = L("尺寸") },
-                .{ .k = .duration, .l = L("时长") },
+                .{ .k = .dimensions, .l = i18n.T("尺寸") },
+                .{ .k = .duration, .l = i18n.T("时长") },
             };
             for (shown) |kd| {
                 const v = propcols.format(pr, kd.k, &tb);
@@ -122,9 +123,9 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
             if (pr.store) {
                 self.dp_hits.idx = idx;
                 const editable = [_]struct { k: columns.Kind, l: []const u16, empty: []const u16 }{
-                    .{ .k = .title, .l = L("标题"), .empty = L("添加标题") },
-                    .{ .k = .authors, .l = L("作者"), .empty = L("添加作者") },
-                    .{ .k = .tags, .l = L("标记"), .empty = L("添加标记") },
+                    .{ .k = .title, .l = i18n.T("标题"), .empty = i18n.T("添加标题") },
+                    .{ .k = .authors, .l = i18n.T("作者"), .empty = i18n.T("添加作者") },
+                    .{ .k = .tags, .l = i18n.T("标记"), .empty = i18n.T("添加标记") },
                 };
                 for (editable) |kd| {
                     const v = propcols.format(pr, kd.k, &tb);
@@ -138,9 +139,9 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
                 stars(self, p, inner, &y, mediaprops.starsOfRating(pr.rating orelse 0));
             } else {
                 const kinds = [_]struct { k: columns.Kind, l: []const u16 }{
-                    .{ .k = .title, .l = L("标题") },
-                    .{ .k = .authors, .l = L("作者") },
-                    .{ .k = .tags, .l = L("标记") },
+                    .{ .k = .title, .l = i18n.T("标题") },
+                    .{ .k = .authors, .l = i18n.T("作者") },
+                    .{ .k = .tags, .l = i18n.T("标记") },
                 };
                 for (kinds) |kd| {
                     const v = propcols.format(pr, kd.k, &tb);
@@ -149,7 +150,7 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
             }
         }
         const folder = self.list.folder(idx);
-        if (folder.len > 0) row(self, p, inner, &y, L("位置"), folder);
+        if (folder.len > 0) row(self, p, inner, &y, i18n.T("位置"), folder);
         // 内容（没滚时）的底边超出窗格多少，就最多能滚多少
         pv.dp_max = @max(0, y + off - inner.bottom);
         return;
@@ -163,7 +164,7 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
         // 没选：当前位置和项目数
         title(self, p, inner, &y, history.label(self.path.items), pal.text);
         var cb: [64]u8 = undefined;
-        const s = std.fmt.bufPrint(&cb, "{d} 个项目", .{self.list.rows()}) catch "";
+        const s = i18n.bufPrint(&cb, "{d} 个项目", .{self.list.rows()}) catch "";
         text8(self, p, inner, &y, s, pal.text2);
         return;
     }
@@ -171,7 +172,7 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
     var it = self.selected.iterator(.{});
     while (it.next()) |i| sum.add(attrs[i].DIRECTORY, self.dirSizeKnown(@intCast(i)), sizes[i], mtimes[i]);
     var cb: [64]u8 = undefined;
-    const s = std.fmt.bufPrint(&cb, "已选择 {d} 个项目", .{sum.count}) catch "";
+    const s = i18n.bufPrint(&cb, "已选择 {d} 个项目", .{sum.count}) catch "";
     var tw: [64]u16 = undefined;
     const tl = std.unicode.utf8ToUtf16Le(&tw, s) catch 0;
     title(self, p, inner, &y, tw[0..tl], pal.text);
@@ -183,13 +184,13 @@ pub fn paint(self: *App, p: App.Painter, r: d2d.RectF, image_box: d2d.RectF, dra
         const a1 = dateOf(&tb, sum.oldest) orelse &.{};
         const a2 = dateOf(&tb2, sum.newest) orelse &.{};
         const t = if (std.mem.eql(u16, a1, a2)) a1 else join(&both, a1, L(" – "), a2);
-        row(self, p, inner, &y, L("修改日期"), t);
+        row(self, p, inner, &y, i18n.T("修改日期"), t);
     }
     if (sum.bytes > 0 or !sum.partial) {
         var big: [80]u16 = undefined;
         const t = sizeWithBytes(&big, sum.bytes);
-        row(self, p, inner, &y, L("大小"), t);
-        if (sum.partial) row(self, p, inner, &y, &.{}, L("（不含还没算出大小的文件夹）"));
+        row(self, p, inner, &y, i18n.T("大小"), t);
+        if (sum.partial) row(self, p, inner, &y, &.{}, i18n.T("（不含还没算出大小的文件夹）"));
     }
 }
 
@@ -233,7 +234,7 @@ fn editRow(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, label: []const
 fn stars(self: *App, p: App.Painter, inner: d2d.RectF, y: *f32, n: u32) void {
     const pal = self.pal;
     const two = inner.right - inner.left >= label_w + 120;
-    p.text(L("分级"), self.gfx.text, .{ .left = inner.left, .top = y.*, .right = if (two) inner.left + label_w - 8 else inner.right, .bottom = y.* + line_h }, pal.text2);
+    p.text(i18n.T("分级"), self.gfx.text, .{ .left = inner.left, .top = y.*, .right = if (two) inner.left + label_w - 8 else inner.right, .bottom = y.* + line_h }, pal.text2);
     if (!two) y.* += line_h;
     var x = if (two) inner.left + label_w else inner.left;
     const w: f32 = 20;
@@ -330,7 +331,7 @@ pub fn sizeWithBytes(buf: *[80]u16, bytes: u64) []const u16 {
     var gw: [40]u16 = undefined;
     for (g, 0..) |c, i| gw[i] = c;
     var tail: [48]u16 = undefined;
-    const t = join(&tail, L("（"), gw[0..g.len], L(" 字节）"));
+    const t = join(&tail, i18n.T("（"), gw[0..g.len], i18n.T(" 字节）"));
     return join(buf, human, t, &.{});
 }
 

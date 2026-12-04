@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const dwrite = @import("../platform/win/dwrite.zig");
@@ -1316,7 +1317,8 @@ pub fn updateTitle(self: *App) void {
     const prefix = L("zfe — ");
     @memcpy(buf[0..prefix.len], prefix);
     // “在标题栏中显示完整路径”关着时和资源管理器一样只显示文件夹名
-    const p: []const u16 = if (self.path.items.len == 0) L("此电脑") else if (self.view_opts.full_path) self.path.items else history.label(self.path.items);
+    var db: [core.path.max_len]u16 = undefined;
+    const p: []const u16 = if (self.path.items.len == 0) i18n.T("此电脑") else if (self.view_opts.full_path) addressbar.displayPath(&db, self.path.items) else history.label(self.path.items);
     const n = @min(p.len, buf.len - prefix.len - 1);
     @memcpy(buf[prefix.len..][0..n], p[0..n]);
     buf[prefix.len + n] = 0;
@@ -2330,7 +2332,7 @@ pub const refresh_debounce_ms = 150;
 
 pub fn setNotice(self: *App, comptime fmt: []const u8, args: anytype, is_error: bool) void {
     var tmp: [512]u8 = undefined;
-    const s = std.fmt.bufPrint(&tmp, fmt, args) catch tmp[0..0];
+    const s = i18n.bufPrint(&tmp, fmt, args) catch tmp[0..0];
     self.notice.clearRetainingCapacity();
     const w = self.notice.addManyAsSlice(self.gpa, s.len) catch return;
     const n = std.unicode.utf8ToUtf16Le(w, s) catch 0;
@@ -2475,7 +2477,7 @@ pub fn onConflictChoice(self: *App, job: *CopyJob, choice: ?transfer.Choice) voi
         .keep_both => job.keep_both = true,
         .decide => unreachable, // 第二页选完走 onConflictEach
     }
-    const verb: []const u8 = if (job.move) "移动" else "复制";
+    const verb: []const u8 = if (job.move) i18n.t("移动") else i18n.t("复制");
     if (!self.startJob(job)) self.setNotice("没能开始{s}（内存不足或起不了后台线程）", .{verb}, true);
 }
 
@@ -2499,7 +2501,7 @@ pub fn onConflictEach(self: *App, job: *CopyJob, rows: []const transfer.Row) voi
     }
     job.names = job.names_buf[0..k];
     job.exists = .overwrite;
-    const verb: []const u8 = if (job.move) "移动" else "复制";
+    const verb: []const u8 = if (job.move) i18n.t("移动") else i18n.t("复制");
     if (k == 0) {
         job.destroy();
         return self.setNotice("同名的都跳过了，没有要{s}的", .{verb}, false);
@@ -2662,7 +2664,7 @@ fn startJob(self: *App, job: *CopyJob) bool {
 /// 双栏：把选中项复制 / 移动到另一栏当前的文件夹（双栏文件管理器的 F5 / F6）。
 /// 能自己做就走自己的并行复制 / 同卷改名，否则交给 IFileOperation（冲突对话框、进度窗口、可撤销）。
 fn transferToOther(self: *App, move: bool) void {
-    const verb: []const u8 = if (move) "移动" else "复制";
+    const verb: []const u8 = if (move) i18n.t("移动") else i18n.t("复制");
     const o = self.split.other orelse return self.setNotice("先打开双栏（Ctrl+\\）", .{}, false);
     const dst = o.state.path.items;
     if (dst.len == 0 or o.state.zip != null or std.mem.eql(u16, dst, binview.path) or isVirtualPath(dst) or core.path.server(dst) != null) return self.setNotice("另一栏不是一个普通文件夹，没法{s}过去", .{verb}, true);
@@ -3002,19 +3004,21 @@ fn onCopyDone(self: *App, job: *CopyJob) void {
     const failed = job.stats.failed.load(.monotonic);
     const skipped = job.stats.skipped.load(.monotonic);
     const canceled = job.cancel.load(.monotonic) != 0;
-    const verb: []const u8 = if (job.move) "移动" else "复制";
+    const verb: []const u8 = if (job.move) i18n.t("移动") else i18n.t("复制");
+    // 英文“已复制”要用过去式
+    const done: []const u8 = if (job.move) i18n.pick("移动", "moved") else i18n.pick("复制", "copied");
     var skip_buf: [48]u8 = undefined;
-    const skip_txt: []const u8 = if (skipped > 0) std.fmt.bufPrint(&skip_buf, "，跳过 {d} 个同名文件", .{skipped}) catch "" else "";
+    const skip_txt: []const u8 = if (skipped > 0) i18n.bufPrint(&skip_buf, "，跳过 {d} 个同名文件", .{skipped}) catch "" else "";
     if (job.err) |e| {
         self.setNotice("{s}失败：{t}", .{ verb, e }, true);
     } else if (canceled) {
-        self.setNotice("已取消{s}：已{s} {d} 个文件、{d} 个文件夹", .{ verb, verb, files, dirs }, false);
+        self.setNotice("已取消{s}：已{s} {d} 个文件、{d} 个文件夹", .{ verb, done, files, dirs }, false);
     } else if (failed > 0) {
         const code = job.stats.firstError() orelse 0;
         const name: []const u8 = if (std.enums.tagName(std.os.windows.Win32Error, @fromBackingInt(@intCast(@as(u16, @truncate(code)))))) |n| n else "?";
-        self.setNotice("已{s} {d} 个文件、{d} 个文件夹{s}，用时 {d:.0} ms；{d} 个项目{s}失败（{s}）", .{ verb, files, dirs, skip_txt, job.elapsed_ms, failed, verb, name }, true);
+        self.setNotice("已{s} {d} 个文件、{d} 个文件夹{s}，用时 {d:.0} ms；{d} 个项目{s}失败（{s}）", .{ done, files, dirs, skip_txt, job.elapsed_ms, failed, done, name }, true);
     } else {
-        self.setNotice("已{s} {d} 个文件、{d} 个文件夹{s}，用时 {d:.0} ms", .{ verb, files, dirs, skip_txt, job.elapsed_ms }, false);
+        self.setNotice("已{s} {d} 个文件、{d} 个文件夹{s}，用时 {d:.0} ms", .{ done, files, dirs, skip_txt, job.elapsed_ms }, false);
         if (!canceled) recordCopy(self, job);
         // 剪切的东西粘贴完就清空剪贴板（资源管理器的行为），避免再粘贴一次时找不到源文件
         if (job.cut_clipboard_seq) |seq| {
@@ -3103,10 +3107,10 @@ fn shellPaste(self: *App) void {
     const p = buf[0..dir.len :0];
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
-    set.add(self.gpa, p) catch |e| return self.shellFailed("粘贴", e);
-    const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed("粘贴", e);
+    set.add(self.gpa, p) catch |e| return self.shellFailed(i18n.t("粘贴"), e);
+    const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed(i18n.t("粘贴"), e);
     defer cm.release();
-    shell.invokeVerb(cm, self.hwnd, "paste", 0) catch |e| self.shellFailed("粘贴", e);
+    shell.invokeVerb(cm, self.hwnd, "paste", 0) catch |e| self.shellFailed(i18n.t("粘贴"), e);
 }
 
 /// 对选中项或文件夹空白处弹出对应的菜单；完整 Shell 扩展菜单按需加载。
@@ -3177,26 +3181,26 @@ fn showQuickItemMenu(self: *App, pt: win32.POINT) void {
         }
     }.item;
     if (can_open) {
-        ins(menu, &top, 0, @backingInt(Item.open), L("打开(&O)"));
+        ins(menu, &top, 0, @backingInt(Item.open), i18n.T("打开(&O)"));
         if (!self.flatView() and self.list.items.items(.attrs)[self.rowIdx(focus.?)].DIRECTORY)
-            ins(menu, &top, 0, @backingInt(Item.open_tab), L("在新标签页中打开(&T)"));
+            ins(menu, &top, 0, @backingInt(Item.open_tab), i18n.T("在新标签页中打开(&T)"));
         _ = win32.SetMenuDefaultItem(menu, @backingInt(Item.open), 0);
     }
     if (top > 0 and win32.GetMenuItemCount(menu) > @as(i32, @intCast(top))) ins(menu, &top, win32.MF_SEPARATOR, 0, null);
     if (win32.GetMenuItemCount(menu) > 0) _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
 
     const allow_edit = self.path.items.len != 0 and !netview.active(self) and !networkview.active(self);
-    if (allow_edit) add(menu, .cut, L("剪切(&X)"), 0);
-    add(menu, .copy, L("复制(&C)"), 0);
+    if (allow_edit) add(menu, .cut, i18n.T("剪切(&X)"), 0);
+    add(menu, .copy, i18n.T("复制(&C)"), 0);
     if (allow_edit) {
-        if (!self.flatView() or libview.inLibrary(self) or galleryview.active(self)) add(menu, .rename, L("重命名(&R)"), 0);
-        add(menu, .recycle, L("删除(&D)"), 0);
+        if (!self.flatView() or libview.inLibrary(self) or galleryview.active(self)) add(menu, .rename, i18n.T("重命名(&R)"), 0);
+        add(menu, .recycle, i18n.T("删除(&D)"), 0);
     }
     _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-    add(menu, .copy_path, L("复制文件地址(&A)"), 0);
-    add(menu, .properties, L("属性(&P)"), 0);
+    add(menu, .copy_path, i18n.T("复制文件地址(&A)"), 0);
+    add(menu, .properties, i18n.T("属性(&P)"), 0);
     _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-    add(menu, .more, L("显示更多选项(&S)"), 0);
+    add(menu, .more, i18n.T("显示更多选项(&S)"), 0);
 
     if (cm) |c| self.menu_handler = .init(c);
     defer if (cm != null) self.menu_handler.deinit();
@@ -3279,8 +3283,8 @@ fn pruneShellMenu(cm: *shell.IContextMenu, menu: win32.HMENU, first: u32) void {
 fn showClassicItemMenu(self: *App, pt: win32.POINT) void {
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
-    self.collectSelection(&set) catch |e| return self.shellFailed("右键菜单", e);
-    const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed("右键菜单", e);
+    self.collectSelection(&set) catch |e| return self.shellFailed(i18n.t("右键菜单"), e);
+    const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed(i18n.t("右键菜单"), e);
     defer cm.release();
 
     const menu = win32.CreatePopupMenu() orelse return;
@@ -3288,7 +3292,7 @@ fn showClassicItemMenu(self: *App, pt: win32.POINT) void {
     const first: u32 = 1;
     var flags: u32 = shell.CMF_NORMAL | shell.CMF_EXPLORE | shell.CMF_CANRENAME;
     if (keyDown(win32.VK_SHIFT)) flags |= shell.CMF_EXTENDEDVERBS;
-    cm.queryContextMenu(menu, first, 0x7FFF, flags) catch |e| return self.shellFailed("右键菜单", e);
+    cm.queryContextMenu(menu, first, 0x7FFF, flags) catch |e| return self.shellFailed(i18n.t("右键菜单"), e);
 
     self.menu_handler = .init(cm);
     defer self.menu_handler.deinit();
@@ -3319,7 +3323,7 @@ fn invokeMenuId(self: *App, cm: *shell.IContextMenu, id: u32, first: u32, pt: wi
     var mods: u32 = 0;
     if (keyDown(win32.VK_SHIFT)) mods |= shell.CMIC_MASK_SHIFT_DOWN;
     if (keyDown(win32.VK_CONTROL)) mods |= shell.CMIC_MASK_CONTROL_DOWN;
-    shell.invokeId(cm, self.hwnd, id, first, pt, mods) catch |e| self.shellFailed("菜单命令", e);
+    shell.invokeId(cm, self.hwnd, id, first, pt, mods) catch |e| self.shellFailed(i18n.t("菜单命令"), e);
     quickpins.refresh(self, true); // 可能是“固定到快速访问”
 }
 
@@ -3490,7 +3494,7 @@ pub fn newFolder(self: *App) void {
     self.endRename(true);
     var buf: [core.path.max_len + 1]u16 = undefined;
     var name_buf: [64]u16 = undefined;
-    const base = L("新建文件夹");
+    const base = i18n.T("新建文件夹");
     var n: u32 = 1;
     while (n < 1000) : (n += 1) {
         var name: []const u16 = base;
@@ -3976,7 +3980,7 @@ pub fn recycleSelection(self: *App) void {
             };
         }
     }
-    _ = undo_mod.pushRecycled(self, paths.items, false, .new) catch |e| return self.shellFailed("删除", e);
+    _ = undo_mod.pushRecycled(self, paths.items, false, .new) catch |e| return self.shellFailed(i18n.t("删除"), e);
     if (self.search.active) return self.pruneDeleted(names.items);
     self.keepAfterDelete(next);
     self.reloadSilent();
@@ -4088,7 +4092,7 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
             settings_mod.writeNavAll(self.view_opts.nav_all);
             self.nav.setShowAll(self.gpa, self.view_opts.nav_all);
             navpane.clampScroll(self);
-            self.setNotice("{s}", .{if (self.view_opts.nav_all) "导航窗格显示所有文件夹：加上了用户文件夹、控制面板，树里也列隐藏文件夹（和资源管理器共用这个设置）" else "导航窗格不再显示所有文件夹"}, false);
+            self.setNotice("{s}", .{if (self.view_opts.nav_all) i18n.t("导航窗格显示所有文件夹：加上了用户文件夹、控制面板，树里也列隐藏文件夹（和资源管理器共用这个设置）") else i18n.t("导航窗格不再显示所有文件夹")}, false);
             self.invalidate();
         },
         .toggle_nav_expand => {
@@ -4115,6 +4119,9 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .theme_warm => self.setTheme(.warm),
         .accent_system => self.setSystemAccent(true),
         .accent_zfe => self.setSystemAccent(false),
+        .lang_system => self.setLanguage(.system),
+        .lang_chinese => self.setLanguage(.chinese),
+        .lang_english => self.setLanguage(.english),
         .copy_to_other => self.transferToOther(false),
         .move_to_other => self.transferToOther(true),
         .compare_panes => self.comparePanes(),
@@ -4142,11 +4149,27 @@ fn setTheme(self: *App, m: settings_mod.ThemeMode) void {
     settings_mod.writeTheme(m);
     self.onThemeMaybeChanged();
     self.setNotice("主题：{s}", .{switch (m) {
-        .system => "跟随系统",
-        .light => "浅色",
-        .dark => "深色",
-        .black => "纯黑",
-        .warm => "暖色",
+        .system => i18n.t("跟随系统"),
+        .light => i18n.t("浅色"),
+        .dark => i18n.t("深色"),
+        .black => i18n.t("纯黑"),
+        .warm => i18n.t("暖色"),
+    }}, false);
+}
+
+/// 切换界面语言：马上生效。画的时候才取的文字（菜单、列标题、状态栏……）下一帧就是新语言；
+/// 事先算好的（地址栏各段宽度、标题栏、驱动器名、当前列表）在这里重算一遍。
+fn setLanguage(self: *App, l: settings_mod.Language) void {
+    settings_mod.writeLanguage(l);
+    i18n.english = settings_mod.englishFor(l);
+    self.nav.relabel(self.gpa);
+    addressbar.rebuild(self);
+    self.updateTitle();
+    self.reloadSilent();
+    self.setNotice("{s}", .{switch (l) {
+        .system => i18n.t("语言：跟随系统"),
+        .chinese => i18n.t("语言：中文"),
+        .english => i18n.t("语言：English"),
     }}, false);
 }
 
@@ -4154,7 +4177,7 @@ fn setSystemAccent(self: *App, on: bool) void {
     self.system_accent = on;
     settings_mod.writeSystemAccent(on);
     self.onThemeMaybeChanged();
-    self.setNotice("{s}", .{if (on) "强调色：跟随系统" else "强调色：zfe 蓝色"}, false);
+    self.setNotice("{s}", .{if (on) i18n.t("强调色：跟随系统") else i18n.t("强调色：zfe 蓝色")}, false);
 }
 
 fn setShell(self: *App, which: settings_mod.Which, on: bool) void {
@@ -4163,24 +4186,24 @@ fn setShell(self: *App, which: settings_mod.Which, on: bool) void {
 
 fn optionLabel(which: settings_mod.Which) []const u8 {
     return switch (which) {
-        .hidden => "隐藏的项目",
-        .protected => "受保护的操作系统文件",
-        .ext => "文件扩展名",
-        .check_boxes => "项目复选框",
-        .comp_color => "彩色的压缩 / 加密文件名",
-        .info_tip => "提示信息",
-        .single_click => "单击打开项目",
-        .icons_only => "只显示图标、不显示缩略图",
-        .status_bar => "状态栏",
-        .confirm_delete => "删除确认",
-        .new_window => "在不同窗口中打开文件夹",
-        .full_path => "标题栏里的完整路径",
-        .nav_expand => "导航窗格展开到打开的文件夹",
-        .nav_all => "导航窗格里的所有文件夹",
-        .hide_empty_drives => "隐藏空的驱动器",
-        .preview_handlers => "预览窗格里的预览处理程序",
-        .show_recent => "最近使用的文件",
-        .show_frequent => "常用文件夹",
+        .hidden => i18n.t("隐藏的项目"),
+        .protected => i18n.t("受保护的操作系统文件"),
+        .ext => i18n.t("文件扩展名"),
+        .check_boxes => i18n.t("项目复选框"),
+        .comp_color => i18n.t("彩色的压缩 / 加密文件名"),
+        .info_tip => i18n.t("提示信息"),
+        .single_click => i18n.t("单击打开项目"),
+        .icons_only => i18n.t("只显示图标、不显示缩略图"),
+        .status_bar => i18n.t("状态栏"),
+        .confirm_delete => i18n.t("删除确认"),
+        .new_window => i18n.t("在不同窗口中打开文件夹"),
+        .full_path => i18n.t("标题栏里的完整路径"),
+        .nav_expand => i18n.t("导航窗格展开到打开的文件夹"),
+        .nav_all => i18n.t("导航窗格里的所有文件夹"),
+        .hide_empty_drives => i18n.t("隐藏空的驱动器"),
+        .preview_handlers => i18n.t("预览窗格里的预览处理程序"),
+        .show_recent => i18n.t("最近使用的文件"),
+        .show_frequent => i18n.t("常用文件夹"),
     };
 }
 
@@ -4195,16 +4218,16 @@ pub fn setOption(self: *App, which: settings_mod.Which, on: bool) void {
         .nav_expand => if (on) self.revealInNav(),
         else => {},
     }
-    self.setNotice("{s}：{s}（资源管理器里也一样）", .{ what, if (on) "开" else "关" }, false);
+    self.setNotice("{s}：{s}（资源管理器里也一样）", .{ what, if (on) i18n.t("开") else i18n.t("关") }, false);
 }
 
 pub fn setLaunchTo(self: *App, v: settings_mod.LaunchTo) void {
     settings_mod.writeLaunchTo(v);
     self.onShellMaybeChanged();
     self.setNotice("打开 zfe 时打开：{s}", .{switch (v) {
-        .home, .onedrive => "主文件夹",
-        .this_pc => "此电脑",
-        .downloads => "下载",
+        .home, .onedrive => i18n.t("主文件夹"),
+        .this_pc => i18n.t("此电脑"),
+        .downloads => i18n.t("下载"),
     }}, false);
 }
 
@@ -5283,7 +5306,7 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         if (left >= cr) break;
         const kind: ?columns_mod.Kind = if (i == 0) null else self.columns.cols[i - 1].kind;
         const key: ?entries.SortKey = if (kind) |k| columns_mod.sortKey(k) else .name;
-        const label = if (kind) |k| self.colLabel(k) else L("名称");
+        const label = if (kind) |k| self.colLabel(k) else i18n.T("名称");
         const right_align = if (kind) |k| columns_mod.rightAligned(k) else false;
         const cell: d2d.RectF = .{ .left = left, .top = top + 2, .right = @min(right, cr) - 2, .bottom = bottom - 2 };
         const hot_h = (hit == .header and hit.header == i) or (hit == .header_drop and hit.header_drop == i);
@@ -5317,7 +5340,7 @@ pub fn paintHeader(self: *App, p: Painter, hit: Hit) void {
         const name_left = lx + self.lead();
         const split = name_left + (nr - name_left) * 0.55;
         p.vline(split - pad - 0.5, top + 8, bottom - 8, pal.line);
-        p.text(if (self.search.active) L("所在文件夹") else L("原位置"), self.gfx.text, .{ .left = split, .top = top, .right = nr - pad, .bottom = bottom }, pal.text2);
+        p.text(if (self.search.active) i18n.T("所在文件夹") else i18n.T("原位置"), self.gfx.text, .{ .left = split, .top = top, .right = nr - pad, .bottom = bottom }, pal.text2);
     }
     p.hline(lx, self.paneRight(), bottom - 0.5, pal.line);
 }
@@ -5337,11 +5360,11 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
 
     if (n == 0) {
         const msg: ?[]const u16 = if (self.search.active)
-            (if (self.search.running) L("正在搜索…") else L("没有与搜索条件匹配的项。"))
+            (if (self.search.running) i18n.T("正在搜索…") else i18n.T("没有与搜索条件匹配的项。"))
         else switch (self.status) {
-            .loading => L("正在读取…"),
+            .loading => i18n.T("正在读取…"),
             .failed => |e| errorText(e),
-            .ok => if (binview.active(self)) L("回收站是空的") else if (recentview.home(self)) L("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) L("还没有最近使用的文件") else if (libview.inLibrary(self)) L("这个库是空的") else if (galleryview.active(self)) L("“图片”里还没有照片和视频") else if (libview.active(self)) L("没有库") else if (networkview.active(self)) L("网络上没有找到计算机和设备（对方要打开“网络发现”）") else if (wsl.isRoot(self.path.items)) L("没有已注册的 WSL 发行版") else if (netview.active(self)) L("这台计算机上没有共享文件夹") else L("此文件夹为空"),
+            .ok => if (binview.active(self)) i18n.T("回收站是空的") else if (recentview.home(self)) i18n.T("快速访问里没有文件夹，也还没有最近使用的文件") else if (recentview.active(self)) i18n.T("还没有最近使用的文件") else if (libview.inLibrary(self)) i18n.T("这个库是空的") else if (galleryview.active(self)) i18n.T("“图片”里还没有照片和视频") else if (libview.active(self)) i18n.T("没有库") else if (networkview.active(self)) i18n.T("网络上没有找到计算机和设备（对方要打开“网络发现”）") else if (wsl.isRoot(self.path.items)) i18n.T("没有已注册的 WSL 发行版") else if (netview.active(self)) i18n.T("这台计算机上没有共享文件夹") else i18n.T("此文件夹为空"),
             .idle => null,
         };
         if (msg) |m| p.text(m, self.gfx.hint, .{ .left = lx, .top = top, .right = pr, .bottom = top + @min(view_h, 160) }, if (self.status == .failed) pal.err else pal.text2);
@@ -5539,8 +5562,8 @@ pub fn colLabel(self: *const App, k: columns_mod.Kind) []const u16 {
     if (drivesview.active(self)) {
         if (drivesview.columnLabel(k)) |l| return l;
     }
-    if (recentview.home(self) and k == .modified) return L("日期");
-    if (recentview.active(self) and k == .modified) return L("使用日期");
+    if (recentview.home(self) and k == .modified) return i18n.T("日期");
+    if (recentview.active(self) and k == .modified) return i18n.T("使用日期");
     return columns_mod.label(k, binview.active(self));
 }
 
@@ -5643,7 +5666,7 @@ fn paintStatus(self: *App, p: Painter) void {
     if (self.status == .ok and !self.search.active) {
         var tb: [48]u8 = undefined;
         const ms = @as(f64, @floatFromInt(self.status.ok.elapsed_ns)) / std.time.ns_per_ms;
-        const t8 = std.fmt.bufPrint(&tb, "读取 {d:.2} ms", .{ms}) catch "";
+        const t8 = i18n.bufPrint(&tb, "读取 {d:.2} ms", .{ms}) catch "";
         var tw: [48]u16 = undefined;
         const tn = std.unicode.utf8ToUtf16Le(&tw, t8) catch 0;
         p.text(tw[0..tn], self.gfx.text_right, .{ .left = right - 160, .top = sy, .right = right - 10, .bottom = self.height }, pal.text3);
@@ -5755,14 +5778,14 @@ pub fn localDateTime(ft: i64) ?core.format.DateTime {
 
 fn errorText(e: dirscan.Error) []const u16 {
     return switch (e) {
-        error.AccessDenied => L("拒绝访问"),
-        error.FileNotFound => L("找不到该位置"),
-        error.NotDir => L("不是文件夹"),
-        error.BadPathName => L("路径无效"),
-        error.NameTooLong => L("路径太长"),
-        error.OutOfMemory => L("内存不足"),
-        error.Corrupt => L("文件系统返回了无法解析的数据"),
-        error.Canceled => L("已取消"),
+        error.AccessDenied => i18n.T("拒绝访问"),
+        error.FileNotFound => i18n.T("找不到该位置"),
+        error.NotDir => i18n.T("不是文件夹"),
+        error.BadPathName => i18n.T("路径无效"),
+        error.NameTooLong => i18n.T("路径太长"),
+        error.OutOfMemory => i18n.T("内存不足"),
+        error.Corrupt => i18n.T("文件系统返回了无法解析的数据"),
+        error.Canceled => i18n.T("已取消"),
         error.Unexpected => L("读取失败（未知错误）"),
     };
 }
@@ -5771,16 +5794,16 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
     var tmp: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&tmp);
     if (self.search.active) searchbox.statusText(self, &w) else switch (self.status) {
-        .idle => w.print("{d} 个项目", .{self.list.rows()}) catch {},
-        .loading => w.writeAll("正在读取…") catch {},
+        .idle => i18n.print(&w, "{d} 个项目", .{self.list.rows()}) catch {},
+        .loading => w.writeAll(i18n.t("正在读取…")) catch {},
         .ok => |ok| if (self.col_filter.active()) {
             var nb: [128]u8 = undefined;
             _ = ok;
-            w.print("显示 {d} / {d} 个项目（按“{s}”筛选，点列标题右边的箭头更改）", .{ self.list.rows(), self.list.shown_dirs + self.list.shown_files, self.col_filter.names(&nb) }) catch {};
+            i18n.print(&w, "显示 {d} / {d} 个项目（按“{s}”筛选，点列标题右边的箭头更改）", .{ self.list.rows(), self.list.shown_dirs + self.list.shown_files, self.col_filter.names(&nb) }) catch {};
         } else {
             // 和资源管理器一样只写项目数；读取用时单独淡淡地放在右边（paintStatus）
             _ = ok;
-            w.print("{d} 个项目", .{self.list.rows()}) catch {};
+            i18n.print(&w, "{d} 个项目", .{self.list.rows()}) catch {};
         },
         .failed => |e| {
             const t = errorText(e);
@@ -5799,7 +5822,7 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
             bytes += sizes[i];
             files += 1;
         };
-        w.print("      已选择 {d} 个项目", .{nsel}) catch {};
+        i18n.print(&w, "      已选择 {d} 个项目", .{nsel}) catch {};
         if (files > 0) {
             w.writeAll("  ") catch {};
             printSize(&w, bytes);
@@ -5812,8 +5835,8 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
             f += job.stats.files.load(.monotonic);
             d += job.stats.dirs.load(.monotonic);
         }
-        if (self.del_jobs.items.len > 1) w.print("   {d} 项删除任务", .{self.del_jobs.items.len}) catch {};
-        w.print("   正在永久删除… 已删除 {d} 个文件、{d} 个文件夹", .{ f, d }) catch {};
+        if (self.del_jobs.items.len > 1) i18n.print(&w, "   {d} 项删除任务", .{self.del_jobs.items.len}) catch {};
+        i18n.print(&w, "   正在永久删除… 已删除 {d} 个文件、{d} 个文件夹", .{ f, d }) catch {};
     }
     if (self.copy_jobs.items.len > 0) {
         var f: u64 = 0;
@@ -5822,8 +5845,8 @@ fn statusText(self: *const App, buf: *[512]u16) []const u16 {
             f += job.stats.files.load(.monotonic) + job.stats.links.load(.monotonic);
             d += job.stats.dirs.load(.monotonic);
         }
-        if (self.copy_jobs.items.len > 1) w.print("   {d} 项复制任务", .{self.copy_jobs.items.len}) catch {};
-        w.print("   正在复制… 已复制 {d} 个文件、{d} 个文件夹", .{ f, d }) catch {};
+        if (self.copy_jobs.items.len > 1) i18n.print(&w, "   {d} 项复制任务", .{self.copy_jobs.items.len}) catch {};
+        i18n.print(&w, "   正在复制… 已复制 {d} 个文件、{d} 个文件夹", .{ f, d }) catch {};
     }
     var n = std.unicode.utf8ToUtf16Le(buf, w.buffered()) catch 0;
     if (self.notice.items.len > 0) {

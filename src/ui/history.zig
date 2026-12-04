@@ -3,6 +3,7 @@
 //! 每个方向最多列 16 个。点哪个就一步跳过去，中间经过的位置照样留在历史里。
 
 const std = @import("std");
+const i18n = @import("core").i18n;
 const win32 = @import("../platform/win/win32.zig");
 const App = @import("App.zig");
 const wsl = @import("../platform/win/wsl.zig");
@@ -14,10 +15,11 @@ const id_back = 2000;
 
 /// 菜单里显示的名字：最后一段（“C:\Users\a” → “a”，“C:\” → “C:\”，此电脑是空路径）。
 pub fn label(p: []const u16) []const u16 {
-    if (p.len == 0) return L("此电脑");
+    if (p.len == 0) return i18n.T("此电脑");
     if (wsl.isRoot(p)) return wsl.label;
     const trimmed = if (p.len > 3 and p[p.len - 1] == '\\') p[0 .. p.len - 1] else p;
-    const cut = std.mem.lastIndexOfScalar(u16, trimmed, '\\') orelse return trimmed;
+    // 没有反斜杠的是虚拟位置（回收站、主文件夹……）：英文界面显示英文名
+    const cut = std.mem.lastIndexOfScalar(u16, trimmed, '\\') orelse return i18n.tr16(trimmed);
     if (cut + 1 == trimmed.len) return trimmed; // “C:\”
     // “\\server”只有开头两个反斜杠：整个显示
     if (cut == 1 and trimmed.len > 2 and trimmed[0] == '\\') return trimmed;

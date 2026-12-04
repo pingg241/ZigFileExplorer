@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const ziparchive = @import("../platform/win/ziparchive.zig");
 const zipcreate = @import("../platform/win/zipcreate.zig");
@@ -270,7 +271,7 @@ pub fn onCompressDone(self: *App, j: *Job) void {
     }
     const pct: f64 = if (in == 0) 100 else @as(f64, @floatFromInt(out)) * 100 / @as(f64, @floatFromInt(in));
     if (failed > 0) {
-        const what: []const u8 = if (j.kind == .zip) "没放进去" else "内容不完整";
+        const what: []const u8 = if (j.kind == .zip) i18n.t("没放进去") else i18n.t("内容不完整");
         self.setNotice("已压缩 {d} 个文件（{d} 个读不了，{s}），用时 {d:.0} ms", .{ files, failed, what, j.ms }, true);
     } else {
         self.setNotice("已压缩 {d} 个文件，压缩后是原来的 {d:.0}%，用时 {d:.0} ms", .{ files, pct, j.ms }, false);
@@ -295,8 +296,8 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     const z = self.zip orelse return;
     const base = z.path[(std.mem.lastIndexOfScalar(u16, z.path, '\\') orelse 0) + 1 .. z.path.len - (core.filetype.archiveExtLen(z.path) orelse 4)];
     var label: [300:0]u16 = undefined;
-    const pre = L("解压到“");
-    const post = L("”(&X)");
+    const pre = i18n.T("解压到“");
+    const post = i18n.T("”(&X)");
     const bl = @min(base.len, 200);
     @memcpy(label[0..pre.len], pre);
     @memcpy(label[pre.len..][0..bl], base[0..bl]);
@@ -304,14 +305,14 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     label[pre.len + bl + post.len] = 0;
     const lz = label[0 .. pre.len + bl + post.len :0];
     if (on_selection and self.selected.count() > 0) {
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_open, L("打开(&O)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_open, i18n.T("打开(&O)"));
         _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
         _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_extract_sel, lz);
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_copy_path, L("复制路径(&A)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_copy_path, i18n.T("复制路径(&A)"));
     } else {
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_extract_all, L("全部解压(&T)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_extract_all, i18n.T("全部解压(&T)"));
         _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_refresh, L("刷新(&E)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_refresh, i18n.T("刷新(&E)"));
     }
     const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
     switch (cmd) {

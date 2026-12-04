@@ -7,6 +7,7 @@ const win32 = @import("../platform/win/win32.zig");
 const shell = @import("../platform/win/shell.zig");
 const quickaccess = @import("../platform/win/quickaccess.zig");
 const core = @import("core");
+const i18n = core.i18n;
 const App = @import("App.zig");
 const recentview = @import("recentview.zig");
 
@@ -101,11 +102,11 @@ pub fn pin(self: *App, on: bool) void {
     }
     const only_files = files == paths.items.len;
     if (only_files) {
-        const what = if (on) "添加到收藏夹" else "从收藏夹中删除";
+        const what = if (on) i18n.t("添加到收藏夹") else i18n.t("从收藏夹中删除");
         // 文件的“添加到收藏夹”是另一个动词 pintohomefile（文件夹的 pintohome 不挂在文件菜单上）
         return pinWith(self, &set, paths.items, on, what, "pintohomefile");
     }
-    pinWith(self, &set, paths.items, on, if (on) "固定到快速访问" else "从快速访问取消固定", "pintohome");
+    pinWith(self, &set, paths.items, on, if (on) i18n.t("固定到快速访问") else i18n.t("从快速访问取消固定"), "pintohome");
 }
 
 fn pinWith(self: *App, set: *shell.ItemSet, paths: []const []const u16, on: bool, what: []const u8, comptime verb: [:0]const u8) void {

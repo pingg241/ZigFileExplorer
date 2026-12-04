@@ -5,6 +5,7 @@
 //! 鼠标移到别的项、按键、点击、滚动或离开窗口就收起。尺寸、时长和属性列共用一份后台读的缓存（propcols.zig）。
 
 const std = @import("std");
+const i18n = @import("core").i18n;
 const App = @import("App.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const win32 = @import("../platform/win/win32.zig");
@@ -84,15 +85,15 @@ pub fn paint(self: *App, p: App.Painter) void {
             cnt.* += 1;
         }
     }.f;
-    if (!a.DIRECTORY) add(&lines, &n, L("类型"), self.cellText(.type, idx, a, false, &bufs[0]));
+    if (!a.DIRECTORY) add(&lines, &n, i18n.T("类型"), self.cellText(.type, idx, a, false, &bufs[0]));
     if (propcols.detail(self, idx)) |pr| {
-        add(&lines, &n, L("尺寸"), propcols.format(pr, .dimensions, &bufs[1]));
-        add(&lines, &n, L("时长"), propcols.format(pr, .duration, &bufs[2]));
-        add(&lines, &n, L("标题"), clip(propcols.format(pr, .title, &bufs[3])));
-        add(&lines, &n, L("作者"), clip(propcols.format(pr, .authors, &bufs[4])));
+        add(&lines, &n, i18n.T("尺寸"), propcols.format(pr, .dimensions, &bufs[1]));
+        add(&lines, &n, i18n.T("时长"), propcols.format(pr, .duration, &bufs[2]));
+        add(&lines, &n, i18n.T("标题"), clip(propcols.format(pr, .title, &bufs[3])));
+        add(&lines, &n, i18n.T("作者"), clip(propcols.format(pr, .authors, &bufs[4])));
     }
-    add(&lines, &n, L("大小"), self.cellText(.size, idx, a, false, &bufs[5]));
-    add(&lines, &n, L("修改日期"), self.cellText(.modified, idx, a, false, &bufs[6]));
+    add(&lines, &n, i18n.T("大小"), self.cellText(.size, idx, a, false, &bufs[5]));
+    add(&lines, &n, i18n.T("修改日期"), self.cellText(.modified, idx, a, false, &bufs[6]));
     if (n == 0) return;
 
     const pad: f32 = 10;

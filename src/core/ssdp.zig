@@ -13,6 +13,7 @@
 //!     相对地址按 URLBase 解析，没有 URLBase 就按取描述用的 LOCATION 解析。
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 
 pub const port = 1900;
 pub const ipv4_group = [4]u8{ 239, 255, 255, 250 };
@@ -196,10 +197,10 @@ pub const Category = enum {
 
     pub fn label(c: Category) []const u8 {
         return switch (c) {
-            .media => "媒体设备",
-            .infrastructure => "网络基础设施",
-            .printer => "打印机",
-            .other => "其他设备",
+            .media => i18n.t("媒体设备"),
+            .infrastructure => i18n.t("网络基础设施"),
+            .printer => i18n.t("打印机"),
+            .other => i18n.t("其他设备"),
         };
     }
 };

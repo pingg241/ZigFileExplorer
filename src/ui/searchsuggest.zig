@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
@@ -270,8 +271,8 @@ pub fn paint(self: *App, p: App.Painter) void {
             p.text(&[1]u16{if (s.source == .filter) 0xE71C else 0xE81C}, f, g, pal.text3);
         }
         const tag: []const u16 = switch (s.source) {
-            .explorer => L("资源管理器"),
-            .filter => L("筛选"),
+            .explorer => i18n.T("资源管理器"),
+            .filter => i18n.T("筛选"),
             .history => &.{},
         };
         const tag_w: f32 = if (tag.len > 0) 76 else 0;

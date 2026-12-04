@@ -222,16 +222,21 @@ jobs:
             Stop-Process -Id $p.Id
             "截图 zfe-$theme.png：$($b.Width)x$($b.Height)"
           }
+          # 界面语言先固定中文（测试机是英文 Windows），最后单拍一张英文界面
+          $zk = 'HKCU:\Software\zfe'
+          New-Item -Path $zk -Force | Out-Null
+          Set-ItemProperty -Path $zk -Name Language -Value 1 -Type DWord
           Shot 'light' 1 'C:\Windows'
           Shot 'dark' 0 'C:\Windows\System32'
           # zfe 自己的主题：纯黑、暖色（HKCU\Software\zfe 的 Theme），拍完删掉
-          $zk = 'HKCU:\Software\zfe'
-          New-Item -Path $zk -Force | Out-Null
           Set-ItemProperty -Path $zk -Name Theme -Value 3 -Type DWord
           Shot 'black' 0 'C:\Windows'
           Set-ItemProperty -Path $zk -Name Theme -Value 4 -Type DWord
           Shot 'warm' 1 'C:\Windows'
           Remove-ItemProperty -Path $zk -Name Theme -ErrorAction SilentlyContinue
+          Set-ItemProperty -Path $zk -Name Language -Value 2 -Type DWord
+          Shot 'english' 1 'C:\Windows'
+          Set-ItemProperty -Path $zk -Name Language -Value 1 -Type DWord
           # 删除确认框（自己画的）浅色 / 深色各一张：选中一个文件按 Shift+Delete，截图后 Esc 取消
           Add-Type -AssemblyName Microsoft.VisualBasic
           $cd = New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'zfe-confirm-shot')

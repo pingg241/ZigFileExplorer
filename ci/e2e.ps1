@@ -65,6 +65,10 @@ foreach ($d in 0..2) {
 powershell.exe -NoProfile -Command "Set-Clipboard -Path '$(Join-Path $src 'tree')'"
 if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
 
+# 界面语言固定成中文（测试机是英文 Windows，“跟随系统”会变成英文；下面的检查都按中文界面写的）
+New-Item -Path 'HKCU:\Software\zfe' -Force -ErrorAction SilentlyContinue | Out-Null
+Set-ItemProperty -Path 'HKCU:\Software\zfe' -Name Language -Value 1 -Type DWord
+
 # zfe 的 stderr 重定向到文件：崩了（没人处理的异常）会把带符号的调用栈写在这里，Recover 时打出来
 $zfeErrN = 0
 $zfeErr = Join-Path $env:TEMP 'zfe-stderr-0.txt'
@@ -2559,6 +2563,28 @@ if (($c3 -join ',') -ne ($c0 -join ',')) { Snap "e2e-fail"; throw "切回跟随�
 if (-not $p.HasExited) { "✓ 主题：纯黑、暖色、切回跟随系统" } else { throw "zfe 退出了" }
 } catch { Fail $__test $_ }
 
+$__test = '界面语言：英文'; "======== $__test ========"
+try {
+# 命令面板切成英文：标题栏、地址栏里的虚拟位置都换成英文名；地址栏输入英文名（Home）也认；切回中文
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+PaletteRun 'language english yingwen'
+if ((Get-ItemProperty -Path 'HKCU:\Software\zfe' -Name Language).Language -ne 2) { throw "注册表里的 Language 没变成 2（英文）" }
+PaletteRun 'recycle bin'
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*Recycle Bin*' } '英文界面：打开回收站后标题是 Recycle Bin'
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 400
+[System.Windows.Forms.SendKeys]::SendWait('Home{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*Home*' } '英文界面：地址栏输入 Home 打开主文件夹'
+Start-Sleep -Milliseconds 600
+Snap "e2e-english"
+PaletteRun 'language chinese zhongwen'
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*主文件夹*' } '切回中文：标题变回主文件夹'
+if ((Get-ItemProperty -Path 'HKCU:\Software\zfe' -Name Language).Language -ne 1) { throw "注册表里的 Language 没变回 1（中文）" }
+if (-not $p.HasExited) { "✓ 界面语言：英文 ↔ 中文" } else { throw "zfe 退出了" }
+} catch { Fail $__test $_ }
+
 $__test = '最大化后标题栏按钮'; "======== $__test ========"
 try {
 # 用户报的：最大化以后标题栏的最小化 / 还原 / 关闭都点不了。最大化后用真实鼠标点 DWM 报的按钮位置：
@@ -2678,7 +2704,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 50 项，失败 $($failed.Count) 项"
+"端到端：共 51 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }

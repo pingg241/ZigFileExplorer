@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
@@ -33,7 +34,7 @@ pub const Spec = struct {
     /// 默认按钮（Enter）是不是“是”
     default_yes: bool = true,
     /// 日期那一行写什么（回收站里是删除日期）
-    date_label: []const u16 = L("修改日期："),
+    date_label: []const u16 = i18n.T("修改日期："),
 };
 
 const Button = enum(u1) { yes, no };
@@ -244,13 +245,13 @@ pub fn paint(self: *App, p: App.Painter) void {
             if (down) c = mix(c, body_bg, 0.25) else if (hot) c = mix(c, body_bg, 0.12);
             p.fillRound(br, 4, c);
             const on_accent = if (pal.dark) d2d.ColorF.rgb(0x000000) else d2d.ColorF.rgb(0xFFFFFF);
-            p.text(L("是(Y)"), self.gfx.hint, br, on_accent);
+            p.text(i18n.T("是(Y)"), self.gfx.hint, br, on_accent);
         } else {
             const base = if (pal.dark) d2d.ColorF.rgb(0x373737) else d2d.ColorF.rgb(0xFBFBFB);
             const c = if (down) (if (pal.dark) d2d.ColorF.rgb(0x2E2E2E) else d2d.ColorF.rgb(0xF0F0F0)) else if (hot) (if (pal.dark) d2d.ColorF.rgb(0x3C3C3C) else d2d.ColorF.rgb(0xF6F6F6)) else base;
             p.fillRound(br, 4, c);
             p.strokeRound(App.insetRect(br, 0.5), 4, if (pal.dark) d2d.ColorF.rgb(0x454545) else d2d.ColorF.rgb(0xD5D5D5), 1);
-            p.text(L("否(N)"), self.gfx.hint, br, pal.text);
+            p.text(i18n.T("否(N)"), self.gfx.hint, br, pal.text);
         }
         // 键盘焦点：Win11 的双线焦点框
         if (st.focus == b) {
@@ -311,17 +312,17 @@ fn paintItem(self: *App, p: App.Painter, x: f32, y: f32, right: f32) void {
     }
     p.text(self.displayName(name, a), self.gfx.dlg_body, .{ .left = tx, .top = ty, .right = right, .bottom = ty + line_h }, pal.text);
     ty += line_h + 2;
-    labeled(self, p, tx, ty, right, L("类型："), self.type_names.get(name, a.DIRECTORY));
+    labeled(self, p, tx, ty, right, i18n.T("类型："), self.type_names.get(name, a.DIRECTORY));
     ty += line_h;
     if (!a.DIRECTORY or self.dirSizeKnown(idx)) {
         var sb: [40]u16 = undefined;
-        labeled(self, p, tx, ty, right, L("大小："), core.format.sizeHuman(&sb, self.list.items.items(.size)[idx]));
+        labeled(self, p, tx, ty, right, i18n.T("大小："), core.format.sizeHuman(&sb, self.list.items.items(.size)[idx]));
         ty += line_h;
     }
     const mtime = self.list.items.items(.mtime)[idx];
     if (mtime != 0) if (App.localDateTime(mtime)) |dt| {
         var db: [40]u16 = undefined;
-        labeled(self, p, tx, ty, right, st.spec.date_label, core.format.dateTime(&db, dt));
+        labeled(self, p, tx, ty, right, i18n.tr16(st.spec.date_label), core.format.dateTime(&db, dt));
     };
 }
 
@@ -393,7 +394,7 @@ fn W(s: []const u16) W16 {
 
 fn fmt(buf: []u16, comptime f: []const u8, args: anytype) []u16 {
     var b8: [600]u8 = undefined;
-    const s = std.fmt.bufPrint(&b8, f, args) catch return buf[0..0];
+    const s = i18n.bufPrint(&b8, f, args) catch return buf[0..0];
     const n = std.unicode.utf8ToUtf16Le(buf, s) catch return buf[0..0];
     return buf[0..n];
 }
@@ -415,20 +416,20 @@ pub fn askDelete(self: *App, count: usize, permanent: bool) bool {
     var qb: [80]u16 = undefined;
     if (count == 1) {
         const dir = if (first) |i| self.list.items.items(.attrs)[i].DIRECTORY else false;
-        const what: []const u8 = if (dir) "文件夹" else "文件";
+        const what: []const u8 = if (dir) i18n.pick("文件夹", "folder") else i18n.pick("文件", "file");
         return ask(self, .{
             .title = fmt(&tb, "删除{s}", .{what}),
             .question = if (permanent) fmt(&qb, "确实要永久删除此{s}吗？", .{what}) else fmt(&qb, "确实要把此{s}放入回收站吗？", .{what}),
-            .note = if (permanent) L("此操作无法撤销。") else &.{},
+            .note = if (permanent) i18n.T("此操作无法撤销。") else &.{},
             .idx = first,
             .default_yes = !permanent,
-            .date_label = if (in_bin) L("删除日期：") else L("修改日期："),
+            .date_label = if (in_bin) i18n.T("删除日期：") else i18n.T("修改日期："),
         });
     }
     return ask(self, .{
-        .title = L("删除多个项目"),
+        .title = i18n.T("删除多个项目"),
         .question = if (permanent) fmt(&qb, "确实要永久删除这 {d} 项吗？", .{count}) else fmt(&qb, "确实要把这 {d} 项放入回收站吗？", .{count}),
-        .note = if (permanent) L("此操作无法撤销。") else &.{},
+        .note = if (permanent) i18n.T("此操作无法撤销。") else &.{},
         .count = count,
         .first = first,
         .default_yes = !permanent,

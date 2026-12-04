@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
@@ -222,11 +223,11 @@ fn paintDialog(self: *App, p: App.Painter, job: *App.CopyJob) void {
     p.strokeRound(App.insetRect(r, 0.5), 8, pal.line, 1);
 
     var tb: [320]u16 = undefined;
-    const verb: []const u8 = if (job.move) "移动" else "复制";
+    const verb: []const u8 = if (job.move) i18n.t("移动") else i18n.t("复制");
     const title = blk: {
         if (job.n_conflicts == 1) {
             const name = job.names[job.first_conflict];
-            const kind: []const u8 = if (job.flags[job.first_conflict].dir) "文件夹" else "文件";
+            const kind: []const u8 = if (job.flags[job.first_conflict].dir) i18n.pick("文件夹", "folder") else i18n.pick("文件", "file");
             break :blk fmt(&tb, "目标已包含名为“{f}”的{s}", .{ W(name), kind });
         }
         break :blk fmt(&tb, "目标已包含 {d} 个同名项目", .{job.n_conflicts});
@@ -241,14 +242,14 @@ fn paintDialog(self: *App, p: App.Painter, job: *App.CopyJob) void {
     const keep_example: []const u16 = blk: {
         const i = job.first_conflict;
         var cand: [256]u16 = undefined;
-        const c = core.copyname.candidate(&cand, job.names[i], job.flags[i].dir, .numbered, 2) orelse break :blk L("自动改名");
+        const c = core.copyname.candidate(&cand, job.names[i], job.flags[i].dir, .numbered, 2) orelse break :blk i18n.T("自动改名");
         break :blk fmt(&kb, "新的改名为“{f}”", .{W(c)});
     };
     const options = [4][2][]const u16{
-        .{ L("替换目标中的文件"), if (job.conflict_dirs > 0) L("同名文件夹合并，里面的同名文件被替换") else L("用要放进去的文件替换已有的") },
-        .{ L("跳过这些文件"), if (job.conflict_dirs > 0) L("同名文件夹合并，里面已有的同名文件不动") else L("同名的不动，只放其余的") },
-        .{ L("保留两者"), keep_example },
-        .{ L("让我决定每个文件"), L("逐个比较修改日期和大小，勾选要保留的") },
+        .{ i18n.T("替换目标中的文件"), if (job.conflict_dirs > 0) i18n.T("同名文件夹合并，里面的同名文件被替换") else i18n.T("用要放进去的文件替换已有的") },
+        .{ i18n.T("跳过这些文件"), if (job.conflict_dirs > 0) i18n.T("同名文件夹合并，里面已有的同名文件不动") else i18n.T("同名的不动，只放其余的") },
+        .{ i18n.T("保留两者"), keep_example },
+        .{ i18n.T("让我决定每个文件"), i18n.T("逐个比较修改日期和大小，勾选要保留的") },
     };
     for (options[0..nOpts(job)], 0..) |o, k| {
         const i: u8 = @intCast(k);
@@ -267,7 +268,7 @@ fn paintDialog(self: *App, p: App.Painter, job: *App.CopyJob) void {
     const chot = hover == ci;
     p.fillRound(c, 4, if (chot) pal.hover else pal.field);
     p.strokeRound(App.insetRect(c, 0.5), 4, if (self.xfer.focus == ci) pal.accent else pal.field_border, 1);
-    p.text(L("取消"), self.gfx.hint, c, pal.text);
+    p.text(i18n.T("取消"), self.gfx.hint, c, pal.text);
 }
 
 // ---------------------------------------------------------------- 进度面板
@@ -361,12 +362,12 @@ fn paintProgress(self: *App, p: App.Painter) void {
 
         const paused = job.pause.load(.monotonic) != 0;
         const canceling = job.cancel.load(.monotonic) != 0;
-        const verb: []const u8 = if (job.move) "移动" else "复制";
+        const verb: []const u8 = if (job.move) i18n.t("移动") else i18n.t("复制");
         var tb: [200]u16 = undefined;
         const title = if (canceling)
             fmt(&tb, "正在取消{s}…", .{verb})
         else
-            fmt(&tb, "{s}{s} {d} 个项目到“{f}”", .{ if (paused) "已暂停：" else "正在", verb, job.names.len, W(history.label(job.dst_dir)) });
+            fmt(&tb, "{s}{s} {d} 个项目到“{f}”", .{ if (paused) i18n.t("已暂停：") else i18n.t("正在"), verb, job.names.len, W(history.label(job.dst_dir)) });
         p.text(title, self.gfx.text, .{ .left = card.left + 14, .top = card.top + 10, .right = cardButton(card, .pause).left - 6, .bottom = card.top + 30 }, pal.text);
 
         const hx = self.mouse_x;
@@ -376,8 +377,8 @@ fn paintProgress(self: *App, p: App.Painter) void {
             const hot = hx >= r.left and hx < r.right and hy >= r.top and hy < r.bottom;
             if (hot) p.fillRound(r, 4, pal.hover);
             const label = switch (b) {
-                .cancel => L("取消"),
-                .pause => if (paused) L("继续") else L("暂停"),
+                .cancel => i18n.T("取消"),
+                .pause => if (paused) i18n.T("继续") else i18n.T("暂停"),
                 .more => if (job.expanded) L("▴") else L("▾"),
             };
             p.text(label, self.gfx.hint, r, if (canceling) pal.text3 else pal.accent);
@@ -409,7 +410,7 @@ fn paintProgress(self: *App, p: App.Painter) void {
             appendW(&line, L(" / "));
             appendW(&line, core.format.sizeHuman(&hb, total));
         } else if (!job.move) {
-            appendW(&line, L(" · 正在计算总量"));
+            appendW(&line, i18n.T(" · 正在计算总量"));
         }
         const files = job.stats.files.load(.monotonic) + job.stats.links.load(.monotonic);
         var nb: [64]u16 = undefined;
@@ -422,7 +423,7 @@ fn paintProgress(self: *App, p: App.Painter) void {
         if (!paused and !canceling and job.speed > 1) {
             var sb2: [120]u16 = undefined;
             var s2: std.ArrayList(u16) = .initBuffer(&sb2);
-            appendW(&s2, L("速度 "));
+            appendW(&s2, i18n.T("速度 "));
             appendW(&s2, core.format.sizeHuman(&hb, @intFromFloat(job.speed)));
             appendW(&s2, L("/s"));
             if (counted and total > done) {
@@ -443,7 +444,7 @@ fn paintCurve(self: *App, p: App.Painter, job: *const App.CopyJob, r: d2d.RectF,
     const pal = self.pal;
     p.fillRound(r, 4, pal.content);
     if (!known) {
-        p.text(L("统计完总量后显示速度曲线"), self.gfx.hint, r, pal.text3);
+        p.text(i18n.T("统计完总量后显示速度曲线"), self.gfx.hint, r, pal.text3);
         return;
     }
     const upto: usize = @min(100, done * 100 / total + 1);
@@ -502,7 +503,7 @@ fn W(s: []const u16) W16 {
 
 fn fmt(buf: []u16, comptime f: []const u8, args: anytype) []u16 {
     var tmp: [1024]u8 = undefined;
-    const s = std.fmt.bufPrint(&tmp, f, args) catch tmp[0..0];
+    const s = i18n.bufPrint(&tmp, f, args) catch tmp[0..0];
     const n = std.unicode.utf8ToUtf16Le(buf, s) catch 0;
     return buf[0..n];
 }

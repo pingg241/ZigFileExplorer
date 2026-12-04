@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const search = @import("../platform/win/search.zig");
@@ -391,12 +392,12 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
 }
 
 fn placeholder(self: *const App, buf: *[300]u16) []const u16 {
-    const pre = L("搜索“");
-    const post = L("”");
+    const pre = i18n.T("搜索“");
+    const post = i18n.T("”");
     var it = core.path.crumbs(self.path.items);
     var last: []const u16 = &.{};
     while (it.next()) |c| last = self.path.items[c.label_start..c.label_end];
-    if (last.len == 0 or last.len > 200) return L("搜索");
+    if (last.len == 0 or last.len > 200) return i18n.T("搜索");
     var n: usize = 0;
     for ([_][]const u16{ pre, last, post }) |part| {
         @memcpy(buf[n..][0..part.len], part);
@@ -410,18 +411,18 @@ pub fn statusText(self: *const App, w: *std.Io.Writer) void {
     const s = &self.search;
     if (s.indexed) {
         if (s.running) {
-            w.print("正在搜索… 已找到 {d} 个项目（索引）", .{self.list.rows()}) catch {};
+            i18n.print(w, "正在搜索… 已找到 {d} 个项目（索引）", .{self.list.rows()}) catch {};
         } else {
-            w.print("找到 {d} 个项目（索引，用时 {d:.0} ms）", .{ self.list.rows(), @as(f64, @floatFromInt(s.elapsed_ns)) / std.time.ns_per_ms }) catch {};
+            i18n.print(w, "找到 {d} 个项目（索引，用时 {d:.0} ms）", .{ self.list.rows(), @as(f64, @floatFromInt(s.elapsed_ns)) / std.time.ns_per_ms }) catch {};
         }
         return;
     }
     if (s.running) {
-        w.print("正在搜索… 已找到 {d} 个项目（已查看 {d} 个文件夹）", .{ self.list.rows(), s.dirs }) catch {};
+        i18n.print(w, "正在搜索… 已找到 {d} 个项目（已查看 {d} 个文件夹）", .{ self.list.rows(), s.dirs }) catch {};
     } else {
-        w.print("找到 {d} 个项目（查看了 {d} 个文件夹，用时 {d:.0} ms）", .{ self.list.rows(), s.dirs, @as(f64, @floatFromInt(s.elapsed_ns)) / std.time.ns_per_ms }) catch {};
+        i18n.print(w, "找到 {d} 个项目（查看了 {d} 个文件夹，用时 {d:.0} ms）", .{ self.list.rows(), s.dirs, @as(f64, @floatFromInt(s.elapsed_ns)) / std.time.ns_per_ms }) catch {};
     }
-    if (s.denied > 0) w.print("   {d} 个文件夹无权访问", .{s.denied}) catch {};
+    if (s.denied > 0) i18n.print(w, "   {d} 个文件夹无权访问", .{s.denied}) catch {};
 }
 
 fn qpc() i64 {

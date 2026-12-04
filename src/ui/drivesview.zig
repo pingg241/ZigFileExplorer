@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const volinfo = @import("../platform/win/volinfo.zig");
 const d2d = @import("../platform/win/d2d.zig");
@@ -157,8 +158,8 @@ pub fn infoOf(name: []const u16) ?*const volinfo.Info {
 /// 详细信息视图的列名。
 pub fn columnLabel(k: @import("columns.zig").Kind) ?[]const u16 {
     return switch (k) {
-        .modified => L("可用空间"),
-        .size => L("总大小"),
+        .modified => i18n.T("可用空间"),
+        .size => i18n.T("总大小"),
         else => null,
     };
 }

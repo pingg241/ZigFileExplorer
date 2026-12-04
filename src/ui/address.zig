@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const folderscan = @import("folderscan.zig");
@@ -41,7 +42,38 @@ const overflow_w: f32 = 26;
 const inset: f32 = 3;
 /// 最前面当前位置的小图标（Windows 11 资源管理器地址栏左端那个）占的宽度
 const lead_w: f32 = 26;
-const computer = L("此电脑");
+fn computer() []const u16 {
+    return i18n.T("此电脑");
+}
+
+/// 虚拟位置的内部名字（路径的第一段，中文）。英文界面显示英文名，地址栏里输入英文名也认。
+const virtual_roots = [_][]const u8{ "此电脑", "回收站", "最近使用的文件", "主文件夹", "库", "图库", "网络" };
+
+/// 第一段是虚拟位置的话换成 `to_english` 那边的名字，写进 `buf`；不是就原样返回 `p`。
+fn swapRoot(buf: []u16, p: []const u16, to_english: bool) []const u16 {
+    const end = std.mem.indexOfScalar(u16, p, '\\') orelse p.len;
+    const head = p[0..end];
+    inline for (virtual_roots) |zh| {
+        const zh16 = comptime L(zh);
+        const en16 = comptime L(i18n.en(zh));
+        const from: []const u16 = if (to_english) zh16 else en16;
+        const to: []const u16 = if (to_english) en16 else zh16;
+        if (App.eqlIgnoreCase(head, from)) {
+            const rest = p[end..];
+            if (to.len + rest.len > buf.len) return p;
+            @memcpy(buf[0..to.len], to);
+            @memcpy(buf[to.len..][0..rest.len], rest);
+            return buf[0 .. to.len + rest.len];
+        }
+    }
+    return p;
+}
+
+/// 地址栏（编辑时、读屏取值）显示的路径。
+pub fn displayPath(buf: []u16, p: []const u16) []const u16 {
+    if (p.len == 0) return computer();
+    return if (i18n.english) swapRoot(buf, p, true) else p;
+}
 /// Segoe Fluent Icons / MDL2 Assets 的 ChevronRight（E76C）。
 const glyph_chevron_right: u16 = 0xE76C;
 
@@ -52,11 +84,11 @@ pub fn rebuild(self: *App) void {
     self.crumbs.clearRetainingCapacity();
     const dw = self.gfx.dw;
     const f = self.gfx.address;
-    self.crumbs.append(self.gpa, .{ .label_start = 0, .label_end = 0, .prefix_end = 0, .w = dw.measure(computer, f) }) catch return;
+    self.crumbs.append(self.gpa, .{ .label_start = 0, .label_end = 0, .prefix_end = 0, .w = dw.measure(computer(), f) }) catch return;
     if (self.flatView()) {
         // 回收站 / 最近使用的文件：此电脑 › 回收站（点它就是它自己）
         const n = self.path.items.len;
-        self.crumbs.append(self.gpa, .{ .label_start = 0, .label_end = @intCast(n), .prefix_end = @intCast(n), .w = dw.measure(self.path.items, f) }) catch return;
+        self.crumbs.append(self.gpa, .{ .label_start = 0, .label_end = @intCast(n), .prefix_end = @intCast(n), .w = dw.measure(i18n.tr16(self.path.items), f) }) catch return;
         return;
     }
     if (devview.active(self)) {
@@ -76,16 +108,22 @@ pub fn rebuild(self: *App) void {
             .label_start = @intCast(c.label_start),
             .label_end = @intCast(c.label_end),
             .prefix_end = @intCast(c.prefix_end),
-            .w = dw.measure(if (wsl.isRoot(self.path.items[0..c.prefix_end])) wsl.label else self.path.items[c.label_start..c.label_end], f),
+            .w = dw.measure(if (wsl.isRoot(self.path.items[0..c.prefix_end])) wsl.label else crumbText(self.path.items, c.label_start, c.label_end), f),
         }) catch return;
     }
 }
 
 fn label(self: *const App, i: usize) []const u16 {
     const c = self.crumbs.items[i];
-    if (c.prefix_end == 0) return computer;
+    if (c.prefix_end == 0) return computer();
     if (wsl.isRoot(self.path.items[0..c.prefix_end])) return wsl.label;
-    return self.path.items[c.label_start..c.label_end];
+    return crumbText(self.path.items, c.label_start, c.label_end);
+}
+
+/// 一段的文字；第一段是虚拟位置（回收站、库……）的话英文界面显示英文名。
+fn crumbText(p: []const u16, start: usize, end: usize) []const u16 {
+    const t = p[start..end];
+    return if (start == 0) i18n.tr16(t) else t;
 }
 
 /// 从第几段开始显示（前面的收进“«”）。
@@ -356,7 +394,7 @@ fn showChild(self: *App, i: usize, dir: []const u16, list: *const entries.List) 
         const name = list.name(idx);
         if (name.len + 1 >= zbuf.len) continue;
         if (shown == max_items) {
-            _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_GRAYED, 0, L("……（更多请在地址栏输入）"));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_GRAYED, 0, i18n.T("……（更多请在地址栏输入）"));
             break;
         }
         @memcpy(zbuf[0..name.len], name);
@@ -365,7 +403,7 @@ fn showChild(self: *App, i: usize, dir: []const u16, list: *const entries.List) 
         _ = win32.AppendMenuW(menu, win32.MF_STRING | checked, idx + 1, zbuf[0..name.len :0]);
         shown += 1;
     }
-    if (shown == 0) _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_GRAYED, 0, L("（没有子文件夹）"));
+    if (shown == 0) _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_GRAYED, 0, i18n.T("（没有子文件夹）"));
 
     var it = boxes(self, firstVisible(self));
     var at: d2d.RectF = self.addressRect();
@@ -402,7 +440,8 @@ pub fn beginEdit(self: *App) void {
         return;
     }
     const a = self.addressRect();
-    const text: []const u16 = if (self.path.items.len == 0) computer else self.path.items;
+    var db: [core.path.max_len]u16 = undefined;
+    const text = displayPath(&db, self.path.items);
     const edit = self.createEdit(text, .{ .left = a.left + 8, .top = a.top + 7, .right = a.right - 6, .bottom = a.bottom - 6 }, core.path.max_len, false) orelse return;
     self.edit_kind = .address;
     _ = win32.SHAutoComplete(edit, win32.SHACF_FILESYSTEM);
@@ -418,7 +457,14 @@ pub fn commit(self: *App, raw: []u16) void {
     while (s.len > 0 and (s[s.len - 1] == ' ' or s[s.len - 1] == '\t')) s = s[0 .. s.len - 1];
     if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') s = s[1 .. s.len - 1];
     if (s.len == 0 or s.len > core.path.max_len) return;
-    if (std.mem.eql(u16, s, computer)) return self.navigate(&.{}, .push) catch |e| self.report(e);
+    // 英文名字（This PC、Recycle Bin……）换成内部名字
+    var rb: [core.path.max_len]u16 = undefined;
+    const swapped = swapRoot(&rb, s, false);
+    if (swapped.ptr != s.ptr and swapped.len <= raw.len) {
+        @memcpy(raw[0..swapped.len], swapped);
+        s = raw[0..swapped.len];
+    }
+    if (App.eqlIgnoreCase(s, L("此电脑"))) return self.navigate(&.{}, .push) catch |e| self.report(e);
     if (binview.isBinPath(s)) return self.navigate(binview.path, .push) catch |e| self.report(e);
     if (recentview.isRecentPath(s)) return self.navigate(recentview.path, .push) catch |e| self.report(e);
     if (recentview.isHomePath(s)) return self.navigate(recentview.home_path, .push) catch |e| self.report(e);

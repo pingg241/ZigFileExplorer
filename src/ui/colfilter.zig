@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const App = @import("App.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const win32 = @import("../platform/win/win32.zig");
@@ -94,7 +95,7 @@ pub const State = struct {
     pub fn names(s: *const State, buf: []u8) []const u8 {
         var w: std.Io.Writer = .fixed(buf);
         for (s.filters.items, 0..) |f, i| {
-            if (i > 0) w.writeAll("、") catch break;
+            if (i > 0) w.writeAll(i18n.t("、")) catch break;
             w.writeAll(f.key.label()) catch break;
         }
         return w.buffered();
@@ -231,11 +232,11 @@ pub fn showMenu(self: *App, col: u8, pt: win32.POINT) void {
     }
     if (mine != null or self.col_filter.filters.items.len > 1) {
         if (items > 0) _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-        if (mine != null) _ = win32.AppendMenuW(menu, win32.MF_STRING, 0xFFFE, L("清除这一列的筛选"));
-        if (self.col_filter.filters.items.len > 1 or mine == null) _ = win32.AppendMenuW(menu, win32.MF_STRING, 0xFFFF, L("清除全部筛选"));
+        if (mine != null) _ = win32.AppendMenuW(menu, win32.MF_STRING, 0xFFFE, i18n.T("清除这一列的筛选"));
+        if (self.col_filter.filters.items.len > 1 or mine == null) _ = win32.AppendMenuW(menu, win32.MF_STRING, 0xFFFF, i18n.T("清除全部筛选"));
     } else if (self.col_filter.active()) {
         if (items > 0) _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, 0xFFFF, L("清除全部筛选"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, 0xFFFF, i18n.T("清除全部筛选"));
     }
     if (items == 0 and !self.col_filter.active()) return;
     const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);

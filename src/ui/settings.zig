@@ -313,6 +313,33 @@ pub fn writeSystemAccent(on: bool) void {
     _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, zfe_key, L("SystemAccent"), win32.REG_DWORD, &v, @sizeOf(u32));
 }
 
+// ---------------------------------------------------------------- 界面语言
+
+/// HKCU\Software\zfe 的 Language（DWORD）：0 跟随系统（默认），1 中文，2 英文。
+pub const Language = enum(u32) { system = 0, chinese = 1, english = 2 };
+
+pub fn readLanguage() Language {
+    const v = win32.readUserDword(zfe_key, L("Language")) orelse return .system;
+    return std.enums.fromInt(Language, v) orelse .system;
+}
+
+pub fn writeLanguage(l: Language) void {
+    const v: u32 = @backingInt(l);
+    _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, zfe_key, L("Language"), win32.REG_DWORD, &v, @sizeOf(u32));
+}
+
+extern "kernel32" fn GetUserDefaultUILanguage() callconv(.winapi) u16;
+
+/// 这个设置下用不用英文界面。跟随系统：Windows 的界面语言是中文（任何一种）就用中文，否则英文。
+pub fn englishFor(l: Language) bool {
+    return switch (l) {
+        .chinese => false,
+        .english => true,
+        // LANGID 低 10 位是主语言，LANG_CHINESE = 0x04（简体、繁体都是）
+        .system => (GetUserDefaultUILanguage() & 0x3FF) != 0x04,
+    };
+}
+
 // ---------------------------------------------------------------- 文件夹大小
 
 /// “大小”列显示文件夹大小（默认开）。

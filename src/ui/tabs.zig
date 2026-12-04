@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const d2d = @import("../platform/win/d2d.zig");
 const win32 = @import("../platform/win/win32.zig");
 const App = @import("App.zig");
@@ -102,13 +103,18 @@ pub const Tabs = struct {
 
 /// 标签页的标题：文件夹名（根目录显示 “C:”，UNC 显示 “\\server\share”）。
 fn titleOf(path: []const u16) []const u16 {
-    if (path.len == 0) return L("此电脑");
+    if (path.len == 0) return i18n.T("此电脑");
     if (@import("devview.zig").isDevPath(path)) return path[std.mem.lastIndexOfScalar(u16, path, '\\').? + 1 ..];
     if (@import("../platform/win/wsl.zig").isRoot(path)) return @import("../platform/win/wsl.zig").label;
     var it = core.path.crumbs(path);
     var last: []const u16 = path;
-    while (it.next()) |c| last = path[c.label_start..c.label_end];
-    return last;
+    var first = true;
+    while (it.next()) |c| {
+        last = path[c.label_start..c.label_end];
+        first = c.label_start == 0;
+    }
+    // 只有一段的是虚拟位置（回收站、库……）：英文界面显示英文名
+    return if (first) i18n.tr16(last) else last;
 }
 
 pub fn pathOf(self: *const App, i: usize) []const u16 {
@@ -255,15 +261,15 @@ pub fn contextMenu(self: *App, i: usize, pt: win32.POINT) void {
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
     const gray: u32 = 0x1; // MF_GRAYED
-    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_new, L("新建标签页\tCtrl+T"));
-    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_duplicate, L("复制标签页"));
-    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_window, L("在新窗口中打开"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_new, i18n.T("新建标签页\tCtrl+T"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_duplicate, i18n.T("复制标签页"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_window, i18n.T("在新窗口中打开"));
     _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_close, L("关闭标签页\tCtrl+W"));
-    _ = win32.AppendMenuW(menu, win32.MF_STRING | (if (count(self) > 1) 0 else gray), cmd_close_others, L("关闭其他标签页"));
-    _ = win32.AppendMenuW(menu, win32.MF_STRING | (if (i + 1 < count(self)) 0 else gray), cmd_close_right, L("关闭右侧的标签页"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_close, i18n.T("关闭标签页\tCtrl+W"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING | (if (count(self) > 1) 0 else gray), cmd_close_others, i18n.T("关闭其他标签页"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING | (if (i + 1 < count(self)) 0 else gray), cmd_close_right, i18n.T("关闭右侧的标签页"));
     _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-    _ = win32.AppendMenuW(menu, win32.MF_STRING | (if (self.tabs.closed.items.len > 0) 0 else gray), cmd_reopen, L("重新打开关闭的标签页\tCtrl+Shift+T"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING | (if (self.tabs.closed.items.len > 0) 0 else gray), cmd_reopen, i18n.T("重新打开关闭的标签页\tCtrl+Shift+T"));
     const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
     switch (cmd) {
         cmd_new => openCurrent(self),

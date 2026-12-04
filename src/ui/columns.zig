@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const App = @import("App.zig");
 
@@ -110,19 +111,19 @@ pub fn defaultWidth(k: Kind) f32 {
 
 pub fn label(k: Kind, recycle: bool) []const u16 {
     return switch (k) {
-        .modified => if (recycle) L("删除日期") else L("修改日期"),
-        .type => L("类型"),
-        .size => L("大小"),
-        .created => L("创建日期"),
-        .accessed => L("访问日期"),
-        .attributes => L("属性"),
-        .status => L("状态"),
-        .dimensions => L("尺寸"),
-        .duration => L("时长"),
-        .authors => L("作者"),
-        .title => L("标题"),
-        .tags => L("标记"),
-        .rating => L("分级"),
+        .modified => if (recycle) i18n.T("删除日期") else i18n.T("修改日期"),
+        .type => i18n.T("类型"),
+        .size => i18n.T("大小"),
+        .created => i18n.T("创建日期"),
+        .accessed => i18n.T("访问日期"),
+        .attributes => i18n.T("属性"),
+        .status => i18n.T("状态"),
+        .dimensions => i18n.T("尺寸"),
+        .duration => i18n.T("时长"),
+        .authors => i18n.T("作者"),
+        .title => i18n.T("标题"),
+        .tags => i18n.T("标记"),
+        .rating => i18n.T("分级"),
     };
 }
 
@@ -187,7 +188,7 @@ pub fn save(s: *const Set, skip: ?Kind) void {
 pub fn headerMenu(self: *App, pt: win32.POINT) void {
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
-    _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_CHECKED | win32.MF_GRAYED, 1, L("名称"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_CHECKED | win32.MF_GRAYED, 1, i18n.T("名称"));
     const all = [_]Kind{ .modified, .type, .size, .created, .accessed, .attributes, .status, .dimensions, .duration, .authors, .title, .tags, .rating };
     for (all) |k| {
         if (k == .dimensions) _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
@@ -197,8 +198,8 @@ pub fn headerMenu(self: *App, pt: win32.POINT) void {
         _ = win32.AppendMenuW(menu, win32.MF_STRING | @as(u32, if (self.columns.has(k)) win32.MF_CHECKED else 0), 100 + @as(usize, @backingInt(k)), &z);
     }
     _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-    _ = win32.AppendMenuW(menu, win32.MF_STRING, 3, L("将所有列调整为合适的大小"));
-    _ = win32.AppendMenuW(menu, win32.MF_STRING, 2, L("恢复默认的列"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING, 3, i18n.T("将所有列调整为合适的大小"));
+    _ = win32.AppendMenuW(menu, win32.MF_STRING, 2, i18n.T("恢复默认的列"));
     const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
     if (cmd == 2) {
         self.columns = .default;

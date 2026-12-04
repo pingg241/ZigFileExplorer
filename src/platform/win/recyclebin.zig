@@ -18,6 +18,7 @@
 const std = @import("std");
 const windows = std.os.windows;
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("win32.zig");
 const nt = @import("nt.zig");
 const dirscan = @import("dirscan.zig");
@@ -426,21 +427,21 @@ pub const Eligibility = union(enum) {
 /// 这个盘能不能自己删到回收站。
 pub fn eligibility(letter: u16) Eligibility {
     const root = [4:0]u16{ letter, ':', '\\', 0 };
-    if (win32.GetDriveTypeW(&root) != win32.DRIVE_FIXED) return .{ .no = "不是本地固定盘" };
+    if (win32.GetDriveTypeW(&root) != win32.DRIVE_FIXED) return .{ .no = i18n.t("不是本地固定盘") };
     var fs: [16]u16 = undefined;
-    if (!win32.GetVolumeInformationW(&root, null, 0, null, null, null, &fs, fs.len).toBool()) return .{ .no = "读不到卷信息" };
-    if (!std.mem.eql(u16, std.mem.sliceTo(&fs, 0), std.unicode.utf8ToUtf16LeStringLiteral("NTFS"))) return .{ .no = "不是 NTFS" };
+    if (!win32.GetVolumeInformationW(&root, null, 0, null, null, null, &fs, fs.len).toBool()) return .{ .no = i18n.t("读不到卷信息") };
+    if (!std.mem.eql(u16, std.mem.sliceTo(&fs, 0), std.unicode.utf8ToUtf16LeStringLiteral("NTFS"))) return .{ .no = i18n.t("不是 NTFS") };
     const pol = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer");
     for ([_]win32.HKEY{ win32.HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE }) |hk| {
-        if (readDword(hk, pol, std.unicode.utf8ToUtf16LeStringLiteral("NoRecycleFiles"))) |v| if (v != 0) return .{ .no = "组策略：不使用回收站" };
-        if (readDword(hk, pol, std.unicode.utf8ToUtf16LeStringLiteral("RecycleBinSize")) != null) return .{ .no = "组策略限制了回收站大小" };
+        if (readDword(hk, pol, std.unicode.utf8ToUtf16LeStringLiteral("NoRecycleFiles"))) |v| if (v != 0) return .{ .no = i18n.t("组策略：不使用回收站") };
+        if (readDword(hk, pol, std.unicode.utf8ToUtf16LeStringLiteral("RecycleBinSize")) != null) return .{ .no = i18n.t("组策略限制了回收站大小") };
     }
     // \\?\Volume{GUID}\ → {GUID}
     var vol: [64]u16 = undefined;
-    if (!GetVolumeNameForVolumeMountPointW(&root, &vol, vol.len).toBool()) return .{ .no = "取不到卷 GUID" };
+    if (!GetVolumeNameForVolumeMountPointW(&root, &vol, vol.len).toBool()) return .{ .no = i18n.t("取不到卷 GUID") };
     const v = std.mem.sliceTo(&vol, 0);
-    const open = std.mem.indexOfScalar(u16, v, '{') orelse return .{ .no = "取不到卷 GUID" };
-    const close = std.mem.indexOfScalarPos(u16, v, open, '}') orelse return .{ .no = "取不到卷 GUID" };
+    const open = std.mem.indexOfScalar(u16, v, '{') orelse return .{ .no = i18n.t("取不到卷 GUID") };
+    const close = std.mem.indexOfScalarPos(u16, v, open, '}') orelse return .{ .no = i18n.t("取不到卷 GUID") };
     const prefix = std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\");
     var key: [prefix.len + 40:0]u16 = undefined;
     const guid = v[open .. close + 1];
@@ -448,8 +449,8 @@ pub fn eligibility(letter: u16) Eligibility {
     @memcpy(key[prefix.len..][0..guid.len], guid);
     key[prefix.len + guid.len] = 0;
     const k = key[0 .. prefix.len + guid.len :0];
-    if (readDword(win32.HKEY_CURRENT_USER, k, std.unicode.utf8ToUtf16LeStringLiteral("NukeOnDelete"))) |n| if (n != 0) return .{ .no = "设置了删除时不放入回收站" };
-    const mb = readDword(win32.HKEY_CURRENT_USER, k, std.unicode.utf8ToUtf16LeStringLiteral("MaxCapacity")) orelse return .{ .no = "注册表里没有这个卷的回收站容量" };
+    if (readDword(win32.HKEY_CURRENT_USER, k, std.unicode.utf8ToUtf16LeStringLiteral("NukeOnDelete"))) |n| if (n != 0) return .{ .no = i18n.t("设置了删除时不放入回收站") };
+    const mb = readDword(win32.HKEY_CURRENT_USER, k, std.unicode.utf8ToUtf16LeStringLiteral("MaxCapacity")) orelse return .{ .no = i18n.t("注册表里没有这个卷的回收站容量") };
     return .{ .ok = @as(u64, mb) << 20 };
 }
 
@@ -538,12 +539,12 @@ fn moveToBinImpl(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
             }
         }.f;
         if (p.len < 4 or p[1] != ':' or p[2] != '\\' or sid == null) {
-            try giveUp(&res, fallback, gpa, pi, "不是本地盘上的路径");
+            try giveUp(&res, fallback, gpa, pi, i18n.t("不是本地盘上的路径"));
             continue;
         }
         const up = if (p[0] >= 'a' and p[0] <= 'z') p[0] - 32 else p[0];
         if (up < 'A' or up > 'Z') {
-            try giveUp(&res, fallback, gpa, pi, "不是本地盘上的路径");
+            try giveUp(&res, fallback, gpa, pi, i18n.t("不是本地盘上的路径"));
             continue;
         }
         const v = &vols[up - 'A'];
@@ -559,13 +560,13 @@ fn moveToBinImpl(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
                     @memcpy(v.bin[1 + mid.len ..], sid.?);
                     var nb: [600]u16 = undefined;
                     const ntp = core.path.toNt(&nb, v.bin) catch {
-                        v.reason = "回收站路径太长";
+                        v.reason = i18n.t("回收站路径太长");
                         break :ok;
                     };
                     v.dir = switch (nt.open(null, ntp, .{ .SPECIFIC = .{ .FILE_DIRECTORY = .{ .LIST = true, .TRAVERSE = true, .ADD_FILE = true, .ADD_SUBDIRECTORY = true } } }, .OPEN, .{ .dir = true }, .{})) {
                         .ok => |h| h,
                         .err => {
-                            v.reason = "这个盘上还没有回收站文件夹";
+                            v.reason = i18n.t("这个盘上还没有回收站文件夹");
                             break :ok;
                         },
                     };
@@ -590,33 +591,33 @@ fn moveToBinImpl(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
 
         var nb: [core.path.max_len + 8]u16 = undefined;
         const ntp = core.path.toNt(&nb, p) catch {
-            try giveUp(&res, fallback, gpa, pi, "路径太长");
+            try giveUp(&res, fallback, gpa, pi, i18n.t("路径太长"));
             continue;
         };
         const h = switch (nt.open(null, ntp, .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true } }, .SPECIFIC = .{ .FILE = .{ .READ_ATTRIBUTES = true } } }, .OPEN, .{ .no_follow = true }, .{})) {
             .ok => |h| h,
             .err => {
-                try giveUp(&res, fallback, gpa, pi, "打不开（可能被占用或没有权限）");
+                try giveUp(&res, fallback, gpa, pi, i18n.t("打不开（可能被占用或没有权限）"));
                 continue;
             },
         };
         defer nt.close(h);
         const tag = nt.attributeTag(h) orelse {
-            try giveUp(&res, fallback, gpa, pi, "读不到属性");
+            try giveUp(&res, fallback, gpa, pi, i18n.t("读不到属性"));
             continue;
         };
         const identity = Identity.fromHandle(h);
         if (checked) |c| {
             const want = c.expected[pi];
             if (identity == null or identity.?.volume != want.volume or !std.mem.eql(u8, &identity.?.file, &want.file)) {
-                try giveUp(&res, fallback, gpa, pi, "文件身份已改变或无法核对");
+                try giveUp(&res, fallback, gpa, pi, i18n.t("文件身份已改变或无法核对"));
                 continue;
             }
         }
         const attrs: windows.FILE.ATTRIBUTE = @bitCast(tag.FileAttributes);
         const size: u64 = if (attrs.DIRECTORY and !attrs.REPARSE_POINT) treeSize(gpa, ntp, buf) else fileSize(h);
         if (size > v.free) {
-            try giveUp(&res, fallback, gpa, pi, "超过回收站的最大容量");
+            try giveUp(&res, fallback, gpa, pi, i18n.t("超过回收站的最大容量"));
             continue;
         }
 
@@ -632,7 +633,7 @@ fn moveToBinImpl(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
         const base = p[(std.mem.lastIndexOfScalar(u16, p, '\\') orelse 0) + 1 ..];
         const ext = if (std.mem.lastIndexOfScalar(u16, base, '.')) |d| (if (d > 0) base[d..] else base[0..0]) else base[0..0];
         if (ext.len > 200) {
-            try giveUp(&res, fallback, gpa, pi, "扩展名太长");
+            try giveUp(&res, fallback, gpa, pi, i18n.t("扩展名太长"));
             continue;
         }
         var name: [8 + 200]u16 = undefined;
@@ -666,7 +667,7 @@ fn moveToBinImpl(gpa: Allocator, paths: []const [:0]const u16, out: *std.ArrayLi
             if (rc != .OBJECT_NAME_COLLISION) break;
         }
         if (!done) {
-            try giveUp(&res, fallback, gpa, pi, "改名进回收站失败（可能被占用）");
+            try giveUp(&res, fallback, gpa, pi, i18n.t("改名进回收站失败（可能被占用）"));
             item_alloc.free(original);
             item_alloc.free(r_path);
             continue;

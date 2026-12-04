@@ -11,6 +11,7 @@
 //! 键盘：↑↓ 移动，空格 / 回车 勾选或选中，Esc 关闭；鼠标点一行就改那一行。
 
 const std = @import("std");
+const i18n = @import("core").i18n;
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
@@ -39,38 +40,38 @@ pub const Row = union(enum) {
 pub const rows = blk: {
     @setEvalBranchQuota(100_000);
     break :blk [_]Row{
-        .{ .section = L("%s") },
-        .{ .header = L("打开 zfe 时打开") },
-        .{ .radio = .{ .label = L("主文件夹"), .group = .launch, .value = @backingInt(settings.LaunchTo.home) } },
-        .{ .radio = .{ .label = L("此电脑"), .group = .launch, .value = @backingInt(settings.LaunchTo.this_pc) } },
-        .{ .radio = .{ .label = L("下载"), .group = .launch, .value = @backingInt(settings.LaunchTo.downloads) } },
-        .{ .header = L("浏览文件夹") },
-        .{ .radio = .{ .label = L("在同一窗口中打开每个文件夹"), .group = .browse, .value = 0 } },
-        .{ .radio = .{ .label = L("在不同窗口中打开不同的文件夹"), .group = .browse, .value = 1 } },
-        .{ .header = L("按如下方式单击项目") },
-        .{ .radio = .{ .label = L("通过单击打开项目（指向时加下划线）"), .group = .click, .value = 1 } },
-        .{ .radio = .{ .label = L("通过双击打开项目（单击时选定）"), .group = .click, .value = 0 } },
-        .{ .header = L("隐私") },
-        .{ .check = .{ .label = L("显示最近使用的文件"), .which = .show_recent } },
-        .{ .check = .{ .label = L("显示常用文件夹"), .which = .show_frequent } },
-        .{ .section = L("%s") },
-        .{ .check = .{ .label = L("始终显示图标，从不显示缩略图"), .which = .icons_only } },
-        .{ .check = .{ .label = L("在标题栏中显示完整路径"), .which = .full_path } },
-        .{ .check = .{ .label = L("显示状态栏"), .which = .status_bar } },
-        .{ .check = .{ .label = L("鼠标指向文件夹和桌面项时显示提示信息"), .which = .info_tip } },
-        .{ .check = .{ .label = L("在预览窗格中显示预览处理程序"), .which = .preview_handlers } },
-        .{ .check = .{ .label = L("使用复选框以选择项"), .which = .check_boxes } },
-        .{ .check = .{ .label = L("用彩色显示加密或压缩的 NTFS 文件"), .which = .comp_color } },
-        .{ .check = .{ .label = L("隐藏空的驱动器"), .which = .hide_empty_drives } },
-        .{ .check = .{ .label = L("显示文件扩展名"), .which = .ext } },
-        .{ .check = .{ .label = L("显示隐藏的文件、文件夹和驱动器"), .which = .hidden } },
-        .{ .check = .{ .label = L("显示受保护的操作系统文件"), .which = .protected } },
-        .{ .check = .{ .label = L("删除到回收站前先确认"), .which = .confirm_delete } },
-        .{ .section = L("%s") },
-        .{ .check = .{ .label = L("显示所有文件夹"), .which = .nav_all } },
-        .{ .check = .{ .label = L("展开到打开的文件夹"), .which = .nav_expand } },
-        .{ .section = L("%s") },
-        .{ .folder_sizes = L("“大小”列显示文件夹大小") },
+        .{ .section = L("常规") },
+        .{ .header = i18n.T("打开 zfe 时打开") },
+        .{ .radio = .{ .label = i18n.T("主文件夹"), .group = .launch, .value = @backingInt(settings.LaunchTo.home) } },
+        .{ .radio = .{ .label = i18n.T("此电脑"), .group = .launch, .value = @backingInt(settings.LaunchTo.this_pc) } },
+        .{ .radio = .{ .label = i18n.T("下载"), .group = .launch, .value = @backingInt(settings.LaunchTo.downloads) } },
+        .{ .header = i18n.T("浏览文件夹") },
+        .{ .radio = .{ .label = i18n.T("在同一窗口中打开每个文件夹"), .group = .browse, .value = 0 } },
+        .{ .radio = .{ .label = i18n.T("在不同窗口中打开不同的文件夹"), .group = .browse, .value = 1 } },
+        .{ .header = i18n.T("按如下方式单击项目") },
+        .{ .radio = .{ .label = i18n.T("通过单击打开项目（指向时加下划线）"), .group = .click, .value = 1 } },
+        .{ .radio = .{ .label = i18n.T("通过双击打开项目（单击时选定）"), .group = .click, .value = 0 } },
+        .{ .header = i18n.T("隐私") },
+        .{ .check = .{ .label = i18n.T("显示最近使用的文件"), .which = .show_recent } },
+        .{ .check = .{ .label = i18n.T("显示常用文件夹"), .which = .show_frequent } },
+        .{ .section = L("查看") },
+        .{ .check = .{ .label = i18n.T("始终显示图标，从不显示缩略图"), .which = .icons_only } },
+        .{ .check = .{ .label = i18n.T("在标题栏中显示完整路径"), .which = .full_path } },
+        .{ .check = .{ .label = i18n.T("显示状态栏"), .which = .status_bar } },
+        .{ .check = .{ .label = i18n.T("鼠标指向文件夹和桌面项时显示提示信息"), .which = .info_tip } },
+        .{ .check = .{ .label = i18n.T("在预览窗格中显示预览处理程序"), .which = .preview_handlers } },
+        .{ .check = .{ .label = i18n.T("使用复选框以选择项"), .which = .check_boxes } },
+        .{ .check = .{ .label = i18n.T("用彩色显示加密或压缩的 NTFS 文件"), .which = .comp_color } },
+        .{ .check = .{ .label = i18n.T("隐藏空的驱动器"), .which = .hide_empty_drives } },
+        .{ .check = .{ .label = i18n.T("显示文件扩展名"), .which = .ext } },
+        .{ .check = .{ .label = i18n.T("显示隐藏的文件、文件夹和驱动器"), .which = .hidden } },
+        .{ .check = .{ .label = i18n.T("显示受保护的操作系统文件"), .which = .protected } },
+        .{ .check = .{ .label = i18n.T("删除到回收站前先确认"), .which = .confirm_delete } },
+        .{ .section = L("导航窗格") },
+        .{ .check = .{ .label = i18n.T("显示所有文件夹"), .which = .nav_all } },
+        .{ .check = .{ .label = i18n.T("展开到打开的文件夹"), .which = .nav_expand } },
+        .{ .section = L("其他") },
+        .{ .folder_sizes = i18n.T("“大小”列显示文件夹大小") },
         .restore,
     };
 };
@@ -289,8 +290,8 @@ pub fn paint(self: *App, p: App.Painter) void {
     }
     p.fillRound(r, 8, pal.toolbar);
     p.strokeRound(App.insetRect(r, 0.5), 8, pal.line, 1);
-    p.text(L("文件夹选项"), self.gfx.address, .{ .left = r.left + 20, .top = r.top + 14, .right = r.right - 20, .bottom = r.top + 40 }, pal.text);
-    p.text(L("和资源管理器共用这些设置，改了立即生效"), self.gfx.text, .{ .left = r.left + 20, .top = r.top + 36, .right = r.right - 20, .bottom = r.top + 56 }, pal.text2);
+    p.text(i18n.T("文件夹选项"), self.gfx.address, .{ .left = r.left + 20, .top = r.top + 14, .right = r.right - 20, .bottom = r.top + 40 }, pal.text);
+    p.text(i18n.T("和资源管理器共用这些设置，改了立即生效"), self.gfx.text, .{ .left = r.left + 20, .top = r.top + 36, .right = r.right - 20, .bottom = r.top + 56 }, pal.text2);
 
     const st = &self.folderopts;
     p.rt.pushClip(g.list);
@@ -303,15 +304,15 @@ pub fn paint(self: *App, p: App.Painter) void {
         switch (row) {
             .section => |t| {
                 if (i > 0) p.hline(rr.left, rr.right, y + 8.5, pal.line);
-                p.text(t, self.gfx.address, .{ .left = rr.left, .top = y + 14, .right = rr.right, .bottom = y + h }, pal.text);
+                p.text(i18n.tr16(t), self.gfx.address, .{ .left = rr.left, .top = y + 14, .right = rr.right, .bottom = y + h }, pal.text);
             },
-            .header => |t| p.text(t, self.gfx.text, .{ .left = rr.left + 4, .top = y + 8, .right = rr.right, .bottom = y + h }, pal.text2),
+            .header => |t| p.text(i18n.tr16(t), self.gfx.text, .{ .left = rr.left + 4, .top = y + 8, .right = rr.right, .bottom = y + h }, pal.text2),
             .restore => {
                 const b: d2d.RectF = .{ .left = rr.left + 4, .top = y + 8, .right = rr.left + 4 + 132, .bottom = y + 8 + row_h - 4 };
                 const hot = inside(b, self.mouse_x, self.mouse_y);
                 p.fillRound(b, 4, if (hot) pal.hover else pal.field);
                 p.strokeRound(App.insetRect(b, 0.5), 4, if (i == st.sel) pal.accent else pal.field_border, 1);
-                p.text(L("还原为默认值"), self.gfx.hint, b, pal.text);
+                p.text(i18n.T("还原为默认值"), self.gfx.hint, b, pal.text);
             },
             else => {
                 const hot = inside(rr, self.mouse_x, self.mouse_y) and inside(g.list, self.mouse_x, self.mouse_y);
@@ -325,7 +326,7 @@ pub fn paint(self: *App, p: App.Painter) void {
                     else => unreachable,
                 };
                 if (row == .radio) radio(p, pal, box, on) else App.drawCheck(p, pal, box, on);
-                p.text(label, self.gfx.text, .{ .left = box.right + 12, .top = y, .right = rr.right, .bottom = y + h }, pal.text);
+                p.text(i18n.tr16(label), self.gfx.text, .{ .left = box.right + 12, .top = y, .right = rr.right, .bottom = y + h }, pal.text);
             },
         }
     }
@@ -343,7 +344,7 @@ pub fn paint(self: *App, p: App.Painter) void {
     p.hline(r.left, r.right, g.list.bottom + 0.5, pal.line);
     const hot_c = inside(g.close, self.mouse_x, self.mouse_y);
     p.fillRound(g.close, 4, if (hot_c) pal.sel_hover else pal.accent);
-    p.text(L("完成"), self.gfx.hint, g.close, pal.content);
+    p.text(i18n.T("完成"), self.gfx.hint, g.close, pal.content);
 }
 
 /// 单选钮：圆圈；选中的是强调色实心圈套白点（Win11 的样式）。

@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const recent = @import("../platform/win/recent.zig");
 const App = @import("App.zig");
@@ -176,20 +177,20 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) void {
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
     if (on_selection and self.selected.count() > 0) {
-        _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_DEFAULT, cmd_open, L("打开(&O)"));
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_location, L("打开文件所在的位置(&I)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_DEFAULT, cmd_open, i18n.T("打开(&O)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_location, i18n.T("打开文件所在的位置(&I)"));
         _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
         if (quickSelected(self))
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, L("从快速访问取消固定(&U)"))
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, i18n.T("从快速访问取消固定(&U)"))
         else if (favSelected(self))
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, L("从收藏夹中删除(&F)"))
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, i18n.T("从收藏夹中删除(&F)"))
         else
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, L("从最近使用中删除(&D)"));
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_copy_path, L("复制路径(&A)"));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_forget, i18n.T("从最近使用中删除(&D)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_copy_path, i18n.T("复制路径(&A)"));
         _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_properties, L("属性(&R)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_properties, i18n.T("属性(&R)"));
     } else {
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_refresh, L("刷新(&E)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_refresh, i18n.T("刷新(&E)"));
     }
     const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
     switch (cmd) {

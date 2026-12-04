@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const App = @import("App.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const win32 = @import("../platform/win/win32.zig");
@@ -215,28 +216,33 @@ pub fn label(self: *App, gi: usize, buf: *[40]u16) []const u16 {
 }
 
 /// 组号 `rank` 的名字；`idx` 是这一组里的任一项（类型、属性值的组名字从它取）。
+/// 组名。固定的那些（日期段、大小段、“其他”……）表里是中文，英文界面换成英文。
 pub fn rankLabel(self: *App, key: Key, rank: u16, idx: u32, buf: *[40]u16) []const u16 {
+    return i18n.tr16(rankLabelZh(self, key, rank, idx, buf));
+}
+
+fn rankLabelZh(self: *App, key: Key, rank: u16, idx: u32, buf: *[40]u16) []const u16 {
     if (propcols.kindOfGroup(key)) |kind| {
         if (kind == .duration) {
             const rr = durationRanges();
-            if (rr.len > 0) return if (rank < rr.len) rr[rank].label else L("未指定");
+            if (rr.len > 0) return if (rank < rr.len) rr[rank].label else i18n.T("未指定");
         }
         const t = propcols.groupLabel(self, kind, idx, buf);
-        return if (t.len == 0) L("未指定") else t;
+        return if (t.len == 0) i18n.T("未指定") else t;
     }
     return switch (key) {
         .none => &.{},
         .name => groups.nameLabel(rank, buf[0..8]),
         .modified, .created, .accessed => date_labels[rank],
-        .size => if (rank == 0) L("文件夹") else sizeRanges()[rank - 1].label,
+        .size => if (rank == 0) i18n.T("文件夹") else sizeRanges()[rank - 1].label,
         .type => blk: {
             const a = self.list.items.items(.attrs)[idx];
             break :blk self.type_names.get(self.list.baseName(idx), a.DIRECTORY);
         },
         .section => if (networkview.active(self)) networkview.kindOf(self, idx).label() else switch (rank) {
-            0 => L("快速访问"),
-            1 => L("收藏"),
-            else => L("最近使用的文件"),
+            0 => i18n.T("快速访问"),
+            1 => i18n.T("收藏"),
+            else => i18n.T("最近使用的文件"),
         },
         .month => groups.monthLabel(groups.monthOf(self.list.items.items(.mtime)[idx], win32.searchClock().bias), buf),
         .dimensions, .duration, .authors, .title, .tags, .rating => unreachable, // 上面处理了

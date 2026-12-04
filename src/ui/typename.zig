@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -42,11 +43,11 @@ pub const Cache = struct {
     /// 未登记扩展名拼出来的名字只保证到再取 64 次之前有效（拿到就画、就量）。
     pub fn get(c: *Cache, name: []const u16, is_dir: bool) []const u16 {
         if (is_dir) {
-            if (c.folder == null) c.folder = c.ask(L("folder"), FILE_ATTRIBUTE_DIRECTORY) orelse L("文件夹");
+            if (c.folder == null) c.folder = c.ask(L("folder"), FILE_ATTRIBUTE_DIRECTORY) orelse i18n.T("文件夹");
             return c.folder.?;
         }
         const ext = core.entries.extension(name);
-        if (ext.len > max_ext) return L("文件");
+        if (ext.len > max_ext) return i18n.T("文件");
         var low: [max_ext]u16 = undefined;
         for (ext, low[0..ext.len]) |ch, *o| o.* = if (ch >= 'A' and ch <= 'Z') ch + 32 else ch;
         const key = low[0..ext.len];
@@ -67,7 +68,7 @@ pub const Cache = struct {
             n = 1 + ext.len;
         }
         q[n] = 0;
-        const v = c.ask(q[0..n :0], FILE_ATTRIBUTE_NORMAL) orelse L("文件");
+        const v = c.ask(q[0..n :0], FILE_ATTRIBUTE_NORMAL) orelse i18n.T("文件");
         const k = c.arena.allocator().dupe(u16, key) catch return v;
         c.map.put(c.arena.child_allocator, k, v) catch {};
         return v;
@@ -133,12 +134,12 @@ pub const Cache = struct {
 /// “此电脑”里驱动器的类型。
 pub fn driveType(root: [:0]const u16) []const u16 {
     return switch (win32.GetDriveTypeW(root.ptr)) {
-        2 => L("可移动磁盘"),
-        3 => L("本地磁盘"),
-        4 => L("网络驱动器"),
-        5 => L("CD 驱动器"),
-        6 => L("RAM 磁盘"),
-        else => L("驱动器"),
+        2 => i18n.T("可移动磁盘"),
+        3 => i18n.T("本地磁盘"),
+        4 => i18n.T("网络驱动器"),
+        5 => i18n.T("CD 驱动器"),
+        6 => i18n.T("RAM 磁盘"),
+        else => i18n.T("驱动器"),
     };
 }
 

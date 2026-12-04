@@ -36,6 +36,8 @@ fn crashFilter(info: *std.os.windows.EXCEPTION_POINTERS) callconv(.winapi) c_lon
 pub fn main(init: std.process.Init) !void {
     benchmode.markStart();
     _ = SetUnhandledExceptionFilter(crashFilter);
+    // 界面语言要在建任何界面之前定
+    core.i18n.english = @import("ui/settings.zig").englishFor(@import("ui/settings.zig").readLanguage());
     const gpa = init.gpa;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);

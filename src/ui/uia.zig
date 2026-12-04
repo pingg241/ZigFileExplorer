@@ -24,6 +24,7 @@
 //! uiautomationclient.h（UIA_*Id 的数值）。uiautomationcore.dll 和 oleaut32.dll 用到时才加载。
 
 const std = @import("std");
+const i18n = @import("core").i18n;
 const App = @import("App.zig");
 const win32 = @import("../platform/win/win32.zig");
 const com = @import("../platform/win/com.zig");
@@ -564,10 +565,10 @@ fn property(a: *App, n: *const Node, id: i32, out: *VARIANT) void {
             switch (id) {
                 Prop.control_type => setI4(out, Ctl.button),
                 Prop.name => setStr(out, switch (b) {
-                    .back => L("后退"),
-                    .forward => L("前进"),
-                    .up => L("向上一级"),
-                    .refresh => L("刷新"),
+                    .back => i18n.T("后退"),
+                    .forward => i18n.T("前进"),
+                    .up => i18n.T("向上一级"),
+                    .refresh => i18n.T("刷新"),
                 }),
                 Prop.automation_id => setStr(out, switch (b) {
                     .back => L("Back"),
@@ -582,20 +583,20 @@ fn property(a: *App, n: *const Node, id: i32, out: *VARIANT) void {
         },
         .address => switch (id) {
             Prop.control_type => setI4(out, Ctl.edit),
-            Prop.name => setStr(out, L("地址")),
+            Prop.name => setStr(out, i18n.T("地址")),
             Prop.automation_id => setStr(out, L("Address")),
             Prop.is_keyboard_focusable => setBool(out, true),
             else => {},
         },
         .tree => switch (id) {
             Prop.control_type => setI4(out, Ctl.tree),
-            Prop.name => setStr(out, L("导航窗格")),
+            Prop.name => setStr(out, i18n.T("导航窗格")),
             Prop.automation_id => setStr(out, L("NavigationPane")),
             else => {},
         },
         .list => switch (id) {
             Prop.control_type => setI4(out, Ctl.list),
-            Prop.name => setStr(out, L("项目视图")),
+            Prop.name => setStr(out, i18n.T("项目视图")),
             Prop.automation_id => setStr(out, L("ItemsView")),
             Prop.is_keyboard_focusable => setBool(out, true),
             Prop.has_keyboard_focus => setBool(out, listHasFocus(a) and a.focus == null),
@@ -606,7 +607,7 @@ fn property(a: *App, n: *const Node, id: i32, out: *VARIANT) void {
             switch (id) {
                 Prop.control_type => setI4(out, Ctl.list_item),
                 Prop.name => setStr(out, a.displayName(a.list.name(n.idx), attrs)),
-                Prop.item_type => setStr(out, if (drivesview.active(a)) L("驱动器") else if (attrs.DIRECTORY) L("文件夹") else L("文件")),
+                Prop.item_type => setStr(out, if (drivesview.active(a)) i18n.T("驱动器") else if (attrs.DIRECTORY) i18n.T("文件夹") else i18n.T("文件")),
                 Prop.is_keyboard_focusable => setBool(out, true),
                 Prop.has_keyboard_focus => setBool(out, listHasFocus(a) and a.focus == n.i),
                 Prop.is_offscreen => setBool(out, visibleRect(a, n) == null),
@@ -619,7 +620,7 @@ fn property(a: *App, n: *const Node, id: i32, out: *VARIANT) void {
             const node = navNodes(a)[n.i];
             switch (id) {
                 Prop.control_type => setI4(out, Ctl.tree_item),
-                Prop.name => setStr(out, node.label),
+                Prop.name => setStr(out, @import("navpane.zig").displayLabel(node)),
                 Prop.is_offscreen => setBool(out, visibleRect(a, n) == null),
                 Prop.level => setI4(out, @as(i32, node.depth) + 1),
                 Prop.position_in_set => setI4(out, navPosInSet(a, n.i)[0]),
@@ -939,7 +940,8 @@ const Value = struct {
         const n = U.node(p);
         out.* = null;
         const a = n.live() orelse return UIA_E_ELEMENTNOTAVAILABLE;
-        out.* = bstr(if (a.path.items.len == 0) L("此电脑") else a.path.items) orelse return E_OUTOFMEMORY;
+        var db: [@import("core").path.max_len]u16 = undefined;
+        out.* = bstr(@import("address.zig").displayPath(&db, a.path.items)) orelse return E_OUTOFMEMORY;
         return S_OK;
     }
 

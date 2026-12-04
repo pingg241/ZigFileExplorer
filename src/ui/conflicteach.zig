@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const App = @import("App.zig");
@@ -271,7 +272,7 @@ pub fn paint(self: *App, p: App.Painter, job: *const App.CopyJob, e: *Each) void
     var tb: [200]u16 = undefined;
     const title = fmt(&tb, "你要保留哪些文件？（{d} 个同名）", .{e.rows.len});
     p.text(title, self.gfx.address, .{ .left = r.left + 20, .top = r.top + 18, .right = r.right - 20, .bottom = r.top + 44 }, pal.text);
-    p.text(L("两边都勾的，要放进去的那个改名为“名字 (2)”；只勾一边就留那一边"), self.gfx.text, .{ .left = r.left + 20, .top = r.top + 48, .right = r.right - 20, .bottom = r.top + 70 }, pal.text2);
+    p.text(i18n.T("两边都勾的，要放进去的那个改名为“名字 (2)”；只勾一边就留那一边"), self.gfx.text, .{ .left = r.left + 20, .top = r.top + 48, .right = r.right - 20, .bottom = r.top + 70 }, pal.text2);
     if (g.same) |s| {
         App.drawCheck(p, pal, checkAt(s.left, s.top + 4), e.skip_same);
         var sb: [120]u16 = undefined;
@@ -316,7 +317,7 @@ pub fn paint(self: *App, p: App.Painter, job: *const App.CopyJob, e: *Each) void
             App.drawCheck(p, pal, cb, on);
             if (k == e.row and e.col == col) p.strokeRound(App.insetRect(cb, -3), 5, pal.accent, 1);
             var db: [40]u16 = undefined;
-            const date: []const u16 = if (App.localDateTime(inf.mtime)) |dt| core.format.dateTime(&db, dt) else L("日期未知");
+            const date: []const u16 = if (App.localDateTime(inf.mtime)) |dt| core.format.dateTime(&db, dt) else i18n.T("日期未知");
             const newer = if (col == 0) newer_src else newer_dst;
             const bigger = if (col == 0) bigger_src else bigger_dst;
             const right = if (col == 0) g.half(1) - 16 else g.list.right;
@@ -333,11 +334,11 @@ pub fn paint(self: *App, p: App.Painter, job: *const App.CopyJob, e: *Each) void
     const ready = e.ready();
     const hot_c = inside(g.cont, self.mouse_x, self.mouse_y);
     p.fillRound(g.cont, 4, if (!ready) pal.field else if (hot_c) pal.sel_hover else pal.accent);
-    p.text(L("继续"), self.gfx.hint, g.cont, if (ready) pal.content else pal.text3);
+    p.text(i18n.T("继续"), self.gfx.hint, g.cont, if (ready) pal.content else pal.text3);
     const hot_x = inside(g.cancel, self.mouse_x, self.mouse_y);
     p.fillRound(g.cancel, 4, if (hot_x) pal.hover else pal.field);
     p.strokeRound(App.insetRect(g.cancel, 0.5), 4, pal.field_border, 1);
-    p.text(L("返回"), self.gfx.hint, g.cancel, pal.text);
+    p.text(i18n.T("返回"), self.gfx.hint, g.cancel, pal.text);
 }
 
 // ---------------------------------------------------------------- 小工具
@@ -360,7 +361,7 @@ fn W(s: []const u16) W16 {
 
 fn fmt(buf: []u16, comptime f: []const u8, args: anytype) []u16 {
     var tmp: [600]u8 = undefined;
-    const s = std.fmt.bufPrint(&tmp, f, args) catch tmp[0..0];
+    const s = i18n.bufPrint(&tmp, f, args) catch tmp[0..0];
     const n = std.unicode.utf8ToUtf16Le(buf, s) catch 0;
     return buf[0..n];
 }

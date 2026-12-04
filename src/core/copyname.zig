@@ -17,7 +17,7 @@ pub fn candidate(buf: []u16, name: []const u16, is_dir: bool, style: Style, n: u
     const ext = name[dot orelse name.len ..];
     var len: usize = 0;
     put(buf, &len, stem) orelse return null;
-    if (style == .copy) put(buf, &len, L(" - 副本")) orelse return null;
+    if (style == .copy) put(buf, &len, @import("i18n.zig").T(" - 副本")) orelse return null;
     if (n >= 2) {
         var tmp: [16]u8 = undefined;
         const num = std.fmt.bufPrint(&tmp, " ({d})", .{n}) catch return null;

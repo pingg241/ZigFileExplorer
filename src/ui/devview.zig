@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const shell = @import("../platform/win/shell.zig");
 const shellns = @import("../platform/win/shellns.zig");
@@ -427,26 +428,26 @@ pub fn paste(self: *App) void {
         } else |_| {}
     } else |_| {}
     // 设备根这种项自己的菜单里没有“粘贴”：用文件夹背景菜单的
-    const cm = shellns.backgroundMenu(f, self.hwnd) catch |e| return self.shellFailed("粘贴", e);
+    const cm = shellns.backgroundMenu(f, self.hwnd) catch |e| return self.shellFailed(i18n.t("粘贴"), e);
     defer cm.release();
-    shell.invokeVerb(cm, self.hwnd, "paste", 0) catch |e| return self.shellFailed("粘贴", e);
+    shell.invokeVerb(cm, self.hwnd, "paste", 0) catch |e| return self.shellFailed(i18n.t("粘贴"), e);
     refreshSoon(self);
 }
 
 /// 文件夹空白处右键（粘贴、新建、属性……）。
 pub fn backgroundMenu(self: *App, pt: win32.POINT) void {
     const f = self.dev.folder orelse return;
-    const cm = shellns.backgroundMenu(f, self.hwnd) catch |e| return self.shellFailed("右键菜单", e);
+    const cm = shellns.backgroundMenu(f, self.hwnd) catch |e| return self.shellFailed(i18n.t("右键菜单"), e);
     defer cm.release();
     const menu = win32.CreatePopupMenu() orelse return;
     defer _ = win32.DestroyMenu(menu);
     const first: u32 = 1;
-    cm.queryContextMenu(menu, first, 0x7FFF, shell.CMF_NORMAL) catch |e| return self.shellFailed("右键菜单", e);
+    cm.queryContextMenu(menu, first, 0x7FFF, shell.CMF_NORMAL) catch |e| return self.shellFailed(i18n.t("右键菜单"), e);
     self.menu_handler = shell.IContextMenu.Handler.init(cm);
     defer self.menu_handler.deinit();
     const id = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
     if (id <= 0) return;
-    shell.invokeId(cm, self.hwnd, @intCast(id), first, pt, 0) catch |e| return self.shellFailed("右键菜单里的命令", e);
+    shell.invokeId(cm, self.hwnd, @intCast(id), first, pt, 0) catch |e| return self.shellFailed(i18n.t("右键菜单里的命令"), e);
     refreshSoon(self);
 }
 
@@ -474,7 +475,7 @@ pub fn rename(self: *App, old: []const u16, new: []const u16) void {
     if (new.len >= nb.len) return;
     @memcpy(nb[0..new.len], new);
     nb[new.len] = 0;
-    shellns.rename(self.hwnd, pidl, nb[0..new.len :0]) catch |e| return self.shellFailed("重命名", e);
+    shellns.rename(self.hwnd, pidl, nb[0..new.len :0]) catch |e| return self.shellFailed(i18n.t("重命名"), e);
     self.keepOnly(new, false);
     self.reloadSilent();
 }
@@ -483,7 +484,7 @@ pub fn rename(self: *App, old: []const u16, new: []const u16) void {
 pub fn newFolder(self: *App) void {
     const f = self.dev.folder orelse return;
     var nb: [64]u16 = undefined;
-    const base = L("新建文件夹");
+    const base = i18n.T("新建文件夹");
     var name: []const u16 = base;
     var n: u32 = 2;
     while (exists(self, name) and n < 1000) : (n += 1) {
@@ -496,7 +497,7 @@ pub fn newFolder(self: *App) void {
     var zb: [80]u16 = undefined;
     @memcpy(zb[0..name.len], name);
     zb[name.len] = 0;
-    shellns.newFolder(self.hwnd, f, zb[0..name.len :0]) catch |e| return self.shellFailed("新建文件夹", e);
+    shellns.newFolder(self.hwnd, f, zb[0..name.len :0]) catch |e| return self.shellFailed(i18n.t("新建文件夹"), e);
     self.keepOnly(name, true);
     self.reloadSilent();
 }

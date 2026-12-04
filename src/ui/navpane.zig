@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const folderscan = @import("folderscan.zig");
@@ -48,6 +49,15 @@ pub const default_w: f32 = 230;
 pub const grip: f32 = 4;
 
 pub const Kind = enum { recent, gallery, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library, network, linux, distro, profile, control, device };
+
+/// 树上显示的名字：固定的那些（回收站、此电脑、桌面……）存的是中文，英文界面画英文。
+/// 这样切换语言不用重建树；文件夹自己的名字原样。
+pub fn displayLabel(n: Node) []const u16 {
+    return switch (n.kind) {
+        .recent, .gallery, .known, .bin, .computer, .libraries, .network, .control => i18n.tr16(n.label),
+        else => n.label,
+    };
+}
 
 pub const Node = struct {
     kind: Kind,
@@ -320,6 +330,17 @@ pub const Pane = struct {
 
     /// 打开 / 关掉“显示所有文件夹”：在回收站后面加上用户文件夹和控制面板（关掉时删掉），
     /// 已经展开的文件夹收起重展（隐藏文件夹列不列变了）。
+    /// 换了界面语言：驱动器名（“本地磁盘 (C:)”）是展开时拼好的，把展开着的此电脑重列一遍。
+    pub fn relabel(pane: *Pane, gpa: Allocator) void {
+        for (pane.nodes.items, 0..) |n, i| {
+            if (n.kind == .computer and n.expanded) {
+                pane.collapse(gpa, i);
+                pane.expand(gpa, i) catch {};
+                return;
+            }
+        }
+    }
+
     pub fn setShowAll(pane: *Pane, gpa: Allocator, on: bool) void {
         if (pane.show_all == on) return;
         pane.show_all = on;
@@ -510,11 +531,11 @@ fn driveLabel(buf: *[80]u16, letter: u16) []const u16 {
         }
     }
     const base: []const u16 = if (n > 0) name[0..n] else switch (t) {
-        win32.DRIVE_FIXED => L("本地磁盘"),
-        win32.DRIVE_REMOVABLE => L("U 盘"),
-        win32.DRIVE_REMOTE => L("网络驱动器"),
-        win32.DRIVE_CDROM => L("光驱"),
-        else => L("驱动器"),
+        win32.DRIVE_FIXED => i18n.T("本地磁盘"),
+        win32.DRIVE_REMOVABLE => i18n.T("U 盘"),
+        win32.DRIVE_REMOTE => i18n.T("网络驱动器"),
+        win32.DRIVE_CDROM => i18n.T("光驱"),
+        else => i18n.T("驱动器"),
     };
     var w: usize = 0;
     for (base) |c| {
@@ -708,7 +729,7 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
             const tr: d2d.RectF = .{ .left = x0, .top = y, .right = x0 + toggle_w, .bottom = y + h };
             if (hit == .nav_toggle and hit.nav_toggle == i) p.fillRound(App.insetRect(tr, 3), App.corner, pal.press);
             if (n.pending_scan != null) {
-                p.text(L("…"), self.gfx.text, tr, pal.text2);
+                p.text(i18n.T("…"), self.gfx.text, tr, pal.text2);
             } else if (self.gfx.chevron) |f| {
                 // ChevronRight E76C / ChevronDown E70D（Segoe Fluent Icons / MDL2 Assets）
                 const g = [1]u16{if (n.expanded) 0xE70D else 0xE76C};
@@ -723,7 +744,7 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
             .drive, .computer, .device => App.drawDriveIcon(p, pal, ix, cy),
             else => App.drawFolderIcon(p, pal, ix, cy),
         };
-        p.text(n.label, self.gfx.text, .{ .left = ix + 24, .top = y, .right = w - 10, .bottom = y + h }, pal.text);
+        p.text(displayLabel(n), self.gfx.text, .{ .left = ix + 24, .top = y, .right = w - 10, .bottom = y + h }, pal.text);
     }
 }
 

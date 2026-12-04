@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const i18n = core.i18n;
 const win32 = @import("../platform/win/win32.zig");
 const dirscan = @import("../platform/win/dirscan.zig");
 const libraries = @import("../platform/win/libraries.zig");
@@ -180,7 +181,7 @@ pub fn newLibrary(self: *App) void {
     const dir = self.libs.dir;
     if (dir.len == 0) return self.setNotice("找不到库文件夹", .{}, true);
     self.endRename(true);
-    const base = L("新建库");
+    const base = i18n.T("新建库");
     const ext = L(".library-ms");
     var buf: [core.path.max_len + 1]u16 = undefined;
     var name_buf: [64]u16 = undefined;
@@ -305,28 +306,28 @@ pub fn contextMenu(self: *App, pt: win32.POINT, on_selection: bool) bool {
     const menu = win32.CreatePopupMenu() orelse return true;
     defer _ = win32.DestroyMenu(menu);
     if (on_selection and self.selected.count() > 0) {
-        _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_DEFAULT, cmd_open, L("打开(&O)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING | win32.MF_DEFAULT, cmd_open, i18n.T("打开(&O)"));
         if (full) {
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_location, L("打开文件所在的位置(&I)"));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_location, i18n.T("打开文件所在的位置(&I)"));
             _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_copy_path, L("复制路径(&A)"));
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_recycle, L("删除(&D)"));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_copy_path, i18n.T("复制路径(&A)"));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_recycle, i18n.T("删除(&D)"));
         } else {
             // “库”这一层选中了库
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_manage, L("管理库(&M)..."));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_manage, i18n.T("管理库(&M)..."));
             _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_recycle, L("删除(&D)"));
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_rename, L("重命名(&M)"));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_recycle, i18n.T("删除(&D)"));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_rename, i18n.T("重命名(&M)"));
             _ = win32.AppendMenuW(menu, win32.MF_SEPARATOR, 0, null);
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_props, L("属性(&R)"));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_props, i18n.T("属性(&R)"));
         }
     } else {
         if (inLibrary(self)) {
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_manage, L("管理库(&M)..."));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_manage, i18n.T("管理库(&M)..."));
         } else if (!gallery) {
-            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_new, L("新建库(&N)"));
+            _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_new, i18n.T("新建库(&N)"));
         }
-        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_refresh, L("刷新(&E)"));
+        _ = win32.AppendMenuW(menu, win32.MF_STRING, cmd_refresh, i18n.T("刷新(&E)"));
     }
     const cmd = win32.TrackPopupMenuEx(menu, win32.TPM_RETURNCMD | win32.TPM_RIGHTBUTTON, pt.x, pt.y, self.hwnd, null);
     switch (cmd) {
@@ -352,11 +353,11 @@ fn libraryProperties(self: *App) void {
     var it = self.selected.iterator(.{});
     while (it.next()) |idx| {
         const p = fileZ(self, &buf, @intCast(idx)) orelse continue;
-        set.add(self.gpa, p) catch |e| return self.shellFailed("属性", e);
+        set.add(self.gpa, p) catch |e| return self.shellFailed(i18n.t("属性"), e);
     }
-    const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed("属性", e);
+    const cm = set.contextMenu(self.gpa, self.hwnd) catch |e| return self.shellFailed(i18n.t("属性"), e);
     defer cm.release();
-    shell.invokeVerb(cm, self.hwnd, "properties", 0) catch |e| self.shellFailed("属性", e);
+    shell.invokeVerb(cm, self.hwnd, "properties", 0) catch |e| self.shellFailed(i18n.t("属性"), e);
 }
 
 test "库路径" {

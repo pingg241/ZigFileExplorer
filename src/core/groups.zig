@@ -5,6 +5,7 @@
 //! 每组记下在 `order` 里的起止位置。组的名字由界面层给（类型名、大小档位要问系统）。
 
 const std = @import("std");
+const i18n = @import("i18n.zig");
 const pinyin = @import("pinyin.zig");
 const natural = @import("natural.zig");
 const Allocator = std.mem.Allocator;
@@ -32,21 +33,21 @@ pub const Key = enum(u8) {
 
     pub fn label(k: Key) []const u8 {
         return switch (k) {
-            .none => "（无）",
-            .name => "名称",
-            .modified => "修改日期",
-            .type => "类型",
-            .size => "大小",
-            .created => "创建日期",
-            .accessed => "访问日期",
-            .dimensions => "尺寸",
-            .duration => "时长",
-            .authors => "作者",
-            .title => "标题",
-            .tags => "标记",
-            .rating => "分级",
-            .section => "位置",
-            .month => "月份",
+            .none => i18n.t("（无）"),
+            .name => i18n.t("名称"),
+            .modified => i18n.t("修改日期"),
+            .type => i18n.t("类型"),
+            .size => i18n.t("大小"),
+            .created => i18n.t("创建日期"),
+            .accessed => i18n.t("访问日期"),
+            .dimensions => i18n.t("尺寸"),
+            .duration => i18n.t("时长"),
+            .authors => i18n.t("作者"),
+            .title => i18n.t("标题"),
+            .tags => i18n.t("标记"),
+            .rating => i18n.t("分级"),
+            .section => i18n.t("位置"),
+            .month => i18n.t("月份"),
         };
     }
 
@@ -69,7 +70,7 @@ pub fn monthOf(ft: i64, bias: i64) u32 {
 /// 年月组的名字（“2026年11月”）。
 pub fn monthLabel(ym: u32, buf: []u16) []const u16 {
     var b8: [32]u8 = undefined;
-    const s = std.fmt.bufPrint(&b8, "{d}年{d}月", .{ ym / 12, ym % 12 + 1 }) catch return &.{};
+    const s = i18n.bufPrint(&b8, "{d}年{d}月", .{ ym / 12, ym % 12 + 1 }) catch return &.{};
     const n = std.unicode.utf8ToUtf16Le(buf, s) catch return &.{};
     return buf[0..n];
 }
@@ -233,15 +234,15 @@ pub const DateRank = enum(u16) {
 
     pub fn label(r: DateRank) []const u8 {
         return switch (r) {
-            .future => "将来",
-            .today => "今天",
-            .yesterday => "昨天",
-            .this_week => "本周早些时候",
-            .last_week => "上周",
-            .this_month => "本月早些时候",
-            .last_month => "上个月",
-            .this_year => "今年早些时候",
-            .long_ago => "很久以前",
+            .future => i18n.t("将来"),
+            .today => i18n.t("今天"),
+            .yesterday => i18n.t("昨天"),
+            .this_week => i18n.t("本周早些时候"),
+            .last_week => i18n.t("上周"),
+            .this_month => i18n.t("本月早些时候"),
+            .last_month => i18n.t("上个月"),
+            .this_year => i18n.t("今年早些时候"),
+            .long_ago => i18n.t("很久以前"),
         };
     }
 };

@@ -8,6 +8,7 @@
 //! https://learn.microsoft.com/en-us/windows/apps/design/iconography/segoe-ui-symbol-font
 
 const std = @import("std");
+const i18n = @import("core").i18n;
 const d2d = @import("../platform/win/d2d.zig");
 const win32 = @import("../platform/win/win32.zig");
 const App = @import("App.zig");
@@ -51,24 +52,24 @@ pub const Item = enum(u8) {
     /// 带文字和下拉箭头的按钮（其余只有图标，悬停时出提示）
     fn label(i: Item) ?[]const u16 {
         return switch (i) {
-            .new => L("新建"),
-            .sort => L("排序"),
-            .view => L("查看"),
+            .new => i18n.T("新建"),
+            .sort => i18n.T("排序"),
+            .view => i18n.T("查看"),
             else => null,
         };
     }
 
     pub fn tip(i: Item) []const u16 {
         return switch (i) {
-            .new => L("新建"),
-            .cut => L("剪切 (Ctrl+X)"),
-            .copy => L("复制 (Ctrl+C)"),
-            .paste => L("粘贴 (Ctrl+V)"),
-            .rename => L("重命名 (F2)"),
-            .delete => L("删除 (Delete)"),
-            .sort => L("排序"),
-            .view => L("查看"),
-            .more => L("查看更多"),
+            .new => i18n.T("新建"),
+            .cut => i18n.T("剪切 (Ctrl+X)"),
+            .copy => i18n.T("复制 (Ctrl+C)"),
+            .paste => i18n.T("粘贴 (Ctrl+V)"),
+            .rename => i18n.T("重命名 (F2)"),
+            .delete => i18n.T("删除 (Delete)"),
+            .sort => i18n.T("排序"),
+            .view => i18n.T("查看"),
+            .more => i18n.T("查看更多"),
         };
     }
 

@@ -105,7 +105,7 @@ pub fn freeOfTotal(buf: *[64]u16, info: *const Info) []const u16 {
     var b: [40]u16 = undefined;
     const fa = format.sizeColumn(&a, info.free);
     const fb = format.sizeColumn(&b, info.total);
-    const mid = std.unicode.utf8ToUtf16LeStringLiteral(" 可用，共 ");
+    const mid = @import("core").i18n.T(" 可用，共 ");
     var n: usize = 0;
     for ([_][]const u16{ fa, mid, fb }) |part| {
         const k = @min(part.len, buf.len - n);
