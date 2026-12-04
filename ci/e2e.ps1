@@ -2065,6 +2065,77 @@ SortBy 'sort by name'
 if (-not $p.HasExited) { "✓ 删除后保持位置、删除确认框、排序里文件夹的位置" } else { throw "zfe 退出了" }
 } catch { Fail $__test $_ }
 
+$__test = '屏幕阅读器（UI Automation）'; "======== $__test ========"
+try {
+# 讲述人、NVDA 都是通过 UI Automation 读界面。用 Windows PowerShell 5.1 自带的 UIAutomationClient
+# 当客户端（另起一个进程，和屏幕阅读器一样跨进程问）：地址栏 SetValue 进文件夹，列表子元素的名字，
+# 选中、焦点、按坐标找元素、Invoke 打开、后退按钮，导航树的层级和展开状态
+$p.Refresh()
+$uiaScript = Join-Path $root 'uia-check.ps1'
+$uiaBody = @'
+param([int64]$hwnd, [string]$tree)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$AE = [System.Windows.Automation.AutomationElement]
+$TS = [System.Windows.Automation.TreeScope]
+$win = $AE::FromHandle([IntPtr]$hwnd)
+function Find([string]$id) {
+  $c = New-Object System.Windows.Automation.PropertyCondition($AE::AutomationIdProperty, $id)
+  $e = $win.FindFirst($TS::Descendants, $c)
+  if (-not $e) { throw "no element with AutomationId $id" }
+  return $e
+}
+function Wait([scriptblock]$cond, [string]$what) {
+  for ($i = 0; $i -lt 100; $i++) { if (& $cond) { "ok: $what"; return }; Start-Sleep -Milliseconds 100 }
+  throw "timeout: $what"
+}
+function Kids($e) { @($e.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)) }
+$addr = Find 'Address'
+$list = Find 'ItemsView'
+$val = $addr.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+$val.SetValue($tree)
+Wait { $val.Current.Value -eq $tree } "address SetValue navigates to $tree"
+Wait { ((Kids $list | ForEach-Object { $_.Current.Name }) -join ',') -eq 'd0,d1,d2' } 'list children are d0,d1,d2'
+$items = Kids $list
+if ($items[0].Current.ControlType.Id -ne 50007) { throw "item control type $($items[0].Current.ControlType.ProgrammaticName)" }
+$sel = $items[1].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+$sel.Select()
+Wait { $sel.Current.IsSelected } 'SelectionItem.Select selects d1'
+$selNames = @($list.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern).Current.GetSelection() | ForEach-Object { $_.Current.Name })
+if (($selNames -join ',') -ne 'd1') { throw "list selection is '$($selNames -join ',')'" }
+"ok: Selection.GetSelection is d1"
+Wait { $AE::FocusedElement.Current.Name -eq 'd1' } 'focused element is d1'
+$r = $items[0].Current.BoundingRectangle
+if ($r.Width -le 0 -or $r.Height -le 0) { throw "d0 has an empty bounding rectangle" }
+$at = $AE::FromPoint((New-Object System.Windows.Point (($r.Left + $r.Right) / 2), (($r.Top + $r.Bottom) / 2)))
+if ($at.Current.Name -ne 'd0') { throw "FromPoint at d0's center gives '$($at.Current.Name)'" }
+"ok: FromPoint finds d0 at its bounding rectangle ($r)"
+$items[1].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+Wait { $val.Current.Value -eq (Join-Path $tree 'd1') } 'Invoke on d1 opens it'
+Wait { (Kids $list).Count -eq 200 } 'd1 lists 200 children'
+$back = Find 'Back'
+$back.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+Wait { $val.Current.Value -eq $tree } 'Back button goes back'
+$navTree = Find 'NavigationPane'
+$pc = Kids $navTree | Where-Object { $_.Current.Name -eq ([string][char]0x6B64 + [char]0x7535 + [char]0x8111) }
+if (-not $pc) { throw "navigation pane has no This PC node: $((Kids $navTree | ForEach-Object { $_.Current.Name }) -join ',')" }
+$ec = $pc.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+if ($ec.Current.ExpandCollapseState -ne 'Expanded') { throw "This PC is $($ec.Current.ExpandCollapseState)" }
+$drives = Kids $pc
+if ($drives.Count -lt 1) { throw "This PC has no children" }
+"ok: navigation tree: This PC is expanded with $($drives.Count) drive(s), first: $($drives[0].Current.Name)"
+"UIA-ALL-OK"
+'@
+[System.IO.File]::WriteAllText($uiaScript, $uiaBody, (New-Object System.Text.UTF8Encoding $true))
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+$uiaOut = powershell.exe -NoProfile -ExecutionPolicy Bypass -File $uiaScript ([int64]$p.MainWindowHandle) (Join-Path $src 'tree') 2>&1
+$uiaOut | ForEach-Object { "  $_" }
+if (-not ($uiaOut -match 'UIA-ALL-OK')) { Snap "e2e-fail"; throw "UI Automation 检查没通过（见上面的输出）" }
+if ($p.HasExited) { throw "zfe 在 UI Automation 检查中退出，代码 $($p.ExitCode)" }
+"✓ 屏幕阅读器能读到并操作地址栏、文件列表、按钮和导航树"
+} catch { Fail $__test $_ }
+
 $__test = '最大化后标题栏按钮'; "======== $__test ========"
 try {
 # 用户报的：最大化以后标题栏的最小化 / 还原 / 关闭都点不了。最大化后用真实鼠标点 DWM 报的按钮位置：
@@ -2184,7 +2255,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 42 项，失败 $($failed.Count) 项"
+"端到端：共 43 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }

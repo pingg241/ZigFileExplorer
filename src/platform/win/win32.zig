@@ -150,6 +150,7 @@ pub const WM_MOUSELEAVE = 0x02A3;
 pub const WM_THEMECHANGED = 0x031A;
 pub const WM_DPICHANGED = 0x02E0;
 pub const WM_APP = 0x8000;
+pub const WM_GETOBJECT = 0x003D;
 pub const WM_ACTIVATEAPP = 0x001C;
 
 pub const XBUTTON1 = 0x0001;

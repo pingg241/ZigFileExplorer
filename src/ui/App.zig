@@ -32,6 +32,7 @@ const watcher_mod = @import("../platform/win/watcher.zig");
 const benchmode = @import("../benchmode.zig");
 const textcache = @import("../platform/win/textcache.zig");
 const addressbar = @import("address.zig");
+const uia = @import("uia.zig");
 const folderscan = @import("folderscan.zig");
 const navpane = @import("navpane.zig");
 const tabs_mod = @import("tabs.zig");
@@ -123,7 +124,7 @@ const scroll_tau: f32 = 0.06;
 /// 工具栏按钮。图标字形来自 Segoe Fluent Icons（Win11）/ Segoe MDL2 Assets（Win10），
 /// 码位按 MS 文档表格核对：Back E72B、Forward E72A、Up E74A、Refresh E72C。
 /// https://learn.microsoft.com/en-us/windows/uwp/style/segoe-ui-symbol-font
-const Button = enum(u2) {
+pub const Button = enum(u2) {
     back,
     forward,
     up,
@@ -138,7 +139,7 @@ const Button = enum(u2) {
         };
     }
 
-    fn rect(b: Button) d2d.RectF {
+    pub fn rect(b: Button) d2d.RectF {
         const x = btn_x0 + @as(f32, @floatFromInt(@backingInt(b))) * (btn_size + btn_gap);
         return .{ .left = x, .top = btn_y, .right = x + btn_size, .bottom = btn_y + btn_size };
     }
@@ -1003,7 +1004,7 @@ pub fn refresh(self: *App) !void {
     try self.select_after_load.appendSlice(self.gpa, name);
 }
 
-fn buttonEnabled(self: *const App, b: Button) bool {
+pub fn buttonEnabled(self: *const App, b: Button) bool {
     return switch (b) {
         .back => self.back.items.len > 0,
         .forward => self.forward.items.len > 0,
@@ -1011,7 +1012,7 @@ fn buttonEnabled(self: *const App, b: Button) bool {
     };
 }
 
-fn pressButton(self: *App, b: Button) !void {
+pub fn pressButton(self: *App, b: Button) !void {
     if (!self.buttonEnabled(b)) return;
     switch (b) {
         .back => try self.goBack(),
@@ -1433,6 +1434,13 @@ fn lineOf(self: *const App, row: u32) u32 {
     return if (self.view == .details) row else row / grid.cols(self);
 }
 
+/// 第 `row` 行在窗口里的位置（DIP，已减去滚动；可能在列表区域外面）。
+pub fn rowRect(self: *const App, row: u32) d2d.RectF {
+    if (grid.isGrid(self)) return grid.cellRect(self, row);
+    const t = self.listTop() + self.rowTop(row) - self.scroll;
+    return .{ .left = self.listLeft(), .top = t, .right = self.contentRight(), .bottom = t + row_h };
+}
+
 pub fn listHeight(self: *const App) f32 {
     return @max(0, self.height - self.listTop() - self.statusH());
 }
@@ -1600,7 +1608,7 @@ fn thumbRect(self: *const App, wide: bool) ?d2d.RectF {
     return .{ .left = right - w, .top = top, .right = right, .bottom = top + thumb_h };
 }
 
-fn hitTest(self: *const App, x: f32, y: f32) Hit {
+pub fn hitTest(self: *const App, x: f32, y: f32) Hit {
     if (x < 0 or y < 0 or x >= self.width or y >= self.height) return .none;
     if (y < tabs_h) return tabs_mod.hitTest(self, x, y);
     if (y >= cmdbar.top() and y < chrome_h) {
@@ -1694,7 +1702,7 @@ fn clearSelection(self: *App) void {
     self.selected.unsetAll();
 }
 
-fn selectOnly(self: *App, row: u32) void {
+pub fn selectOnly(self: *App, row: u32) void {
     self.selected.unsetAll();
     self.selected.set(self.rowIdx(row));
     self.focus = row;
@@ -4355,6 +4363,11 @@ fn handleMessage(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM)
     if (folderopts_mod.onMessage(self, msg, wp, lp)) return 0;
 
     switch (msg) {
+        win32.WM_GETOBJECT => if (uia.onGetObject(self, wp, lp)) |r| return r,
+        uia.WM_UIA => {
+            uia.onAction(self, wp, lp);
+            return 0;
+        },
         win32.WM_PAINT => {
             var ps: win32.PAINTSTRUCT = undefined;
             _ = win32.BeginPaint(hwnd, &ps);
@@ -4707,6 +4720,7 @@ fn handleMessage(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM)
             return 0;
         },
         win32.WM_DESTROY => {
+            uia.shutdown(self);
             self.nav.stopScans();
             // 剪贴板上如果是我们复制的文件，退出前渲染出来（不是我们的数据对象时它什么也不做）
             _ = win32.OleFlushClipboard();
@@ -5022,6 +5036,7 @@ fn paint(self: *App) void {
     if (first) benchmode.phase("paint_presented");
     if (benchmode.profile) benchmode.present_ticks += benchmode.qpc() - cpu_end;
     if (self.bench) |b| self.benchAfterPaint(b, frame_t0, cpu_end);
+    uia.sync(self);
     if (hr == d2d.ERR_RECREATE_TARGET) {
         self.gfx.discardTarget();
         self.invalidate();

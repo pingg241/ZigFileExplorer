@@ -541,6 +541,12 @@ fn nodeTop(self: *const App, i: usize) f32 {
     return y;
 }
 
+/// 节点 i 那一行的位置（窗口坐标，可能在窗格外面）。
+pub fn nodeRect(self: *const App, i: usize) d2d.RectF {
+    const t = nodeTop(self, i);
+    return .{ .left = 0, .top = t, .right = self.nav.width - grip, .bottom = t + nodeHeight(self.nav.nodes.items[i]) };
+}
+
 /// 滚动条占的宽度（从窗格右边缘往里，躲开拖宽度的那条缝）。
 const bar_zone: f32 = 12;
 
@@ -589,7 +595,7 @@ pub fn hitTest(self: *const App, x: f32, y: f32) App.Hit {
     return .nav_blank;
 }
 
-fn canExpand(n: Node) bool {
+pub fn canExpand(n: Node) bool {
     return n.kind != .separator and (n.has_children orelse true);
 }
 
