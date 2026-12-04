@@ -12,7 +12,8 @@
 //! 它的 ProgID 下有 NeverShowExt 的（快捷方式 .lnk、.url）总是隐藏，有 AlwaysShowExt 的总是显示。
 //! 每种扩展名查一次注册表后缓存。
 //!
-//! 主题（跟随系统 / 浅色 / 深色）是 zfe 自己的设置，存在 HKCU\Software\zfe 的 Theme（DWORD 0/1/2）。
+//! 主题（跟随系统 / 浅色 / 深色 / 纯黑 / 暖色）是 zfe 自己的设置，存在 HKCU\Software\zfe 的 Theme（DWORD 0~4）；
+//! 强调色跟不跟随系统存在 SystemAccent。
 
 const std = @import("std");
 const core = @import("core");
@@ -287,7 +288,7 @@ pub fn writeShell(which: Which, on: bool) void {
 
 // ---------------------------------------------------------------- 主题
 
-pub const ThemeMode = enum(u32) { system = 0, light = 1, dark = 2 };
+pub const ThemeMode = enum(u32) { system = 0, light = 1, dark = 2, black = 3, warm = 4 };
 
 const zfe_key = L("Software\\zfe");
 
@@ -300,6 +301,16 @@ pub fn writeTheme(m: ThemeMode) void {
     const v: u32 = @backingInt(m);
     // RegSetKeyValueW：子键不存在时会创建（文档原文 “If the subkey does not exist, it is created”）
     _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, zfe_key, L("Theme"), win32.REG_DWORD, &v, @sizeOf(u32));
+}
+
+/// 强调色跟随系统（默认），关掉就固定用 zfe 的蓝色。HKCU\Software\zfe 的 SystemAccent（DWORD）。
+pub fn readSystemAccent() bool {
+    return (win32.readUserDword(zfe_key, L("SystemAccent")) orelse 1) != 0;
+}
+
+pub fn writeSystemAccent(on: bool) void {
+    const v: u32 = @intFromBool(on);
+    _ = win32.RegSetKeyValueW(win32.HKEY_CURRENT_USER, zfe_key, L("SystemAccent"), win32.REG_DWORD, &v, @sizeOf(u32));
 }
 
 // ---------------------------------------------------------------- 文件夹大小

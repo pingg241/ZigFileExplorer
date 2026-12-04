@@ -30,6 +30,16 @@ pub const ColorF = extern struct {
         c.a = a;
         return c;
     }
+
+    /// 运行时才知道的颜色（系统强调色）。
+    pub fn fromHex(hex: u32, a: f32) ColorF {
+        return .{
+            .r = @as(f32, @floatFromInt((hex >> 16) & 0xff)) / 255.0,
+            .g = @as(f32, @floatFromInt((hex >> 8) & 0xff)) / 255.0,
+            .b = @as(f32, @floatFromInt(hex & 0xff)) / 255.0,
+            .a = a,
+        };
+    }
 };
 pub const RectF = extern struct { left: f32, top: f32, right: f32, bottom: f32 };
 pub const Point2F = extern struct { x: f32, y: f32 };

@@ -2514,6 +2514,51 @@ if (-not $c.TrimEnd().EndsWith('\a b.txt"')) { Snap "e2e-fail"; throw "键入 a 
 if ($p.HasExited) { throw "zfe 退出了，代码 $($p.ExitCode)" }
 } catch { Fail $__test $_ }
 
+$__test = '主题：纯黑、暖色'; "======== $__test ========"
+try {
+# 命令面板切主题：纯黑时列表空白处是纯黑；暖色时偏黄（红多蓝少）；最后切回跟随系统
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+$p.Refresh(); $hwnd = $p.MainWindowHandle
+$o = New-Object Zfe.Mouse+P
+[Zfe.Mouse]::ClientToScreen($hwnd, [ref]$o) | Out-Null
+$origin = $o; $scale = [Zfe.Mouse]::GetDpiForWindow($hwnd) / 96.0
+[Zfe.Mouse]::SetCursorPos([int]($origin.X + 600 * $scale), [int]($origin.Y + 20 * $scale)) | Out-Null
+function AvgRgb {
+  $l = [int]($origin.X + 520 * $scale); $t = [int]($origin.Y + ($listTop + 260) * $scale)
+  $w = [int](40 * $scale); $h = [int](30 * $scale)
+  $bm = New-Object System.Drawing.Bitmap $w, $h
+  [System.Drawing.Graphics]::FromImage($bm).CopyFromScreen($l, $t, 0, 0, (New-Object System.Drawing.Size $w, $h))
+  $r = 0; $g = 0; $b = 0
+  for ($yy = 0; $yy -lt $h; $yy++) { for ($xx = 0; $xx -lt $w; $xx++) { $c = $bm.GetPixel($xx, $yy); $r += $c.R; $g += $c.G; $b += $c.B } }
+  $n = $w * $h
+  return @([int]($r / $n), [int]($g / $n), [int]($b / $n))
+}
+function PaletteRun([string]$q) {
+  [System.Windows.Forms.SendKeys]::SendWait('^+p')
+  Start-Sleep -Milliseconds 500
+  [System.Windows.Forms.SendKeys]::SendWait($q)
+  Start-Sleep -Milliseconds 300
+  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  Start-Sleep -Milliseconds 900
+}
+$c0 = AvgRgb
+PaletteRun 'theme black oled'
+$c1 = AvgRgb
+Snap "e2e-theme-black"
+PaletteRun 'theme warm sepia'
+$c2 = AvgRgb
+Snap "e2e-theme-warm"
+PaletteRun 'theme system default'
+$c3 = AvgRgb
+"列表空白处的颜色：原来 $($c0 -join ',')，纯黑 $($c1 -join ',')，暖色 $($c2 -join ',')，跟随系统 $($c3 -join ',')"
+if ($c1[0] + $c1[1] + $c1[2] -gt 6) { Snap "e2e-fail"; throw "纯黑主题下列表底色不是黑的" }
+if (-not ($c2[0] -gt $c2[2] + 10)) { Snap "e2e-fail"; throw "暖色主题下列表底色不偏暖" }
+if (($c3 -join ',') -ne ($c0 -join ',')) { Snap "e2e-fail"; throw "切回跟随系统后颜色没恢复" }
+if (-not $p.HasExited) { "✓ 主题：纯黑、暖色、切回跟随系统" } else { throw "zfe 退出了" }
+} catch { Fail $__test $_ }
+
 $__test = '最大化后标题栏按钮'; "======== $__test ========"
 try {
 # 用户报的：最大化以后标题栏的最小化 / 还原 / 关闭都点不了。最大化后用真实鼠标点 DWM 报的按钮位置：
@@ -2633,7 +2678,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 49 项，失败 $($failed.Count) 项"
+"端到端：共 50 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }

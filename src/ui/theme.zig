@@ -1,4 +1,12 @@
-//! 浅色 / 深色两套配色，跟随系统“应用模式”设置，并让标题栏和客户区融为一体。
+//! 配色：浅色 / 深色跟随系统“应用模式”设置，另有纯黑（OLED 屏省电、夜里不刺眼）和暖色（护眼，纸一样的米黄底）；
+//! 强调色（选中、焦点、链接）默认跟随系统的强调色，和资源管理器一样；也可以固定用 zfe 的蓝色。
+//! 并让标题栏和客户区融为一体。
+//!
+//! 系统强调色：资源管理器（Windows 11）用的是“设置”生成的一组 8 个深浅不同的强调色，存在
+//! HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent 的 AccentPalette（REG_BINARY，
+//! 每个颜色 R、G、B、A 4 个字节，从最浅到最深：Light3 Light2 Light1 Accent Dark1 Dark2 Dark3 …）。
+//! 浅色主题的选中 / 强调用 Dark1，深色用 Light2（WinUI 的 SystemAccentColorDark1 / Light2 就是这两档）。
+//! 微软没有把这个值写进文档（文档推荐 WinRT 的 UISettings），读不到就用默认蓝色；WM_SETTINGCHANGE 时重读。
 //!
 //! 依据：
 //! * 标题栏深色：DWMWA_USE_IMMERSIVE_DARK_MODE（Windows 11 22000+）。MS 文档原文：
@@ -140,6 +148,72 @@ pub const dark: Palette = .{
     .edit_text = win32.colorref(0xFFFFFF),
     .edit_back = win32.colorref(0x2B2B2B),
 };
+
+/// 纯黑：深色的变体，底色全黑（OLED 屏上黑色像素不发光），线和悬停更淡。
+pub const black: Palette = blk: {
+    var p = dark;
+    p.caption = win32.colorref(0x000000);
+    p.toolbar = .rgb(0x0A0A0A);
+    p.tabstrip = .rgb(0x000000);
+    p.content = .rgb(0x000000);
+    p.line = .rgb(0x1F1F1F);
+    p.field = .rgb(0x141414);
+    p.field_border = .rgb(0x2A2A2A);
+    p.page = .rgb(0x262626);
+    p.edit_back = win32.colorref(0x141414);
+    break :blk p;
+};
+
+/// 暖色：浅色的变体，纸一样的米黄底、深褐色字，蓝光少。
+pub const warm: Palette = blk: {
+    var p = light;
+    p.caption = win32.colorref(0xEDE3CF);
+    p.toolbar = .rgb(0xF4ECDC);
+    p.tabstrip = .rgb(0xEDE3CF);
+    p.content = .rgb(0xFBF5E9);
+    p.text = .rgb(0x3B2F22);
+    p.text2 = .rgb(0x6B5B47);
+    p.text3 = .rgb(0xA8977F);
+    p.line = .rgb(0xE6DAC3);
+    p.field = .rgb(0xFFFBF2);
+    p.field_border = .rgb(0xDCCDB0);
+    p.page = .rgb(0xFFFBF2);
+    p.edit_text = win32.colorref(0x3B2F22);
+    p.edit_back = win32.colorref(0xFFFBF2);
+    break :blk p;
+};
+
+/// 换强调色：强调本身，和选中、选中悬停两档半透明的底。
+pub fn withAccent(base: Palette, accent: u32) Palette {
+    var p = base;
+    p.accent = .fromHex(accent, 1);
+    p.sel = .fromHex(accent, base.sel.a);
+    p.sel_hover = .fromHex(accent, base.sel_hover.a);
+    return p;
+}
+
+/// 系统强调色里这套主题该用的那一档（0xRRGGBB）：浅色用 Dark1，深色用 Light2。读不到返回 null。
+pub fn systemAccent(dark_theme: bool) ?u32 {
+    var buf: [32]u8 = undefined;
+    var cb: u32 = buf.len;
+    if (win32.RegGetValueW(win32.HKEY_CURRENT_USER, L("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"), L("AccentPalette"), win32.RRF_RT_REG_BINARY, null, &buf, &cb) != 0) return null;
+    return accentFromPalette(buf[0..cb], dark_theme);
+}
+
+fn accentFromPalette(bytes: []const u8, dark_theme: bool) ?u32 {
+    if (bytes.len < 28) return null;
+    const i: usize = if (dark_theme) 1 else 4;
+    const c = bytes[i * 4 ..][0..3];
+    return @as(u32, c[0]) << 16 | @as(u32, c[1]) << 8 | c[2];
+}
+
+test accentFromPalette {
+    // Windows 10 默认蓝色的 AccentPalette
+    const blue = [_]u8{ 0x99, 0xEB, 0xFF, 0, 0x4C, 0xC2, 0xFF, 0, 0x00, 0x91, 0xF8, 0, 0x00, 0x78, 0xD4, 0, 0x00, 0x5A, 0x9E, 0, 0x00, 0x42, 0x75, 0, 0x00, 0x26, 0x42, 0, 0xF7, 0x63, 0x0C, 0 };
+    try std.testing.expectEqual(@as(?u32, 0x4CC2FF), accentFromPalette(&blue, true));
+    try std.testing.expectEqual(@as(?u32, 0x005A9E), accentFromPalette(&blue, false));
+    try std.testing.expectEqual(@as(?u32, null), accentFromPalette(blue[0..8], false));
+}
 
 /// 文件图标底部色带：按扩展名分类（core/filetype.zig），两套主题共用。
 pub fn kindColor(kind: @import("core").filetype.Kind) ?ColorF {

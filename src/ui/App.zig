@@ -216,6 +216,9 @@ icons: icons_mod.Cache = .{ .gpa = undefined },
 /// 图标视图用的大图标和缩略图（独立的缓存和后台线程，尺寸跟着视图变）
 icons_big: icons_mod.Cache = .{ .gpa = undefined },
 pal: *const theme.Palette = &theme.light,
+/// 当前配色（主题加上强调色），`pal` 指向它
+pal_buf: theme.Palette = theme.light,
+system_accent: bool = true,
 
 /// 当前目录（规范化 Win32 路径）。空 = “此电脑”（驱动器列表）。
 path: std.ArrayList(u16) = .empty,
@@ -401,11 +404,12 @@ eat_space: bool = false,
 pub fn create(gpa: Allocator, start_path_in: ?[]const u16, bench: ?*benchmode.Startup) !*App {
     const self = try gpa.create(App);
     errdefer gpa.destroy(self);
-    self.* = .{ .gpa = gpa, .pal = theme.current(), .bench = bench };
+    self.* = .{ .gpa = gpa, .bench = bench };
     self.theme_mode = settings_mod.readTheme();
+    self.system_accent = settings_mod.readSystemAccent();
+    self.initPalette();
     self.folder_sizes = settings_mod.readFolderSizes();
     self.columns = columns_mod.load();
-    self.pal = self.wantPalette();
     self.view_opts = settings_mod.readShell();
     entries.setVisibility(self.view_opts.visibility());
     preview_mod.use_handlers.store(self.view_opts.preview_handlers, .monotonic);
@@ -1319,19 +1323,31 @@ pub fn updateTitle(self: *App) void {
     _ = win32.SetWindowTextW(self.hwnd, buf[0 .. prefix.len + n :0]);
 }
 
-fn wantPalette(self: *const App) *const theme.Palette {
-    return switch (self.theme_mode) {
+fn wantPalette(self: *const App) theme.Palette {
+    const base: *const theme.Palette = switch (self.theme_mode) {
         .system => theme.current(),
         .light => &theme.light,
         .dark => &theme.dark,
+        .black => &theme.black,
+        .warm => &theme.warm,
     };
+    if (!self.system_accent) return base.*;
+    const accent = theme.systemAccent(base.dark) orelse return base.*;
+    return theme.withAccent(base.*, accent);
+}
+
+/// 建窗口之前定下配色（主题设置在 create 里先读好）。
+fn initPalette(self: *App) void {
+    self.pal_buf = self.wantPalette();
+    self.pal = &self.pal_buf;
 }
 
 fn onThemeMaybeChanged(self: *App) void {
     const p = self.wantPalette();
     const mica = theme.micaWanted();
-    if (p == self.pal and mica == self.mica) return;
-    self.pal = p;
+    if (std.meta.eql(p, self.pal_buf) and mica == self.mica) return;
+    self.pal_buf = p;
+    self.pal = &self.pal_buf;
     self.applyFrame(mica);
 }
 
@@ -4095,6 +4111,10 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
         .theme_system => self.setTheme(.system),
         .theme_light => self.setTheme(.light),
         .theme_dark => self.setTheme(.dark),
+        .theme_black => self.setTheme(.black),
+        .theme_warm => self.setTheme(.warm),
+        .accent_system => self.setSystemAccent(true),
+        .accent_zfe => self.setSystemAccent(false),
         .copy_to_other => self.transferToOther(false),
         .move_to_other => self.transferToOther(true),
         .compare_panes => self.comparePanes(),
@@ -4125,7 +4145,16 @@ fn setTheme(self: *App, m: settings_mod.ThemeMode) void {
         .system => "跟随系统",
         .light => "浅色",
         .dark => "深色",
+        .black => "纯黑",
+        .warm => "暖色",
     }}, false);
+}
+
+fn setSystemAccent(self: *App, on: bool) void {
+    self.system_accent = on;
+    settings_mod.writeSystemAccent(on);
+    self.onThemeMaybeChanged();
+    self.setNotice("{s}", .{if (on) "强调色：跟随系统" else "强调色：zfe 蓝色"}, false);
 }
 
 fn setShell(self: *App, which: settings_mod.Which, on: bool) void {
