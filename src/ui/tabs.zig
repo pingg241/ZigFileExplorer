@@ -54,8 +54,11 @@ pub const State = struct {
     groups: std.ArrayList(core.groups.Group) = .empty,
     /// 列标题的筛选（colfilter.zig）
     col_filter: @import("colfilter.zig").State = .{},
+    /// 便携设备里的文件夹（devview.zig）
+    dev: @import("devview.zig").State = .{},
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
+        @import("devview.zig").deinitState(&s.dev, gpa);
         s.col_filter.deinit(gpa);
         s.groups.deinit(gpa);
         s.dir_known.deinit(gpa);
@@ -100,6 +103,7 @@ pub const Tabs = struct {
 /// 标签页的标题：文件夹名（根目录显示 “C:”，UNC 显示 “\\server\share”）。
 fn titleOf(path: []const u16) []const u16 {
     if (path.len == 0) return L("此电脑");
+    if (@import("devview.zig").isDevPath(path)) return path[std.mem.lastIndexOfScalar(u16, path, '\\').? + 1 ..];
     if (@import("../platform/win/wsl.zig").isRoot(path)) return @import("../platform/win/wsl.zig").label;
     var it = core.path.crumbs(path);
     var last: []const u16 = path;

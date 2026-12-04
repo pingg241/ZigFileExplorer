@@ -20,6 +20,7 @@ const propcols = @import("propcols.zig");
 const columns = @import("columns.zig");
 const mediaprops = @import("../platform/win/mediaprops.zig");
 const drivesview = @import("drivesview.zig");
+const devview = @import("devview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const pad: f32 = 16;
@@ -62,7 +63,7 @@ pub const Summary = struct {
 
 /// 详细信息窗格要显示缩略图的那一项（只选中一项时）；没有就返回 null。
 pub fn target(self: *const App) ?u32 {
-    if (drivesview.active(self)) return null; // 此电脑
+    if (drivesview.active(self) or devview.active(self)) return null; // 此电脑；设备上的文件没有路径
     if (self.selected.count() != 1) return null;
     var it = self.selected.iterator(.{});
     return @intCast(it.next() orelse return null);

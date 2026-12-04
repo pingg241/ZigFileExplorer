@@ -13,6 +13,7 @@ const win32 = @import("../platform/win/win32.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const folderscan = @import("folderscan.zig");
 const App = @import("App.zig");
+const devview = @import("devview.zig");
 const binview = @import("binview.zig");
 const recentview = @import("recentview.zig");
 const libview = @import("libview.zig");
@@ -56,6 +57,17 @@ pub fn rebuild(self: *App) void {
         // 回收站 / 最近使用的文件：此电脑 › 回收站（点它就是它自己）
         const n = self.path.items.len;
         self.crumbs.append(self.gpa, .{ .label_start = 0, .label_end = @intCast(n), .prefix_end = @intCast(n), .w = dw.measure(self.path.items, f) }) catch return;
+        return;
+    }
+    if (devview.active(self)) {
+        // 此电脑 › 设备 › 内部共享存储空间 › DCIM
+        const p = self.path.items;
+        var i: usize = devview.computer.len + 1;
+        while (i < p.len) {
+            const end = std.mem.indexOfScalarPos(u16, p, i, '\\') orelse p.len;
+            if (end > i) self.crumbs.append(self.gpa, .{ .label_start = @intCast(i), .label_end = @intCast(end), .prefix_end = @intCast(end), .w = dw.measure(p[i..end], f) }) catch return;
+            i = end + 1;
+        }
         return;
     }
     var it = core.path.crumbs(self.path.items);
@@ -414,6 +426,10 @@ pub fn commit(self: *App, raw: []u16) void {
     if (@import("galleryview.zig").isGalleryPath(s)) return self.navigate(s, .push) catch |e| self.report(e);
     if (networkview.isNetworkPath(s)) return self.navigate(networkview.path, .push) catch |e| self.report(e);
     if (wsl.isRoot(s)) return self.navigate(wsl.root(), .push) catch |e| self.report(e);
+    if (devview.isDevPath(s)) {
+        while (s.len > 0 and s[s.len - 1] == '\\') s = s[0 .. s.len - 1];
+        return self.navigate(s, .push) catch |e| self.report(e);
+    }
 
     // 长路径最长 32767 个字符，几块缓冲区放在堆上，不占 UI 线程的栈
     const n_max = core.path.max_len + 1;

@@ -1,4 +1,4 @@
-# 端到端测试（windows.yml 的“端到端”一步运行它）：用真实的键盘、鼠标输入驱动 zfe.exe。
+﻿# 端到端测试（windows.yml 的“端到端”一步运行它）：用真实的键盘、鼠标输入驱动 zfe.exe。
 #
 # 每一项测试单独包在 try / catch 里：一项失败只记下来（打 ::error:: 注解、截图），把 zfe 恢复到能用的状态
 # （关掉弹出的东西；退出了就重启）后接着跑下一项，最后一次列出所有失败的项再让这一步失败。
@@ -2240,6 +2240,116 @@ if (-not $d -or $d.Trim().Trim('"') -notmatch '^[A-Za-z]:\\?$') { Snap "e2e-fail
 "✓ 退出搜索回到驱动器列表"
 } catch { Fail $__test $_ }
 
+$__test = '手机和相机（便携设备）'; "======== $__test ========"
+try {
+# 测试机上没有手机：把一个 .zip 登记成测试设备（HKCU\Software\zfe 的 TestDevice），
+# zfe 用和手机完全一样的 Shell 代码（列设备、进文件夹、复制进出）浏览它
+$devSrc = Join-Path $root 'devsrc'
+New-Item -ItemType Directory -Force (Join-Path $devSrc 'DCIM') | Out-Null
+Set-Content -Path (Join-Path $devSrc 'DCIM\photo1.txt') -Value 'p1'
+Set-Content -Path (Join-Path $devSrc 'readme.txt') -Value 'r'
+$devZip = Join-Path $root 'ZfeTestPhone.zip'
+Remove-Item $devZip -Force -ErrorAction SilentlyContinue
+Compress-Archive -Path (Join-Path $devSrc '*') -DestinationPath $devZip
+New-Item -Path 'HKCU:\Software\zfe' -Force -ErrorAction SilentlyContinue | Out-Null
+Set-ItemProperty -Path 'HKCU:\Software\zfe' -Name TestDevice -Value $devZip
+$devName = 'ZfeTestPhone.zip'
+$devPath = "此电脑\$devName"
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('此电脑{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*此电脑*' } '进入此电脑'
+# 设备在后台列出来，列到了此电脑会重列一次
+$rows = ''
+for ($i = 0; $i -lt 30 -and $rows -notmatch [regex]::Escape($devPath); $i++) {
+  Start-Sleep -Milliseconds 500
+  [System.Windows.Forms.SendKeys]::SendWait('^a')
+  Start-Sleep -Milliseconds 100
+  $rows = CopiedPath
+}
+"此电脑里的项目：$rows"
+if ($rows -notmatch [regex]::Escape($devPath)) { Snap "e2e-fail"; throw "此电脑里没列出测试设备 $devName" }
+"✓ 此电脑里列出了设备 $devName"
+Snap "e2e-device-in-pc"
+# 双击设备（键入名字选中再回车）进去：根下有 DCIM 和 readme.txt
+SelectByName $devName
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like "*$devName*" } '进入设备'
+$rows = ''
+for ($i = 0; $i -lt 30 -and $rows -notmatch 'readme\.txt'; $i++) {
+  Start-Sleep -Milliseconds 500
+  [System.Windows.Forms.SendKeys]::SendWait('^a')
+  Start-Sleep -Milliseconds 100
+  $rows = CopiedPath
+}
+"设备根：$rows"
+if ($rows -notmatch [regex]::Escape("$devPath\DCIM") -or $rows -notmatch [regex]::Escape("$devPath\readme.txt")) { Snap "e2e-fail"; throw "设备根下没列出 DCIM 和 readme.txt" }
+"✓ 设备根下列出 DCIM 和 readme.txt"
+Snap "e2e-device-root"
+# 进 DCIM，复制 photo1.txt 出来，粘贴到电脑上的文件夹
+SelectByName 'DCIM'
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*DCIM*' } '进入设备里的 DCIM'
+Start-Sleep -Milliseconds 1500
+SelectByName 'photo1.txt'
+[System.Windows.Forms.SendKeys]::SendWait('^c')
+Start-Sleep -Milliseconds 500
+$devOut = New-Item -ItemType Directory -Force (Join-Path $root 'devout')
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($devOut.FullName -replace '~', '{~}') + '{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*devout*' } '进入 devout'
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+for ($i = 0; $i -lt 60 -and -not (Test-Path (Join-Path $devOut.FullName 'photo1.txt')); $i++) { Start-Sleep -Milliseconds 250 }
+if (-not (Test-Path (Join-Path $devOut.FullName 'photo1.txt'))) { Snap "e2e-fail"; throw "从设备复制出来的 photo1.txt 没出现在 devout 里" }
+if ((Get-Content (Join-Path $devOut.FullName 'photo1.txt') -Raw).Trim() -ne 'p1') { throw "复制出来的 photo1.txt 内容不对" }
+"✓ 从设备复制文件到电脑"
+# 电脑上的文件复制进设备的 DCIM
+Set-Content -Path (Join-Path $root 'newin.txt') -Value 'in'
+powershell.exe -NoProfile -Command "Set-Clipboard -Path '$(Join-Path $root 'newin.txt')'"
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait("$devPath\DCIM{ENTER}")
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*DCIM*' } '地址栏输入设备路径进 DCIM'
+Start-Sleep -Milliseconds 1500
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$inZip = $false
+for ($i = 0; $i -lt 80 -and -not $inZip; $i++) {
+  Start-Sleep -Milliseconds 250
+  try {
+    $z = [System.IO.Compression.ZipFile]::OpenRead($devZip)
+    $inZip = @($z.Entries | Where-Object { $_.FullName -replace '\\', '/' -eq 'DCIM/newin.txt' }).Count -gt 0
+    $z.Dispose()
+  } catch { }
+}
+if (-not $inZip) { Snap "e2e-fail"; throw "粘贴进设备 DCIM 的 newin.txt 没写进去" }
+"✓ 从电脑复制文件进设备"
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+$rows = ''
+for ($i = 0; $i -lt 30 -and $rows -notmatch 'newin\.txt'; $i++) {
+  Start-Sleep -Milliseconds 500
+  [System.Windows.Forms.SendKeys]::SendWait('^a')
+  Start-Sleep -Milliseconds 100
+  $rows = CopiedPath
+}
+if ($rows -notmatch 'newin\.txt') { Snap "e2e-fail"; throw "复制进设备以后列表没刷新出 newin.txt：$rows" }
+"✓ 列表自动刷新出 newin.txt"
+# Alt+↑ 回到设备根，再 Alt+↑ 回到此电脑
+[System.Windows.Forms.SendKeys]::SendWait('%{UP}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like "*$devName*" -and $p.MainWindowTitle -notlike '*DCIM*' } 'Alt+↑ 回到设备根'
+[System.Windows.Forms.SendKeys]::SendWait('%{UP}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*此电脑*' } 'Alt+↑ 回到此电脑'
+Snap "e2e-device-done"
+} catch { Fail $__test $_ }
+Remove-ItemProperty -Path 'HKCU:\Software\zfe' -Name TestDevice -ErrorAction SilentlyContinue
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+
 $__test = '空格键快速预览'; "======== $__test ========"
 try {
 # 空格打开快速预览：整个窗口压暗，中间一个大面板；方向键换文件时面板还开着；Esc / 空格关掉。
@@ -2429,7 +2539,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 46 项，失败 $($failed.Count) 项"
+"端到端：共 47 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }

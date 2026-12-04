@@ -23,6 +23,7 @@ const d2d = @import("../platform/win/d2d.zig");
 const folderscan = @import("folderscan.zig");
 const App = @import("App.zig");
 const drivesview = @import("drivesview.zig");
+const devview = @import("devview.zig");
 const icons = @import("icons.zig");
 const binview = @import("binview.zig");
 const quickaccess = @import("../platform/win/quickaccess.zig");
@@ -46,7 +47,7 @@ pub const default_w: f32 = 230;
 /// 拖动调整宽度的热区（右边缘两侧各几 DIP）
 pub const grip: f32 = 4;
 
-pub const Kind = enum { recent, gallery, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library, network, linux, distro, profile, control };
+pub const Kind = enum { recent, gallery, cloud, known, pinned, bin, separator, computer, drive, folder, libraries, library, network, linux, distro, profile, control, device };
 
 pub const Node = struct {
     kind: Kind,
@@ -152,10 +153,21 @@ pub const Pane = struct {
         pane.nodes.replaceRangeAssumeCapacity(i + 1, end - (i + 1), &.{});
     }
 
+    /// 插上 / 拔掉了手机这类设备：“此电脑”展开着就重新展开一次。
+    pub fn devicesChanged(pane: *Pane, gpa: Allocator) void {
+        for (pane.nodes.items, 0..) |n, i| if (n.kind == .computer) {
+            if (n.expanded) {
+                pane.collapse(gpa, i);
+                pane.expand(gpa, i) catch {};
+            }
+            return;
+        };
+    }
+
     /// 展开第 i 个节点：列出它下面的子文件夹（“此电脑”列出驱动器），插在它后面。
     pub fn expand(pane: *Pane, gpa: Allocator, i: usize) !void {
         const node = pane.nodes.items[i];
-        if (node.expanded or node.pending_scan != null or node.depth == std.math.maxInt(u8) or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .gallery or node.kind == .library or node.kind == .network or node.kind == .control) return;
+        if (node.expanded or node.pending_scan != null or node.depth == std.math.maxInt(u8) or node.kind == .separator or node.kind == .bin or node.kind == .recent or node.kind == .gallery or node.kind == .library or node.kind == .network or node.kind == .control or node.kind == .device) return;
         const depth = node.depth + 1;
         var at = i + 1;
         if (node.kind == .libraries) {
@@ -187,6 +199,15 @@ pub const Pane = struct {
                 const root = [_]u16{ 'A' + @as(u16, @intCast(l)), ':', '\\' };
                 var lbuf: [80]u16 = undefined;
                 try pane.add(gpa, at, .drive, depth, &root, driveLabel(&lbuf, root[0]));
+                at += 1;
+            }
+            // 手机、相机（devview.zig 在后台列出来的）
+            for (devview.names()) |d| {
+                var pb: [600]u16 = undefined;
+                const p = core.path.join(&pb, devview.computer, d.name) catch continue;
+                try pane.add(gpa, at, .device, depth, p, d.name);
+                pane.nodes.items[at].has_children = false;
+                pane.nodes.items[at].shell_id = d.parsing;
                 at += 1;
             }
         } else {
@@ -699,7 +720,7 @@ pub fn paint(self: *App, p: App.Painter, hit: App.Hit) void {
         const ix = x0 + toggle_w + 2;
         const cy = y + h / 2;
         if (!self.drawSystemIcon(p, iconAsk(n), ix, cy, 1)) switch (n.kind) {
-            .drive, .computer => App.drawDriveIcon(p, pal, ix, cy),
+            .drive, .computer, .device => App.drawDriveIcon(p, pal, ix, cy),
             else => App.drawFolderIcon(p, pal, ix, cy),
         };
         p.text(n.label, self.gfx.text, .{ .left = ix + 24, .top = y, .right = w - 10, .bottom = y + h }, pal.text);
@@ -723,6 +744,7 @@ fn iconAsk(n: Node) icons.Ask {
         // shlguid.h：CLSID_ControlPanel
         .control => .{ .kind = .shell, .id = L("::{21EC2020-3AEA-1069-A2DD-08002B30309D}") },
         .cloud => .{ .kind = .shell, .id = n.shell_id },
+        .device => if (n.shell_id.len > 0) .{ .kind = .shell, .id = n.shell_id } else .{ .kind = .folder },
         // CLSID_NetworkExplorerFolder（shobjidl.h）
         .network => .{ .kind = .shell, .id = icons.namespace.network },
         .linux => .{ .kind = .shell, .id = wsl.shell_id },

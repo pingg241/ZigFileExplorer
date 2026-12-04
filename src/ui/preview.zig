@@ -25,6 +25,7 @@ const icons = @import("icons.zig");
 const detailspane = @import("detailspane.zig");
 const App = @import("App.zig");
 const drivesview = @import("drivesview.zig");
+const devview = @import("devview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -293,7 +294,7 @@ pub fn sync(self: *App) void {
     var buf: [core.path.max_len + 1]u16 = undefined;
     var dir = false;
     const want: []const u16 = blk: {
-        if (drivesview.active(self)) break :blk &.{}; // 此电脑：不预览驱动器
+        if (drivesview.active(self) or devview.active(self)) break :blk &.{}; // 此电脑：不预览驱动器；设备上的文件没有路径
         if (pv.mode == .details) {
             // 详细信息窗格跟着选择走（选中一项才有缩略图），不跟焦点
             const idx = detailspane.target(self) orelse break :blk &.{};

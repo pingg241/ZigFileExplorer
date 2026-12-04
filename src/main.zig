@@ -98,6 +98,8 @@ test {
     _ = @import("ui/App.zig");
     _ = @import("ui/uia.zig");
     _ = @import("platform/win/defaultfm.zig");
+    _ = @import("platform/win/shellns.zig");
+    _ = @import("ui/devview.zig");
     _ = @import("ui/palette.zig");
     _ = @import("ui/libview.zig");
     _ = @import("ui/history.zig");

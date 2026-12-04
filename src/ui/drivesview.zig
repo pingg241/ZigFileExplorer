@@ -42,7 +42,8 @@ pub fn active(self: *const App) bool {
 
 /// 列表里的条目名是“C:”这种；返回盘符序号 0…25。
 fn letterOf(name: []const u16) ?u8 {
-    if (name.len < 1) return null;
+    // 设备（手机、相机）也列在此电脑里，名字不是“X:”
+    if (name.len != 2 or name[1] != ':') return null;
     const c = name[0] | 0x20;
     if (c < 'a' or c > 'z') return null;
     return @intCast(c - 'a');
@@ -115,8 +116,7 @@ pub fn filterEmpty(self: *App) void {
     if (!active(self) or !self.view_opts.hide_empty_drives or empty_mask == 0) return;
     var w: usize = 0;
     for (self.list.order.items) |idx| {
-        const l = letterOf(self.list.name(idx)) orelse continue;
-        if (empty_mask & (@as(u32, 1) << @intCast(l)) != 0) continue;
+        if (letterOf(self.list.name(idx))) |l| if (empty_mask & (@as(u32, 1) << @intCast(l)) != 0) continue;
         self.list.order.items[w] = idx;
         w += 1;
     }

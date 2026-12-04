@@ -18,6 +18,7 @@ const theme = @import("theme.zig");
 const typename = @import("typename.zig");
 const groupview = @import("groupview.zig");
 const drivesview = @import("drivesview.zig");
+const devview = @import("devview.zig");
 const volinfo = @import("../platform/win/volinfo.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
@@ -286,7 +287,7 @@ const Cells = struct {
         const opacity: f32 = if (a.HIDDEN) 0.5 else 1;
         var drawn = false;
         const ask = self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf);
-        if (!drives_view and !a.DIRECTORY and !self.view_opts.icons_only and self.icons_big.thumbWorth(name)) {
+        if (!drives_view and !a.DIRECTORY and !self.view_opts.icons_only and !devview.active(self) and self.icons_big.thumbWorth(name)) {
             const folder = self.list.folder(idx);
             var dir_buf: [core.path.max_len]u16 = undefined;
             if (dirOf(&dir_buf, self.path.items, folder)) |dir| {
@@ -324,7 +325,7 @@ fn paintHoriz(self: *App, p: App.Painter, c: Cell, r: d2d.RectF, idx: u32, name:
     } else {
         const iy = cy - c.icon / 2;
         const ask = self.iconAsk(self.list.name(idx), name, a, drives_view, ebuf);
-        if (!drives_view and !a.DIRECTORY and !self.view_opts.icons_only and self.icons_big.thumbWorth(name)) {
+        if (!drives_view and !a.DIRECTORY and !self.view_opts.icons_only and !devview.active(self) and self.icons_big.thumbWorth(name)) {
             var dir_buf: [core.path.max_len]u16 = undefined;
             if (dirOf(&dir_buf, self.path.items, self.list.folder(idx))) |dir| {
                 drawn = self.icons_big.draw(p.rt, self.gfx.target_gen, scale, .{ .kind = .thumb, .id = name, .dir = dir }, ix, iy, opacity);

@@ -10,6 +10,7 @@ const d2d = @import("../platform/win/d2d.zig");
 const win32 = @import("../platform/win/win32.zig");
 const propcols = @import("propcols.zig");
 const drivesview = @import("drivesview.zig");
+const devview = @import("devview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -39,7 +40,7 @@ pub fn onHover(self: *App, hit: App.Hit) void {
     };
     if (want != null and self.tip.idx != null and want.? == self.tip.idx.? and !self.tip.shown) return;
     hide(self);
-    if (want == null or !self.view_opts.info_tip or drivesview.active(self)) return;
+    if (want == null or !self.view_opts.info_tip or drivesview.active(self) or devview.active(self)) return;
     self.tip.idx = want;
     _ = win32.SetTimer(self.hwnd, timer_tip, hoverMs(), null);
 }
