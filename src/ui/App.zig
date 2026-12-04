@@ -482,6 +482,7 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16, bench: ?*benchmode.St
     benchmode.phase("droptarget");
     // 让 WM_NCCALCSIZE 立刻生效（文档：处理结果要到客户区需要重算大小时才看得到）
     _ = win32.SetWindowPos(self.hwnd, null, 0, 0, 0, 0, win32.SWP_NOMOVE | win32.SWP_NOSIZE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE | win32.SWP_FRAMECHANGED);
+    benchmode.phase("framechanged");
     _ = win32.ShowWindow(self.hwnd, win32.SW_SHOWDEFAULT);
     benchmode.phase("show");
     _ = win32.UpdateWindow(self.hwnd); // 立即画第一帧，避免先闪一下空白窗口
@@ -4276,6 +4277,17 @@ fn setWindowIcons(self: *App, dpi: u32) void {
 // ======================================================================== 窗口过程
 
 fn wndProc(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) callconv(.winapi) win32.LRESULT {
+    if (!benchmode.recording or benchmode.msgs_done) return handleMessage(hwnd, msg, wp, lp);
+    const d = benchmode.msg_depth;
+    benchmode.msg_depth = d +| 1;
+    const t = benchmode.qpc();
+    const r = handleMessage(hwnd, msg, wp, lp);
+    benchmode.msg_depth = d;
+    benchmode.msgTime(msg, d, benchmode.msBetween(t, benchmode.qpc()));
+    return r;
+}
+
+fn handleMessage(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM) win32.LRESULT {
     if (msg == win32.WM_NCCREATE) {
         const cs: *const win32.CREATESTRUCTW_head = @ptrFromInt(@as(usize, @bitCast(lp)));
         const self: *App = @ptrCast(@alignCast(cs.lpCreateParams.?));
@@ -4975,7 +4987,10 @@ fn paint(self: *App) void {
 
 fn benchAfterPaint(self: *App, b: *benchmode.Startup, frame_t0: i64, cpu_end: i64) void {
     if (b.done) return;
-    if (b.first_frame_ms == null) b.first_frame_ms = benchmode.msBetween(benchmode.t0_qpc, benchmode.qpc());
+    if (b.first_frame_ms == null) {
+        b.first_frame_ms = benchmode.msBetween(benchmode.t0_qpc, benchmode.qpc());
+        benchmode.msgs_done = true;
+    }
     benchmode.text_misses = self.text_cache.misses;
     b.onFrame(frame_t0, cpu_end);
     switch (self.status) {

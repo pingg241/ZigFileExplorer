@@ -3,14 +3,15 @@
 //! 为什么要映射：建完的索引写进文件以后，进程里就不再留一份堆上的拷贝；映射的页属于系统的文件缓存，
 //! 内存紧张时系统直接丢掉（不用写页面文件），用到时再从缓存或磁盘读回来。下次启动直接载入、
 //! 再读 USN 日志补上关掉期间的变化，不用再把整个 MFT 读一遍。
-//! 映射用写时复制（PAGE_WRITECOPY + FILE_MAP_COPY）：USN 日志改到的那几页变成进程私有，文件本身不变。
+//! 映射是只读的（PAGE_READONLY + FILE_MAP_READ）。USN 日志要改前一段时，core/index.zig 的 Col 按页复制到堆上再改。
+//! 不用系统的写时复制映射（PAGE_WRITECOPY）：CI 上量出来那样整个视图一映射就全部算进提交内存（私有内存），
+//! 42 MB 的文件私有内存就多 42 MB，哪怕一页都没改。
 //!
 //! 文件放在 %LOCALAPPDATA%\zfe 下，只给 Administrators 和 SYSTEM 访问权限（D:P(A;;FA;;;BA)(A;;FA;;;SY)）：
 //! 索引里有整卷所有文件名（包括别的用户的文件夹里的），而建索引本来就要管理员权限，不能让没提权的程序读到。
 //!
 //! 文档（learn.microsoft.com）：
-//!   * CreateFileMappingW 的 PAGE_WRITECOPY 要求文件句柄有 GENERIC_READ；
-//!   * MapViewOfFile 的 FILE_MAP_COPY：写入时给这一页做私有副本，不写回文件；
+//!   * CreateFileMappingW 的 PAGE_READONLY 要求文件句柄有 GENERIC_READ，MapViewOfFile 用 FILE_MAP_READ；
 //!   * “映射的视图保持着对映射对象的引用”，所以映射以后文件句柄和映射句柄都可以马上关掉，只留视图；
 //!   * CreateFile 打开已存在的文件时忽略 lpSecurityAttributes 里的安全描述符，所以先删再新建。
 //! 常量按 Zig 自带 mingw-w64 的 winnt.h / memoryapi.h / sddl.h / knownfolders.h。
@@ -23,13 +24,13 @@ const windows = std.os.windows;
 const Index = core.index.Index;
 
 extern "kernel32" fn CreateFileMappingW(windows.HANDLE, ?*anyopaque, u32, u32, u32, ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
-extern "kernel32" fn MapViewOfFile(windows.HANDLE, u32, u32, u32, usize) callconv(.winapi) ?[*]align(4096) u8;
+extern "kernel32" fn MapViewOfFile(windows.HANDLE, u32, u32, u32, usize) callconv(.winapi) ?[*]align(4096) const u8;
 extern "kernel32" fn UnmapViewOfFile(*const anyopaque) callconv(.winapi) win32.BOOL;
 extern "kernel32" fn LocalFree(?*anyopaque) callconv(.winapi) ?*anyopaque;
 extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW([*:0]const u16, u32, *?*anyopaque, ?*u32) callconv(.winapi) win32.BOOL;
 
-const PAGE_WRITECOPY = 0x08; // winnt.h
-const FILE_MAP_COPY = 0x1; // memoryapi.h
+const PAGE_READONLY = 0x02; // winnt.h
+const FILE_MAP_READ = 0x4; // memoryapi.h：SECTION_MAP_READ
 const FILE_SHARE_READ = 0x1;
 const FILE_SHARE_DELETE = 0x4; // winnt.h
 const CREATE_NEW = 1;
@@ -48,10 +49,10 @@ const SecurityAttributes = extern struct {
 
 /// 映射着的索引文件。
 pub const Mapped = struct {
-    view: [*]align(4096) u8,
+    view: [*]align(4096) const u8,
     len: usize,
 
-    pub fn bytes(m: Mapped) []align(4096) u8 {
+    pub fn bytes(m: Mapped) []align(4096) const u8 {
         return m.view[0..m.len];
     }
 
@@ -60,16 +61,16 @@ pub const Mapped = struct {
     }
 };
 
-/// 打开并映射（写时复制）。文件太小或读不了返回 null。
+/// 打开并只读映射。文件太小或读不了返回 null。
 pub fn map(path: [*:0]const u16) ?Mapped {
     const f = win32.CreateFileW(path, win32.GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, null, win32.OPEN_EXISTING, 0, null);
     if (f == win32.INVALID_HANDLE_VALUE) return null;
     defer windows.CloseHandle(f);
     var size: i64 = 0;
     if (!win32.GetFileSizeEx(f, &size).toBool() or size < @sizeOf(Index.Header) or size > std.math.maxInt(u32)) return null;
-    const m = CreateFileMappingW(f, null, PAGE_WRITECOPY, 0, 0, null) orelse return null;
+    const m = CreateFileMappingW(f, null, PAGE_READONLY, 0, 0, null) orelse return null;
     defer windows.CloseHandle(m);
-    const v = MapViewOfFile(m, FILE_MAP_COPY, 0, 0, 0) orelse return null;
+    const v = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0) orelse return null;
     return .{ .view = v, .len = @intCast(size) };
 }
 

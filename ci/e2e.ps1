@@ -1739,7 +1739,12 @@ if ($titleRow -lt 0) { Snap "e2e-fail"; throw "详细信息窗格里点不出编
 "详细信息窗格：第 $titleRow 行是标题"
 [System.Windows.Forms.SendKeys]::SendWait('ZfeTitle{ENTER}')
 $shellApp = New-Object -ComObject Shell.Application
-function PhotoProp([string]$name) { $shellApp.Namespace($propDir.FullName).ParseName('photo.jpg').ExtendedProperty($name) }
+# 属性处理程序写 JPEG 时先写临时文件再换掉原文件：换的那一下 ParseName 会拿到 null，当成“还没读到”，WaitFor 再问
+function PhotoProp([string]$name) {
+  $it = $shellApp.Namespace($propDir.FullName).ParseName('photo.jpg')
+  if ($null -eq $it) { return $null }
+  return $it.ExtendedProperty($name)
+}
 WaitFor { (PhotoProp 'System.Title') -eq 'ZfeTitle' } '详细信息窗格里改标题（Shell 读回来是 ZfeTitle）'
 Start-Sleep -Milliseconds 800
 # 分级在标题、作者、标记下面；第 4 颗星 = 75。窗口矮的时候分级那一行在窗格底边下面：

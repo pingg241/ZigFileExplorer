@@ -99,6 +99,25 @@ pub fn phase(name: []const u8) void {
     n_phases += 1;
 }
 
+/// 第一帧之前窗口过程处理每种消息花的时间（含嵌套在里面的消息和 DefWindowProc），按消息号和嵌套深度合计。
+/// 只在 startup 模式、第一帧提交之前记，用来找 ShowWindow 那一段的时间花在哪。
+pub var msg_depth: u8 = 0;
+pub var msgs_done: bool = false;
+const MsgStat = struct { msg: u32, depth: u8, ms: f64, n: u32 };
+var msg_stats: [64]MsgStat = undefined;
+var n_msg: usize = 0;
+
+pub fn msgTime(msg: u32, depth: u8, ms: f64) void {
+    for (msg_stats[0..n_msg]) |*m| if (m.msg == msg and m.depth == depth) {
+        m.ms += ms;
+        m.n += 1;
+        return;
+    };
+    if (n_msg == msg_stats.len) return;
+    msg_stats[n_msg] = .{ .msg = msg, .depth = depth, .ms = ms, .n = 1 };
+    n_msg += 1;
+}
+
 /// 进程创建（内核记的时刻）到 main() 开头：加载器映射 exe 和导入的 DLL、运行库初始化。
 fn processToMainMs() ?f64 {
     var c: std.os.windows.FILETIME = undefined;
@@ -384,6 +403,7 @@ pub const Startup = struct {
         defer pt.deinit(s.gpa);
         if (processToMainMs()) |ms| pt.print(s.gpa, "phase_process_to_main_ms: {d:.1}\n", .{ms}) catch {};
         for (phase_names[0..n_phases], phase_at[0..n_phases]) |name, at| pt.print(s.gpa, "phase_{s}_ms: {d:.1}\n", .{ name, at }) catch {};
+        for (msg_stats[0..n_msg]) |m| if (m.ms >= 0.3) pt.print(s.gpa, "msg_d{d}_{x:0>4}_ms: {d:.1}\nmsg_d{d}_{x:0>4}_n: {d}\n", .{ m.depth, m.msg, m.ms, m.depth, m.msg, m.n }) catch {};
         pt.appendSlice(s.gpa, "\n") catch {};
         writeReport(s.io, s.out, pt.items);
         s.done = true;

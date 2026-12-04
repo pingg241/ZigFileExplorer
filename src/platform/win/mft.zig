@@ -186,7 +186,7 @@ pub fn applyJournal(gpa: std.mem.Allocator, vol: windows.HANDLE, journal_id: u64
                 if (@as(usize, noff) + nlen <= rlen and nlen % 2 == 0) {
                     const name: []align(1) const u16 = @ptrCast(rec[noff..][0..nlen]);
                     if (reason & USN_REASON_FILE_DELETE != 0) {
-                        ix.remove(frn);
+                        try ix.remove(gpa, frn);
                     } else if (reason & USN_REASON_RENAME_OLD_NAME != 0 and reason & USN_REASON_RENAME_NEW_NAME == 0) {
                         // 改名 / 移动的前一半（旧名字）：不删，等后一半（新名字）就地更新，
                         // 这样文件夹改名以后，里面的条目还指着同一条

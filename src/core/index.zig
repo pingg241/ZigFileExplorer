@@ -82,23 +82,62 @@ fn appendName(gpa: Allocator, pool: *std.ArrayList(u8), base_len: usize, nm: []a
     return @as(u32, @intCast(off)) | wide_bit;
 }
 
-/// 一列：前一段是建完时定下的（可以指向映射的文件），后一段是之后新加的。
+/// 一列：前一段是建完时定下的（可以指向只读映射的文件），后一段是之后新加的（堆上）。
+/// 前一段要改的时候按 1024 项一页复制到堆上再改（自己做的写时复制）：
+/// 不用系统的写时复制映射，因为那样整个视图都要先算进提交内存（私有内存）。
 pub fn Col(comptime T: type) type {
     return struct {
         const Self = @This();
-        base: []T = &.{},
+        pub const page_len = 1024;
+        base: []const T = &.{},
+        /// 前一段里改过的页（下标 / page_len → 那一页的堆上副本）；没改过时是空的
+        patched: []?*[page_len]T = &.{},
         tail: std.ArrayList(T) = .empty,
 
+        pub fn deinit(c: *Self, gpa: Allocator, owns_base: bool) void {
+            if (owns_base) gpa.free(c.base);
+            for (c.patched) |pg| if (pg) |x| gpa.destroy(x);
+            gpa.free(c.patched);
+            c.tail.deinit(gpa);
+            c.* = .{};
+        }
         pub fn len(c: *const Self) usize {
             return c.base.len + c.tail.items.len;
         }
         pub fn get(c: *const Self, i: usize) T {
-            return if (i < c.base.len) c.base[i] else c.tail.items[i - c.base.len];
+            if (i >= c.base.len) return c.tail.items[i - c.base.len];
+            if (c.patched.len != 0) if (c.patched[i / page_len]) |pg| return pg[i % page_len];
+            return c.base[i];
         }
-        pub fn set(c: *Self, i: usize, v: T) void {
-            if (i < c.base.len) c.base[i] = v else c.tail.items[i - c.base.len] = v;
+        pub fn set(c: *Self, gpa: Allocator, i: usize, v: T) !void {
+            if (i >= c.base.len) {
+                c.tail.items[i - c.base.len] = v;
+                return;
+            }
+            if (c.patched.len == 0) {
+                c.patched = try gpa.alloc(?*[page_len]T, (c.base.len + page_len - 1) / page_len);
+                @memset(c.patched, null);
+            }
+            const p = i / page_len;
+            const pg = c.patched[p] orelse blk: {
+                const x = try gpa.create([page_len]T);
+                const start = p * page_len;
+                const n = @min(page_len, c.base.len - start);
+                @memcpy(x[0..n], c.base[start..][0..n]);
+                c.patched[p] = x;
+                break :blk x;
+            };
+            pg[i % page_len] = v;
         }
-        /// [off, off + n) 整段在同一段里（名字是整个追加的）
+        /// 前一段里 `i` 所在的那一页（改过就是副本），返回 [页起点, 页终点) 和内容
+        pub fn page(c: *const Self, i: usize) struct { usize, []const T } {
+            const p = i / page_len;
+            const start = p * page_len;
+            const n = @min(page_len, c.base.len - start);
+            if (c.patched.len != 0) if (c.patched[p]) |pg| return .{ start, pg[0..n] };
+            return .{ start, c.base[start..][0..n] };
+        }
+        /// [off, off + n) 整段在同一段里（名字是整个追加的，前一段的名字从来不改）
         pub fn run(c: *const Self, off: usize, n: usize) []const T {
             return if (off < c.base.len) c.base[off..][0..n] else c.tail.items[off - c.base.len ..][0..n];
         }
@@ -121,10 +160,7 @@ pub const Index = struct {
     owns_base: bool = false,
 
     pub fn deinit(ix: *Index, gpa: Allocator) void {
-        inline for (.{ "parent", "meta", "name", "by_record", "name_off", "pool" }) |f| {
-            if (ix.owns_base) gpa.free(@field(ix, f).base);
-            @field(ix, f).tail.deinit(gpa);
-        }
+        inline for (.{ "parent", "meta", "name", "by_record", "name_off", "pool" }) |f| @field(ix, f).deinit(gpa, ix.owns_base);
         ix.* = .{};
     }
 
@@ -257,15 +293,15 @@ pub const Index = struct {
 
     fn setRecord(ix: *Index, gpa: Allocator, r: u64, i: u32) !void {
         while (r >= ix.by_record.len()) try ix.by_record.tail.append(gpa, none);
-        ix.by_record.set(@intCast(r), i);
+        try ix.by_record.set(gpa, @intCast(r), i);
     }
 
     /// 删掉一条（USN 日志里的删除）：留下墓碑，不挪动别的条目。
-    pub fn remove(ix: *Index, frn: u64) void {
+    pub fn remove(ix: *Index, gpa: Allocator, frn: u64) !void {
         const r = record(frn);
         const i = ix.indexOfRecord(r) orelse return;
-        ix.name.set(i, none);
-        ix.by_record.set(@intCast(r), none);
+        try ix.name.set(gpa, i, none);
+        try ix.by_record.set(gpa, @intCast(r), none);
     }
 
     /// 新建 / 改名 / 移动 / 属性变了：同一个文件（记录号和序号都对得上）就地更新，
@@ -277,14 +313,14 @@ pub const Index = struct {
         const meta = metaOf(frn, attrs);
         if (ix.indexOfRecord(r)) |i| {
             if (ix.meta.get(i) >> 16 == seqOf(frn) and !ix.dead(i)) {
-                ix.meta.set(i, meta);
-                ix.parent.set(i, p);
+                try ix.meta.set(gpa, i, meta);
+                try ix.parent.set(gpa, i, p);
                 var nb: NameBuf = undefined;
                 const old = ix.nameOf(i, &nb);
-                if (!eqlUnaligned(old, nm)) ix.name.set(i, try ix.addName(gpa, nm));
+                if (!eqlUnaligned(old, nm)) try ix.name.set(gpa, i, try ix.addName(gpa, nm));
                 return;
             }
-            ix.name.set(i, none);
+            try ix.name.set(gpa, i, none);
         }
         const i: u32 = @intCast(ix.meta.len());
         if (i >= at_root) return error.IndexTooLarge;
@@ -370,14 +406,14 @@ pub const Index = struct {
         return h;
     }
 
-    /// 让各列的前一段指向 `bytes`（映射进来的文件，要可写：写时复制）。
+    /// 让各列的前一段指向 `bytes`（只读映射进来的文件；要改的页由 Col 复制到堆上）。
     /// `check` 时逐项检查下标和偏移都在范围里（文件可能坏了）；刚自己写出来的文件可以不查，免得把每一页都读一遍。
-    pub fn attach(bytes: []align(8) u8, check: bool) ?Index {
+    pub fn attach(bytes: []align(8) const u8, check: bool) ?Index {
         const h = readHeader(bytes) orelse return null;
         const l = Layout.of(h);
         const u32s = struct {
-            fn at(b: []align(8) u8, off: usize, n: usize) []u32 {
-                return @as([*]u32, @ptrCast(@alignCast(b[off..].ptr)))[0..n];
+            fn at(b: []align(8) const u8, off: usize, n: usize) []const u32 {
+                return @as([*]const u32, @ptrCast(@alignCast(b[off..].ptr)))[0..n];
             }
         }.at;
         var ix: Index = .{};
@@ -602,11 +638,18 @@ pub fn searchParallel(ix: *const Index, gpa: Allocator, m: *const search.Matcher
             };
         }
         fn scan(p: *@This(), ix_: *const Index, gpa_: Allocator, m_: *const search.Matcher, bits_: []const u64, anc_: u32, s: u32, e: u32, lim: usize) !void {
-            // 前一段和后一段分开扫，内层循环里不用判断在哪一段
-            const nb = ix_.name.base.len;
-            const cut: u32 = @intCast(@min(@max(s, nb), e));
-            try p.scanSlice(ix_, gpa_, m_, bits_, anc_, s, ix_.name.base[s..cut], ix_.meta.base[s..cut], lim);
-            if (cut < e) try p.scanSlice(ix_, gpa_, m_, bits_, anc_, cut, ix_.name.tail.items[cut - nb .. e - nb], ix_.meta.tail.items[cut - nb .. e - nb], lim);
+            // 前一段按页扫（改过的页用副本），后一段整段扫；内层循环里不用判断在哪
+            const nb: u32 = @intCast(ix_.name.base.len);
+            var i = s;
+            while (i < @min(e, nb)) {
+                const start, const ids = ix_.name.page(i);
+                _, const metas = ix_.meta.page(i);
+                const lo = i - start;
+                const hi = @min(ids.len, e - start);
+                try p.scanSlice(ix_, gpa_, m_, bits_, anc_, i, ids[lo..hi], metas[lo..hi], lim);
+                i = @intCast(start + hi);
+            }
+            if (i < e) try p.scanSlice(ix_, gpa_, m_, bits_, anc_, i, ix_.name.tail.items[i - nb .. e - nb], ix_.meta.tail.items[i - nb .. e - nb], lim);
         }
         fn scanSlice(p: *@This(), ix_: *const Index, gpa_: Allocator, m_: *const search.Matcher, bits_: []const u64, anc_: u32, first: u32, ids: []const u32, metas: []const u32, lim: usize) !void {
             if (p.out.items.len >= lim) return;
@@ -745,7 +788,7 @@ test "remove and upsert" {
     var ix = try b.finish(t.allocator);
     defer ix.deinit(t.allocator);
 
-    ix.remove(40);
+    try ix.remove(t.allocator, 40);
     {
         const r = try find(&ix, L("a.txt"), root_record);
         defer t.allocator.free(r);
@@ -800,11 +843,11 @@ test "file round trip" {
     for (parts, offs) |p, o| @memcpy(bytes[o..][0..p.len], p);
 
     var m = Index.attach(bytes, true).?;
+    // 前一段只读也能改（按页复制到堆上）
     defer m.deinit(t.allocator); // 前一段不归它管，只释放后一段
     try t.expectEqual(@as(u32, 3), m.len());
     var buf: [32]u16 = undefined;
     try t.expectEqualSlices(u16, L("dir\\名字.txt"), m.relPath(&buf, 2).?);
-    // 映射的那段也能就地改（写时复制）
     try m.upsert(t.allocator, 40, 30, 0x20, L("b.txt"));
     try t.expectEqualSlices(u16, L("dir\\b.txt"), m.relPath(&buf, 1).?);
     try m.upsert(t.allocator, 60, 30, 0x20, L("tail.txt"));
@@ -817,4 +860,45 @@ test "file round trip" {
     // 魔数不对
     bytes[0] = 'X';
     try t.expect(Index.readHeader(bytes) == null);
+}
+
+test "patched pages of a read-only base" {
+    var b: Builder = .{};
+    defer b.deinit(t.allocator);
+    var nb: [32]u8 = undefined;
+    var wb: [32]u16 = undefined;
+    for (0..3000) |k| {
+        const s = try std.fmt.bufPrint(&nb, "f{d}.{s}", .{ k, if (k % 2 == 0) "txt" else "dat" });
+        const w = try std.unicode.utf8ToUtf16Le(&wb, s);
+        try b.add(t.allocator, 100 + k, root_record, 0x20, wb[0..w]);
+    }
+    var ix = try b.finish(t.allocator);
+    defer ix.deinit(t.allocator);
+    const hdr, const parts = ix.fileParts(.{});
+    const l = Index.Layout.of(hdr);
+    const bytes = try t.allocator.alignedAlloc(u8, .@"8", l.total);
+    defer t.allocator.free(bytes);
+    @memset(bytes, 0);
+    @memcpy(bytes[0..@sizeOf(Index.Header)], std.mem.asBytes(&hdr));
+    const offs = [6]usize{ l.parent, l.meta, l.name, l.by_record, l.name_off, l.pool };
+    for (parts, offs) |p, o| @memcpy(bytes[o..][0..p.len], p);
+    const snapshot = try t.allocator.dupe(u8, bytes);
+    defer t.allocator.free(snapshot);
+
+    var m = Index.attach(bytes, true).?;
+    defer m.deinit(t.allocator);
+    // 删掉第 0、1500、2998 条（三个不同的页），改一条的名字
+    try m.remove(t.allocator, 100);
+    try m.remove(t.allocator, 1600);
+    try m.remove(t.allocator, 3098);
+    try m.upsert(t.allocator, 102, root_record, 0x20, L("renamed.dat"));
+    try t.expect(std.mem.eql(u8, bytes, snapshot)); // 映射的那段一个字节都没动
+    var q = (try search.Matcher.init(t.allocator, L("*.txt"))).?;
+    defer q.deinit(t.allocator);
+    for ([_]usize{ 1, 3, 8 }) |threads| {
+        const r = try searchParallel(&m, t.allocator, &q, root_record, 100000, threads);
+        defer t.allocator.free(r);
+        try t.expectEqual(@as(usize, 1500 - 4), r.len);
+        for (r) |i| try t.expect(i % 2 == 0 and i != 0 and i != 1500 and i != 2998 and i != 2);
+    }
 }

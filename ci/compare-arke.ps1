@@ -236,11 +236,24 @@ Add-Table "冷启动打开 $sys32（带窗口）" $real @(
     , @('phase_icons_ms', 'zfe 自己拆：→ 系统图标列表', 'ms')
     , @('phase_navigate_ms', 'zfe 自己拆：→ 开始加载文件夹', 'ms')
     , @('phase_droptarget_ms', 'zfe 自己拆：→ 注册拖放', 'ms')
+    , @('phase_framechanged_ms', 'zfe 自己拆：→ SetWindowPos（让自定义标题栏生效）', 'ms')
     , @('phase_show_ms', 'zfe 自己拆：→ 显示窗口', 'ms')
     , @('phase_paint_target_ms', 'zfe 自己拆：→ 第一帧建好渲染目标', 'ms')
     , @('phase_paint_drawn_ms', 'zfe 自己拆：→ 第一帧画完', 'ms')
     , @('phase_paint_presented_ms', 'zfe 自己拆：→ 第一帧提交', 'ms')
 )
+
+# 第一帧之前 zfe 的窗口过程处理各种消息花的时间（含嵌套消息和 DefWindowProc），按中位数从大到小取前 12 个
+$msgNames = @{ '0001' = 'WM_CREATE'; '0003' = 'WM_MOVE'; '0005' = 'WM_SIZE'; '0006' = 'WM_ACTIVATE'; '0007' = 'WM_SETFOCUS'; '000f' = 'WM_PAINT'; '0014' = 'WM_ERASEBKGND'; '0018' = 'WM_SHOWWINDOW'; '001c' = 'WM_ACTIVATEAPP'; '0024' = 'WM_GETMINMAXINFO'; '0046' = 'WM_WINDOWPOSCHANGING'; '0047' = 'WM_WINDOWPOSCHANGED'; '007f' = 'WM_GETICON'; '0081' = 'WM_NCCREATE'; '0083' = 'WM_NCCALCSIZE'; '0085' = 'WM_NCPAINT'; '0086' = 'WM_NCACTIVATE'; '0281' = 'WM_IME_SETCONTEXT'; '0282' = 'WM_IME_NOTIFY'; '031f' = 'WM_DWMNCRENDERINGCHANGED' }
+$msgRows = @()
+$msgKeys = @($real.zfe.Keys | Where-Object { $_ -match '^msg_d\d+_[0-9a-f]+_ms$' } | Sort-Object { - (Get-Median $real.zfe[$_]) } | Select-Object -First 12)
+foreach ($k in $msgKeys) {
+    if ($k -match '^msg_d(\d+)_([0-9a-f]+)_ms$') {
+        $nm = if ($msgNames.ContainsKey($Matches[2])) { $msgNames[$Matches[2]] } else { '0x' + $Matches[2] }
+        $msgRows += , @($k, "zfe 第一帧前：$nm（嵌套第 $($Matches[1]) 层）", 'ms')
+    }
+}
+if ($msgRows.Count -gt 0) { Add-Table "zfe 第一帧前各窗口消息的耗时（System32）" $real $msgRows }
 
 # ---- 滚动 10 万项（详细信息视图，每帧 40 行）
 $scroll = Measure-Pair { param($exe) Invoke-Window $exe $folder 'scroll' } 3
