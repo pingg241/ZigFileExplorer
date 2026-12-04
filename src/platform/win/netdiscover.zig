@@ -16,6 +16,7 @@ const wsd = core.wsd;
 const ssdp = core.ssdp;
 const nbns = core.nbns;
 const win32 = @import("win32.zig");
+const lazydll = @import("lazydll.zig");
 
 const Allocator = std.mem.Allocator;
 const SOCKET = usize;
@@ -39,7 +40,10 @@ const TimeVal = extern struct { sec: i32, usec: i32 };
 
 /// iprtrmib.h MIB_IPADDRROW；dwAddr / dwMask 在内存里就是网络字节序的 4 个字节
 const MibIpAddrRow = extern struct { addr: [4]u8, index: u32, mask: [4]u8, bcast: u32, reasm: u32, unused1: u16, wtype: u16 };
-extern "iphlpapi" fn GetIpAddrTable(?*anyopaque, *u32, i32) callconv(.winapi) u32;
+fn GetIpAddrTable(a0: ?*anyopaque, a1: *u32, a2: i32) u32 {
+    const f = lazydll.Proc("iphlpapi.dll", "GetIpAddrTable", *const fn (?*anyopaque, *u32, i32) callconv(.winapi) u32).get() orelse return 50;
+    return f(a0, a1, a2);
+}
 
 const SockaddrIn = extern struct {
     family: u16 = AF_INET,
@@ -59,22 +63,70 @@ const AddrInfoW = extern struct {
     next: ?*AddrInfoW,
 };
 
-extern "ws2_32" fn WSAStartup(u16, *[512]u8) callconv(.winapi) i32;
-extern "ws2_32" fn socket(i32, i32, i32) callconv(.winapi) SOCKET;
-extern "ws2_32" fn closesocket(SOCKET) callconv(.winapi) i32;
-extern "ws2_32" fn setsockopt(SOCKET, i32, i32, *const anyopaque, i32) callconv(.winapi) i32;
-extern "ws2_32" fn sendto(SOCKET, [*]const u8, i32, i32, *const SockaddrIn, i32) callconv(.winapi) i32;
-extern "ws2_32" fn recvfrom(SOCKET, [*]u8, i32, i32, *SockaddrIn, *i32) callconv(.winapi) i32;
-extern "ws2_32" fn gethostname([*]u8, i32) callconv(.winapi) i32;
-extern "ws2_32" fn GetAddrInfoW(?[*:0]const u16, ?[*:0]const u16, ?*const AddrInfoW, *?*AddrInfoW) callconv(.winapi) i32;
-extern "ws2_32" fn FreeAddrInfoW(?*AddrInfoW) callconv(.winapi) void;
-extern "ws2_32" fn select(i32, ?*FdSet, ?*FdSet, ?*FdSet, ?*const TimeVal) callconv(.winapi) i32;
-extern "ws2_32" fn ioctlsocket(SOCKET, i32, *u32) callconv(.winapi) i32;
-extern "ws2_32" fn connect(SOCKET, *const SockaddrIn, i32) callconv(.winapi) i32;
-extern "ws2_32" fn send(SOCKET, [*]const u8, i32, i32) callconv(.winapi) i32;
-extern "ws2_32" fn recv(SOCKET, [*]u8, i32, i32) callconv(.winapi) i32;
-extern "ws2_32" fn WSAGetLastError() callconv(.winapi) i32;
-extern "ws2_32" fn GetNameInfoW(*const SockaddrIn, i32, [*]u16, u32, ?[*]u16, u32, i32) callconv(.winapi) i32;
+fn WSAStartup(a0: u16, a1: *[512]u8) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "WSAStartup", *const fn (u16, *[512]u8) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1);
+}
+fn socket(a0: i32, a1: i32, a2: i32) SOCKET {
+    const f = lazydll.Proc("ws2_32.dll", "socket", *const fn (i32, i32, i32) callconv(.winapi) SOCKET).get() orelse return INVALID_SOCKET;
+    return f(a0, a1, a2);
+}
+fn closesocket(a0: SOCKET) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "closesocket", *const fn (SOCKET) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0);
+}
+fn setsockopt(a0: SOCKET, a1: i32, a2: i32, a3: *const anyopaque, a4: i32) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "setsockopt", *const fn (SOCKET, i32, i32, *const anyopaque, i32) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1, a2, a3, a4);
+}
+fn sendto(a0: SOCKET, a1: [*]const u8, a2: i32, a3: i32, a4: *const SockaddrIn, a5: i32) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "sendto", *const fn (SOCKET, [*]const u8, i32, i32, *const SockaddrIn, i32) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1, a2, a3, a4, a5);
+}
+fn recvfrom(a0: SOCKET, a1: [*]u8, a2: i32, a3: i32, a4: *SockaddrIn, a5: *i32) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "recvfrom", *const fn (SOCKET, [*]u8, i32, i32, *SockaddrIn, *i32) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1, a2, a3, a4, a5);
+}
+fn gethostname(a0: [*]u8, a1: i32) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "gethostname", *const fn ([*]u8, i32) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1);
+}
+fn GetAddrInfoW(a0: ?[*:0]const u16, a1: ?[*:0]const u16, a2: ?*const AddrInfoW, a3: *?*AddrInfoW) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "GetAddrInfoW", *const fn (?[*:0]const u16, ?[*:0]const u16, ?*const AddrInfoW, *?*AddrInfoW) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1, a2, a3);
+}
+fn FreeAddrInfoW(a0: ?*AddrInfoW) void {
+    const f = lazydll.Proc("ws2_32.dll", "FreeAddrInfoW", *const fn (?*AddrInfoW) callconv(.winapi) void).get() orelse return;
+    f(a0);
+}
+fn select(a0: i32, a1: ?*FdSet, a2: ?*FdSet, a3: ?*FdSet, a4: ?*const TimeVal) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "select", *const fn (i32, ?*FdSet, ?*FdSet, ?*FdSet, ?*const TimeVal) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1, a2, a3, a4);
+}
+fn ioctlsocket(a0: SOCKET, a1: i32, a2: *u32) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "ioctlsocket", *const fn (SOCKET, i32, *u32) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1, a2);
+}
+fn connect(a0: SOCKET, a1: *const SockaddrIn, a2: i32) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "connect", *const fn (SOCKET, *const SockaddrIn, i32) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1, a2);
+}
+fn send(a0: SOCKET, a1: [*]const u8, a2: i32, a3: i32) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "send", *const fn (SOCKET, [*]const u8, i32, i32) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1, a2, a3);
+}
+fn recv(a0: SOCKET, a1: [*]u8, a2: i32, a3: i32) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "recv", *const fn (SOCKET, [*]u8, i32, i32) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1, a2, a3);
+}
+fn WSAGetLastError() i32 {
+    const f = lazydll.Proc("ws2_32.dll", "WSAGetLastError", *const fn () callconv(.winapi) i32).get() orelse return 10093;
+    return f();
+}
+fn GetNameInfoW(a0: *const SockaddrIn, a1: i32, a2: [*]u16, a3: u32, a4: ?[*]u16, a5: u32, a6: i32) i32 {
+    const f = lazydll.Proc("ws2_32.dll", "GetNameInfoW", *const fn (*const SockaddrIn, i32, [*]u16, u32, ?[*]u16, u32, i32) callconv(.winapi) i32).get() orelse return -1;
+    return f(a0, a1, a2, a3, a4, a5, a6);
+}
 
 pub const Computer = struct {
     /// 显示名（反查到的主机名第一段，大写；查不到就是 IP）

@@ -113,7 +113,11 @@ function Invoke-Window([string] $exe, [string] $dir = $folder, [string] $mode = 
     if ($mode -eq 'startup') {
         if (-not $r.ContainsKey('first_listing_ms')) { return @{} }
         if ($r.ContainsKey('first_listing_unix_ms')) { $r['launch_to_listing_ms'] = $r['first_listing_unix_ms'] - $startUnix }
+        # Arke 在每帧渲染之前记“第一帧”（explorer/view.rs 的 before_render → on_frame）；zfe 的 first_frame 是 EndDraw 提交以后，
+        # 所以同一时刻比要用 zfe 的 first_frame_start（WM_PAINT 进来）。Arke 没有 first_frame_start，就用它自己的 first_frame
         if ($r.ContainsKey('first_frame_unix_ms')) { $r['launch_to_frame_ms'] = $r['first_frame_unix_ms'] - $startUnix }
+        if ($r.ContainsKey('first_frame_start_unix_ms')) { $r['launch_to_frame_start_ms'] = $r['first_frame_start_unix_ms'] - $startUnix }
+        elseif ($r.ContainsKey('first_frame_unix_ms')) { $r['launch_to_frame_start_ms'] = $r['launch_to_frame_ms'] }
         return $r
     }
     # scroll / scroll-grid：两边都写 `scroll_frames: n=… avg=… p50=… p95=… p99=… max=…`
@@ -214,7 +218,8 @@ Add-Table '打开 10 万项文件夹，无窗口（枚举 + 排序）' $list @(
 
 $window = Measure-Pair { param($exe) Invoke-Window $exe }
 Add-Table '冷启动打开 10 万项文件夹（带窗口）' $window @(
-    , @('launch_to_frame_ms', '进程创建 → 第一帧', 'ms')
+    , @('launch_to_frame_start_ms', '进程创建 → 开始画第一帧（两边同一时刻）', 'ms')
+    , @('launch_to_frame_ms', '进程创建 → 第一帧（zfe 是提交以后，Arke 是渲染以前）', 'ms')
     , @('launch_to_listing_ms', '进程创建 → 完整列出', 'ms')
     , @('first_listing_ms', '程序自报：完整列出', 'ms')
     , @('list_total_ms', '程序内：枚举 + 排序', 'ms')
@@ -225,7 +230,8 @@ Add-Table '冷启动打开 10 万项文件夹（带窗口）' $window @(
 $sys32 = Join-Path $env:WINDIR 'System32'
 $real = Measure-Pair { param($exe) Invoke-Window $exe $sys32 'startup' }
 Add-Table "冷启动打开 $sys32（带窗口）" $real @(
-    , @('launch_to_frame_ms', '进程创建 → 第一帧', 'ms')
+    , @('launch_to_frame_start_ms', '进程创建 → 开始画第一帧（两边同一时刻）', 'ms')
+    , @('launch_to_frame_ms', '进程创建 → 第一帧（zfe 是提交以后，Arke 是渲染以前）', 'ms')
     , @('launch_to_listing_ms', '进程创建 → 完整列出', 'ms')
     , @('peak_mb', '峰值内存', 'MB')
     , @('phase_process_to_main_ms', 'zfe 自己拆：进程创建 → main()', 'ms')

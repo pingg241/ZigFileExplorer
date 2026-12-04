@@ -7,6 +7,7 @@
 const std = @import("std");
 const windows = std.os.windows;
 const win32 = @import("win32.zig");
+const lazydll = @import("lazydll.zig");
 
 const DWORD = u32;
 
@@ -25,10 +26,22 @@ const ERROR_MORE_DATA: DWORD = 234;
 pub const ERROR_CANCELLED: DWORD = 1223;
 const RESOURCETYPE_DISK: DWORD = 1;
 
-extern "netapi32" fn NetShareEnum(servername: ?[*:0]const u16, level: DWORD, bufptr: *?*anyopaque, prefmaxlen: DWORD, entriesread: *DWORD, totalentries: *DWORD, resume_handle: ?*DWORD) callconv(.winapi) DWORD;
-extern "netapi32" fn NetApiBufferFree(buffer: ?*anyopaque) callconv(.winapi) DWORD;
-extern "mpr" fn WNetConnectionDialog(hwnd: ?win32.HWND, dwType: DWORD) callconv(.winapi) DWORD;
-extern "mpr" fn WNetDisconnectDialog(hwnd: ?win32.HWND, dwType: DWORD) callconv(.winapi) DWORD;
+fn NetShareEnum(servername: ?[*:0]const u16, level: DWORD, bufptr: *?*anyopaque, prefmaxlen: DWORD, entriesread: *DWORD, totalentries: *DWORD, resume_handle: ?*DWORD) DWORD {
+    const f = lazydll.Proc("netapi32.dll", "NetShareEnum", *const fn (?[*:0]const u16, DWORD, *?*anyopaque, DWORD, *DWORD, *DWORD, ?*DWORD) callconv(.winapi) DWORD).get() orelse return 50; // ERROR_NOT_SUPPORTED
+    return f(servername, level, bufptr, prefmaxlen, entriesread, totalentries, resume_handle);
+}
+fn NetApiBufferFree(buffer: ?*anyopaque) DWORD {
+    const f = lazydll.Proc("netapi32.dll", "NetApiBufferFree", *const fn (?*anyopaque) callconv(.winapi) DWORD).get() orelse return 0; // ERROR_NOT_SUPPORTED
+    return f(buffer);
+}
+fn WNetConnectionDialog(hwnd: ?win32.HWND, dwType: DWORD) DWORD {
+    const f = lazydll.Proc("mpr.dll", "WNetConnectionDialog", *const fn (?win32.HWND, DWORD) callconv(.winapi) DWORD).get() orelse return 50; // ERROR_NOT_SUPPORTED
+    return f(hwnd, dwType);
+}
+fn WNetDisconnectDialog(hwnd: ?win32.HWND, dwType: DWORD) DWORD {
+    const f = lazydll.Proc("mpr.dll", "WNetDisconnectDialog", *const fn (?win32.HWND, DWORD) callconv(.winapi) DWORD).get() orelse return 50; // ERROR_NOT_SUPPORTED
+    return f(hwnd, dwType);
+}
 
 pub const Share = struct {
     name: []u16,

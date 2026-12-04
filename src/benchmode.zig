@@ -335,6 +335,8 @@ pub const Startup = struct {
     out: ?[]const u8,
     mode: Mode = .startup,
     first_frame_ms: ?f64 = null,
+    /// 第一帧开始画（WM_PAINT 进来）的时刻：Arke 记“第一帧”就在这一步（GPUI 渲染前），对比时用这个
+    first_frame_start_ms: ?f64 = null,
     done: bool = false,
     /// scroll：列表已经完整列出，正在滚
     scrolling: bool = false,
@@ -401,6 +403,7 @@ pub const Startup = struct {
         writeReport(s.io, s.out, text);
         var pt: std.ArrayList(u8) = .empty;
         defer pt.deinit(s.gpa);
+        if (s.first_frame_start_ms) |ms| pt.print(s.gpa, "first_frame_start_unix_ms: {d:.1}\n", .{unixAt(ms)}) catch {};
         if (processToMainMs()) |ms| pt.print(s.gpa, "phase_process_to_main_ms: {d:.1}\n", .{ms}) catch {};
         for (phase_names[0..n_phases], phase_at[0..n_phases]) |name, at| pt.print(s.gpa, "phase_{s}_ms: {d:.1}\n", .{ name, at }) catch {};
         for (msg_stats[0..n_msg]) |m| if (m.ms >= 0.3) pt.print(s.gpa, "msg_d{d}_{x:0>4}_ms: {d:.1}\nmsg_d{d}_{x:0>4}_n: {d}\n", .{ m.depth, m.msg, m.ms, m.depth, m.msg, m.n }) catch {};

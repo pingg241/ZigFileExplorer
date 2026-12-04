@@ -4989,6 +4989,7 @@ fn benchAfterPaint(self: *App, b: *benchmode.Startup, frame_t0: i64, cpu_end: i6
     if (b.done) return;
     if (b.first_frame_ms == null) {
         b.first_frame_ms = benchmode.msBetween(benchmode.t0_qpc, benchmode.qpc());
+        b.first_frame_start_ms = benchmode.msBetween(benchmode.t0_qpc, frame_t0);
         benchmode.msgs_done = true;
     }
     benchmode.text_misses = self.text_cache.misses;
