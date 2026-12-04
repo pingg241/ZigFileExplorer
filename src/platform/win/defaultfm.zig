@@ -79,7 +79,7 @@ pub fn enable() Error!void {
     const cmd = cmd_buf[0 .. exe.len + tail.len];
 
     if (!setStr(win_e_cmd, null, exe)) return error.RegistryWriteFailed;
-    if (!setStr(win_e_cmd, L("DelegateExecute"), &.{})) return error.RegistryWriteFailed;
+    if (!setStr(win_e_cmd, L("DelegateExecute"), L(""))) return error.RegistryWriteFailed;
     for (classes, verb_keys, verb_cmds) |cls, key, c| {
         if (!setStr(key, null, L("用 zfe 打开"))) return error.RegistryWriteFailed;
         if (!setStr(c, null, cmd)) return error.RegistryWriteFailed;

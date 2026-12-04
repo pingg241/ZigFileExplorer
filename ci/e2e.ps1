@@ -65,7 +65,10 @@ foreach ($d in 0..2) {
 powershell.exe -NoProfile -Command "Set-Clipboard -Path '$(Join-Path $src 'tree')'"
 if ($LASTEXITCODE -ne 0) { throw "写剪贴板失败" }
 
-$p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList $dst -PassThru
+# zfe 的 stderr 重定向到文件：崩了（没人处理的异常）会把带符号的调用栈写在这里，Recover 时打出来
+$zfeErrN = 0
+$zfeErr = Join-Path $env:TEMP 'zfe-stderr-0.txt'
+$p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList $dst -PassThru -RedirectStandardError $zfeErr
 Start-Sleep -Seconds 2
 [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
 Start-Sleep -Milliseconds 300
@@ -86,7 +89,10 @@ function Recover {
   try {
     if ($script:p.HasExited) {
       "zfe 退出了（代码 $($script:p.ExitCode)），重新启动"
-      $script:p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList $root -PassThru
+      if (Test-Path $script:zfeErr) { "----- zfe 的 stderr -----"; Get-Content $script:zfeErr; "----- end -----" }
+      $script:zfeErrN++
+      $script:zfeErr = Join-Path $env:TEMP "zfe-stderr-$($script:zfeErrN).txt"
+      $script:p = Start-Process -FilePath zig-out\bin\zfe.exe -ArgumentList $root -PassThru -RedirectStandardError $script:zfeErr
       Start-Sleep -Seconds 2
     } else {
       foreach ($k in 1..3) { [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep -Milliseconds 200 }

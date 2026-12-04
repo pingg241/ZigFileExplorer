@@ -15,8 +15,27 @@ comptime {
     if (builtin.target.os.tag != .windows) @compileError("zfe 只支持 Windows 目标");
 }
 
+extern "kernel32" fn SetUnhandledExceptionFilter(?*const fn (*std.os.windows.EXCEPTION_POINTERS) callconv(.winapi) c_long) callconv(.winapi) ?*anyopaque;
+
+/// 没人处理的异常（访问违规之类）：把异常和带符号的调用栈写到 stderr（zfe.pdb 在旁边时有函数名和行号），
+/// 端到端测试把 stderr 重定向到文件，崩了就能看到崩在哪。只接“没人处理”的，不像向量异常处理那样
+/// 连 Shell 扩展自己 __try 住的首次异常也拦。平时 stderr 没有地方去，写不出去就什么也不做。
+fn crashFilter(info: *std.os.windows.EXCEPTION_POINTERS) callconv(.winapi) c_long {
+    const windows = std.os.windows;
+    const rec = info.ExceptionRecord;
+    const name: []const u8, const addr: ?usize = switch (rec.ExceptionCode) {
+        windows.EXCEPTION_ACCESS_VIOLATION => .{ "Segmentation fault", rec.ExceptionInformation[1] },
+        windows.EXCEPTION_ILLEGAL_INSTRUCTION => .{ "Illegal instruction", info.ContextRecord.getRegs().ip },
+        windows.EXCEPTION_STACK_OVERFLOW => .{ "Stack overflow", null },
+        windows.EXCEPTION_DATATYPE_MISALIGNMENT => .{ "Unaligned memory access", null },
+        else => .{ "Unhandled exception", rec.ExceptionCode },
+    };
+    std.debug.defaultHandleSegfault(addr, name, &std.debug.cpu_context.fromWindowsContext(info.ContextRecord));
+}
+
 pub fn main(init: std.process.Init) !void {
     benchmode.markStart();
+    _ = SetUnhandledExceptionFilter(crashFilter);
     const gpa = init.gpa;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);

@@ -554,6 +554,8 @@ fn listHasFocus(a: *const App) bool {
 }
 
 fn property(a: *App, n: *const Node, id: i32, out: *VARIANT) void {
+    // 子元素默认不算“可用”（没有 HWND 的元素系统不替我们答），客户端会拒绝对它 SetValue、Invoke
+    if (id == Prop.is_enabled and n.kind != .root and n.kind != .button) return setBool(out, true);
     switch (n.kind) {
         // 窗口本身：标题、类型、位置都由系统的 HWND 提供者给
         .root => if (id == Prop.class_name) setStr(out, L("zfe")),
