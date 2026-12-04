@@ -17,6 +17,12 @@ comptime {
 
 pub fn main(init: std.process.Init) !void {
     benchmode.markStart();
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    const bench = benchmode.parse(args);
+    // 要开窗口的话，建渲染目标要的 Direct3D 先在后台准备（见 gpuwarm.zig）
+    if (bench == null or (bench.?.mode != .list and bench.?.mode != .index)) @import("platform/win/gpuwarm.zig").start();
     // 每显示器 DPI 感知 v2：文字在高分屏和混合 DPI 多屏下都清晰（Windows 10 1703+）。
     _ = win32.SetProcessDpiAwarenessContext(win32.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // ShellExecuteW 打开文件时，某些文件关联处理程序需要 COM（MS 文档建议 STA）。
@@ -25,12 +31,7 @@ pub fn main(init: std.process.Init) !void {
     // 之前已经用 CoInitializeEx 进了 STA，这里再调用只会多做 OLE 那部分初始化。
     _ = win32.OleInitialize(null);
 
-    const gpa = init.gpa;
-    const arena = init.arena.allocator();
-
     const start = try startPath(arena, init);
-    const args = try init.minimal.args.toSlice(arena);
-    const bench = benchmode.parse(args);
     if (bench) |b| switch (b.mode) {
         .list => return benchmode.runList(init.io, gpa, start orelse &.{}, b.out),
         .index => return benchmode.runIndex(init.io, gpa, b.out),

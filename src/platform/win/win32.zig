@@ -601,6 +601,10 @@ pub const WM_QUIT = 0x0012;
 pub const PM_NOREMOVE = 0;
 pub const SW_HIDE = 0;
 pub const SW_SHOWNA = 8;
+pub const SW_SHOW = 5; // winuser.h
+pub const SW_RESTORE = 9;
+pub const STARTF_USESHOWWINDOW: u32 = 0x00000001; // winbase.h
+pub extern "kernel32" fn GetStartupInfoW(*windows.STARTUPINFOW) callconv(.winapi) void;
 pub extern "user32" fn PostThreadMessageW(u32, u32, WPARAM, LPARAM) callconv(.winapi) BOOL;
 pub extern "user32" fn PeekMessageW(*MSG, ?HWND, u32, u32, u32) callconv(.winapi) BOOL;
 pub extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;

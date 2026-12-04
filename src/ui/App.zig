@@ -483,12 +483,33 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16, bench: ?*benchmode.St
     // 让 WM_NCCALCSIZE 立刻生效（文档：处理结果要到客户区需要重算大小时才看得到）
     _ = win32.SetWindowPos(self.hwnd, null, 0, 0, 0, 0, win32.SWP_NOMOVE | win32.SWP_NOSIZE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE | win32.SWP_FRAMECHANGED);
     benchmode.phase("framechanged");
-    _ = win32.ShowWindow(self.hwnd, win32.SW_SHOWDEFAULT);
+    // 先显示但不激活，画完第一帧再激活：激活（WM_ACTIVATE 里设焦点、初始化输入法框架，WM_NCACTIVATE 重画标题栏）
+    // CI 上量出来第一帧之前要花 50 多 ms，挪到第一帧之后，窗口内容早出来这么多。
+    // 只在正常方式启动时这样做；快捷方式设了最大化 / 最小化启动就照原来一步显示。
+    const quiet = normalShow();
+    _ = win32.ShowWindow(self.hwnd, if (quiet) win32.SW_SHOWNA else win32.SW_SHOWDEFAULT);
     benchmode.phase("show");
     _ = win32.UpdateWindow(self.hwnd); // 立即画第一帧，避免先闪一下空白窗口
     benchmode.phase("first_paint");
+    if (quiet) {
+        _ = win32.ShowWindow(self.hwnd, win32.SW_SHOW);
+        benchmode.phase("activate");
+    }
+    @import("../platform/win/gpuwarm.zig").done();
     quickpins.refresh(self, true);
     return self;
+}
+
+/// 启动方式是普通显示（没指定，或指定的是正常 / 还原 / 默认）。
+fn normalShow() bool {
+    var si: std.os.windows.STARTUPINFOW = undefined;
+    si.cb = @sizeOf(std.os.windows.STARTUPINFOW);
+    win32.GetStartupInfoW(&si);
+    if (si.dwFlags & win32.STARTF_USESHOWWINDOW == 0) return true;
+    return switch (si.wShowWindow) {
+        win32.SW_SHOWNORMAL, win32.SW_SHOW, win32.SW_RESTORE, win32.SW_SHOWDEFAULT => true,
+        else => false,
+    };
 }
 
 /// 初始窗口 1100×720 DIP，但不超过屏幕工作区的 90%（小屏幕、高缩放时不会出界），并居中。

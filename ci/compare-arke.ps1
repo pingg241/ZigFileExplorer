@@ -247,6 +247,7 @@ Add-Table "冷启动打开 $sys32（带窗口）" $real @(
     , @('phase_paint_target_ms', 'zfe 自己拆：→ 第一帧建好渲染目标', 'ms')
     , @('phase_paint_drawn_ms', 'zfe 自己拆：→ 第一帧画完', 'ms')
     , @('phase_paint_presented_ms', 'zfe 自己拆：→ 第一帧提交', 'ms')
+    , @('phase_activate_ms', 'zfe 自己拆：→ 激活窗口（第一帧之后）', 'ms')
 )
 
 # 第一帧之前 zfe 的窗口过程处理各种消息花的时间（含嵌套消息和 DefWindowProc），按中位数从大到小取前 12 个
