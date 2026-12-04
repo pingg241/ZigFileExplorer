@@ -36,7 +36,8 @@ var empty_mask: u32 = 0;
 const Msg = struct { gen: u32, letter: u8, info: ?volinfo.Info };
 
 pub fn active(self: *const App) bool {
-    return self.path.items.len == 0;
+    // 在此电脑里全盘搜索时列表里是搜索结果（完整路径），不是驱动器
+    return self.path.items.len == 0 and !self.search.active;
 }
 
 /// 列表里的条目名是“C:”这种；返回盘符序号 0…25。

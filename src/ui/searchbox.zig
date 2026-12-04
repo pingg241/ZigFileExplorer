@@ -38,6 +38,8 @@ pub const State = struct {
     dirs: u64 = 0,
     denied: u64 = 0,
     indexed: bool = false,
+    /// 在此电脑 / 主页里搜：搜所有本地硬盘和 U 盘，结果是完整路径（App.fullNames）
+    global: bool = false,
 
     pub fn deinit(s: *State, gpa: std.mem.Allocator) void {
         _ = s.gen.fetchAdd(1, .monotonic); // 让还在跑的搜索尽快停下；Job 由它自己的线程释放
@@ -52,6 +54,7 @@ const Job = struct {
     root_nt: []u16,
     matcher: core.search.Matcher,
     sink: search.Sink,
+    global: bool = false,
 
     fn destroy(j: *Job) void {
         var b = j.sink.take();
@@ -63,7 +66,23 @@ const Job = struct {
 
     fn run(j: *Job) void {
         const cancel: search.Cancel = .{ .current = j.current, .mine = j.gen };
-        if (!search.runIndexed(j.gpa, j.root_nt, &j.matcher, &j.sink, cancel))
+        if (j.global) {
+            // 每个本地硬盘、U 盘依次搜：有卷索引的在内存里搜（管理员、NTFS），没有的逐个文件夹枚举
+            const mask = win32.GetLogicalDrives();
+            for (0..26) |k| {
+                if (mask >> @intCast(k) & 1 == 0) continue;
+                if (cancel.current.load(.monotonic) != cancel.mine) break;
+                const letter: u16 = @intCast('A' + k);
+                const root = [_:0]u16{ letter, ':', '\\' };
+                const t = win32.GetDriveTypeW(&root);
+                if (t != win32.DRIVE_FIXED and t != win32.DRIVE_REMOVABLE) continue;
+                const nt_root = [_]u16{ '\\', '?', '?', '\\', letter, ':', '\\' };
+                j.sink.prefix = .{ letter, ':', '\\' };
+                j.sink.prefix_len = 3;
+                if (!search.runIndexed(j.gpa, &nt_root, &j.matcher, &j.sink, cancel))
+                    search.run(j.gpa, &nt_root, &j.matcher, &j.sink, cancel, 0) catch {};
+            }
+        } else if (!search.runIndexed(j.gpa, j.root_nt, &j.matcher, &j.sink, cancel))
             search.run(j.gpa, j.root_nt, &j.matcher, &j.sink, cancel, 0) catch {};
         // UI 收到后释放；窗口已经没了就自己释放
         if (!win32.PostMessageW(j.sink.hwnd.?, WM_SEARCH_DONE, j.gen, @bitCast(@intFromPtr(j))).toBool()) j.destroy();
@@ -97,7 +116,7 @@ pub fn hitTest(self: *const App, x: f32, y: f32) ?App.Hit {
 
 /// 进入搜索框输入（Ctrl+F / Ctrl+E / F3 / 点击）。
 pub fn beginEdit(self: *App) void {
-    if (self.path.items.len == 0 or binview.active(self) or @import("netview.zig").active(self)) return self.setNotice("请先打开一个文件夹再搜索", .{}, false);
+    if (binview.active(self) or @import("netview.zig").active(self)) return self.setNotice("请先打开一个文件夹再搜索", .{}, false);
     if (@import("zipview.zig").active(self)) return self.setNotice("压缩包里暂不支持搜索，请先解压", .{}, false);
     if (self.edit) |e| {
         if (self.edit_kind == .search) {
@@ -188,6 +207,7 @@ fn start(self: *App) void {
     s.dirs = 0;
     s.denied = 0;
     s.indexed = false;
+    s.global = everywhere(self);
     s.elapsed_ns = 0;
     s.t0 = qpc();
     if (first) self.stopWatcher(); // 结果来自很多文件夹，不监视当前文件夹（结束搜索时 navigate 会重新监视）
@@ -205,7 +225,10 @@ fn start(self: *App) void {
     self.invalidate();
 
     const job = self.gpa.create(Job) catch return fail(self);
-    const root_nt = blk: {
+    const root_nt = if (s.global) (self.gpa.alloc(u16, 0) catch {
+        self.gpa.destroy(job);
+        return fail(self);
+    }) else blk: {
         const buf = self.gpa.alloc(u16, core.path.max_len + 8) catch {
             self.gpa.destroy(job);
             return fail(self);
@@ -230,6 +253,7 @@ fn start(self: *App) void {
         .root_nt = root_nt,
         .matcher = matcher,
         .sink = .{ .hwnd = self.hwnd, .msg = WM_SEARCH, .gen = gen },
+        .global = s.global,
     };
     const t = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, Job.run, .{job}) catch {
         job.destroy();
@@ -238,6 +262,11 @@ fn start(self: *App) void {
     t.detach();
     s.job = job;
     _ = win32.SetTimer(self.hwnd, timer_progress, 100, null);
+}
+
+/// 这里搜索就是全盘搜：此电脑、主页、最近使用的文件（和资源管理器在这些地方的搜索范围一样，不限于一个文件夹）。
+pub fn everywhere(self: *const App) bool {
+    return self.path.items.len == 0 or @import("recentview.zig").active(self);
 }
 
 fn fail(self: *App) void {
@@ -263,6 +292,7 @@ pub fn reset(self: *App) void {
     s.job = null;
     s.active = false;
     s.running = false;
+    s.global = false;
     s.query.clearRetainingCapacity();
     _ = win32.KillTimer(self.hwnd, timer_debounce);
     _ = win32.KillTimer(self.hwnd, timer_progress);

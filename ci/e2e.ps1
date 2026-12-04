@@ -2196,6 +2196,50 @@ if ((Get-ItemProperty 'HKCU:\Software\Classes\Directory\shell' -ErrorAction Sile
   CloseOtherZfe
 }
 
+$__test = '在此电脑里全盘搜索'; "======== $__test ========"
+try {
+# 此电脑里 Ctrl+F：搜所有本地盘（有 MFT 索引就用索引），结果是完整路径；Ctrl+Shift+C 复制出来的路径真的存在
+$gname = 'zfeglobal_' + ([guid]::NewGuid().ToString('N').Substring(0, 12)) + '.txt'
+$gdir = New-Item -ItemType Directory -Force (Join-Path $root 'global\deep\er')
+Set-Content -Path (Join-Path $gdir.FullName $gname) -Value 'global'
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('此电脑{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*此电脑*' } '进入此电脑'
+Start-Sleep -Milliseconds 600
+[System.Windows.Forms.SendKeys]::SendWait('^f')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait($gname + '{ENTER}')
+$hit = $null
+for ($i = 0; $i -lt 90 -and -not $hit; $i++) {
+  Start-Sleep -Milliseconds 1000
+  [System.Windows.Forms.SendKeys]::SendWait('^a')
+  Start-Sleep -Milliseconds 150
+  $c = CopiedPath
+  if ($c -and $c -ne 'none') {
+    $c = $c.Trim().Trim('"')
+    if ((Split-Path -Leaf $c) -eq $gname) { $hit = $c }
+  }
+}
+Snap "e2e-global-search"
+if (-not $hit) { Snap "e2e-fail"; throw "此电脑里搜 $gname 90 秒内没搜到" }
+"全盘搜索结果：$hit"
+if ($hit -notmatch '^[A-Za-z]:\\' -or -not (Test-Path -LiteralPath $hit)) { Snap "e2e-fail"; throw "全盘搜索结果不是能用的完整路径：$hit" }
+"✓ 此电脑里搜到 $gname，复制出来是完整路径"
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Start-Sleep -Milliseconds 600
+[System.Windows.Forms.SendKeys]::SendWait('{HOME}')
+Start-Sleep -Milliseconds 200
+$d = CopiedPath
+"退出搜索后第一项：$d"
+if (-not $d -or $d.Trim().Trim('"') -notmatch '^[A-Za-z]:\\?$') { Snap "e2e-fail"; throw "退出全盘搜索后列表没回到驱动器：$d" }
+"✓ 退出搜索回到驱动器列表"
+} catch { Fail $__test $_ }
+
 $__test = '空格键快速预览'; "======== $__test ========"
 try {
 # 空格打开快速预览：整个窗口压暗，中间一个大面板；方向键换文件时面板还开着；Esc / 空格关掉。
@@ -2385,7 +2429,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 45 项，失败 $($failed.Count) 项"
+"端到端：共 46 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }

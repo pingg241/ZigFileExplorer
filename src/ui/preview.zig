@@ -24,6 +24,7 @@ const prevhost = @import("../platform/win/prevhost.zig");
 const icons = @import("icons.zig");
 const detailspane = @import("detailspane.zig");
 const App = @import("App.zig");
+const drivesview = @import("drivesview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 
@@ -235,7 +236,7 @@ pub fn peeking(self: *const App) bool {
 /// 空格：打开快速预览（焦点项是文件夹也行，显示图标和信息；此电脑里不开）。
 pub fn openPeek(self: *App) void {
     const pv = &self.preview;
-    if (pv.peek != null or self.path.items.len == 0 or self.focus == null) return;
+    if (pv.peek != null or drivesview.active(self) or self.focus == null) return;
     const saved: Preview.Saved = .{ .on = pv.on, .mode = pv.mode };
     if (pv.on) {
         pv.reset(self.gpa);
@@ -283,7 +284,7 @@ pub fn paintPeek(self: *App, p: App.Painter) void {
 /// 每帧画之前调用：焦点项变了就安排去取（只比较路径，不读盘）。
 pub fn sync(self: *App) void {
     const pv = &self.preview;
-    if (pv.peek != null and (self.focus == null or self.path.items.len == 0)) closePeek(self);
+    if (pv.peek != null and (self.focus == null or drivesview.active(self))) closePeek(self);
     if (pv.peek == null and paneWidth(self) == 0) {
         // 窗口太窄、窗格让出去了：处理程序的子窗口也得藏起来，不然盖在文件列表上
         pv.host.hide();
@@ -292,7 +293,7 @@ pub fn sync(self: *App) void {
     var buf: [core.path.max_len + 1]u16 = undefined;
     var dir = false;
     const want: []const u16 = blk: {
-        if (self.path.items.len == 0) break :blk &.{}; // 此电脑：不预览驱动器
+        if (drivesview.active(self)) break :blk &.{}; // 此电脑：不预览驱动器
         if (pv.mode == .details) {
             // 详细信息窗格跟着选择走（选中一项才有缩略图），不跟焦点
             const idx = detailspane.target(self) orelse break :blk &.{};

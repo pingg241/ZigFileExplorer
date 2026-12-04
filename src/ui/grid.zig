@@ -220,7 +220,7 @@ pub fn paint(self: *App, p: App.Painter, h: App.Hit) void {
     const lines: u32 = @intFromFloat(@ceil(self.listHeight() / c.h) + 1);
     const first = first_line * n;
     const last = @min(total, (first_line + lines) * n);
-    var ctx: Cells = .{ .self = self, .p = p, .h = h, .attrs = self.list.items.items(.attrs), .drives_view = self.path.items.len == 0, .scale = self.dpi / 96.0 };
+    var ctx: Cells = .{ .self = self, .p = p, .h = h, .attrs = self.list.items.items(.attrs), .drives_view = drivesview.active(self), .scale = self.dpi / 96.0 };
     if (groupview.active(self)) return groupview.paint(self, p, h, &ctx, Cells.atPos);
     if (horizontal(self)) {
         const k = perCol(self);

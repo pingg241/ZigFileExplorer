@@ -42,13 +42,24 @@ pub const Sink = struct {
     denied: std.atomic.Value(u64) = .init(0),
     /// 结果来自卷索引（没有逐个文件夹枚举）
     indexed: std.atomic.Value(bool) = .init(false),
+    /// 全盘搜索：每个名字前面接上盘符（"C:\\"），名字就成了完整路径。一个盘搜完才换下一个
+    prefix: [3]u16 = undefined,
+    prefix_len: u8 = 0,
 
     fn merge(s: *Sink, gpa: std.mem.Allocator, local: *core.entries.List) void {
         if (local.len() == 0) return;
         const items = local.items.slice();
         win32.AcquireSRWLockExclusive(&s.lock);
+        var full: [core.path.max_len]u16 = undefined;
         for (0..local.len()) |i| {
-            const name = local.name(@intCast(i));
+            var name = local.name(@intCast(i));
+            if (s.prefix_len > 0) {
+                const pl = s.prefix_len;
+                if (name.len + pl > full.len) continue;
+                @memcpy(full[0..pl], s.prefix[0..pl]);
+                @memcpy(full[pl..][0..name.len], name);
+                name = full[0 .. pl + name.len];
+            }
             s.batch.append(gpa, name, .{
                 .attrs = items.items(.attrs)[i],
                 .size = items.items(.size)[i],

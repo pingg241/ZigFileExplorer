@@ -1036,7 +1036,7 @@ fn openSelected(self: *App) !void {
     // 回收站：和资源管理器一样，打开 = 看属性（原位置、删除日期）
     if (binview.active(self)) return self.invokeOnSelection("properties");
     var buf: [core.path.max_len + 1]u16 = undefined;
-    if (self.path.items.len == 0) {
+    if (drivesview.active(self)) {
         // 驱动器视图：名字是 "C:"，进入 "C:\\"
         buf[0] = name[0];
         buf[1] = ':';
@@ -1087,7 +1087,7 @@ fn openRowInNewTab(self: *App, row: u32) void {
     const buf = self.gpa.alloc(u16, core.path.max_len) catch return;
     defer self.gpa.free(buf);
     const name = self.list.name(idx);
-    const full = if (self.path.items.len == 0) blk: {
+    const full = if (drivesview.active(self)) blk: {
         buf[0] = name[0];
         buf[1] = ':';
         buf[2] = '\\';
@@ -2304,7 +2304,7 @@ pub fn fullPathZ(self: *const App, buf: *[core.path.max_len + 1]u16, idx: u32) ?
         return buf[0..r.len :0];
     }
     const name = self.list.name(idx);
-    if (self.path.items.len == 0) {
+    if (drivesview.active(self)) {
         buf[0] = name[0];
         buf[1] = ':';
         buf[2] = '\\';
@@ -2350,7 +2350,7 @@ pub fn invokeOnSelection(self: *App, comptime verb: [:0]const u8) void {
     if (binview.active(self) and !std.mem.eql(u8, verb, "properties")) return;
     if (zipview.active(self)) return zipview.readOnly(self);
     // 驱动器视图里只允许“复制”和“属性”，不对整个盘执行删除 / 剪切
-    if ((self.path.items.len == 0 or netview.active(self)) and !(std.mem.eql(u8, verb, "copy") or std.mem.eql(u8, verb, "properties"))) return;
+    if ((drivesview.active(self) or netview.active(self)) and !(std.mem.eql(u8, verb, "copy") or std.mem.eql(u8, verb, "properties"))) return;
     self.endRename(true);
     var set: shell.ItemSet = .{};
     defer set.deinit(self.gpa);
@@ -2598,7 +2598,7 @@ fn transferToOther(self: *App, move: bool) void {
     const o = self.split.other orelse return self.setNotice("先打开双栏（Ctrl+\\）", .{}, false);
     const dst = o.state.path.items;
     if (dst.len == 0 or o.state.zip != null or std.mem.eql(u16, dst, binview.path) or isVirtualPath(dst) or core.path.server(dst) != null) return self.setNotice("另一栏不是一个普通文件夹，没法{s}过去", .{verb}, true);
-    if (zipview.active(self) or self.flatView() or netview.active(self) or self.path.items.len == 0) return self.setNotice("这里的项目没法直接{s}", .{verb}, true);
+    if (zipview.active(self) or self.flatView() or netview.active(self) or drivesview.active(self)) return self.setNotice("这里的项目没法直接{s}", .{verb}, true);
     if (self.selected.count() == 0) return;
     self.endRename(true);
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
@@ -3317,7 +3317,7 @@ const DeleteJob = struct {
 };
 
 fn deletePermanently(self: *App) void {
-    if (self.path.items.len == 0 or netview.active(self)) return;
+    if (drivesview.active(self) or netview.active(self)) return;
     if (binview.active(self)) return binview.deleteSelection(self);
     if (recentview.active(self)) return recentview.forgetSelection(self);
     if (zipview.active(self)) return zipview.readOnly(self);
@@ -3395,7 +3395,7 @@ fn onDeleteDone(self: *App, job: *DeleteJob) void {
     }
     // 搜索结果：只拿掉删掉的那几行（job.names 就是它们在列表里的名字）；
     // 普通文件夹：重扫，滚动位置不动，焦点落在被删项后面那一项
-    if (self.search.active and !self.fullNames()) {
+    if (self.search.active and (!self.fullNames() or self.search.global)) {
         self.after_delete.clearRetainingCapacity();
         return self.pruneDeleted(@ptrCast(job.names));
     }
@@ -3451,7 +3451,7 @@ pub fn newFolder(self: *App) void {
 fn beginRename(self: *App) void {
     // 库里面（完整路径）和“库”这一层（改的是库的名字）可以重命名；其余平铺视图不行
     const lib_ok = (libview.active(self) and (libview.inLibrary(self) or self.libs.items.len > 0)) or galleryview.active(self);
-    if (self.path.items.len == 0 or self.edit != null or (self.flatView() and !lib_ok) or netview.active(self)) return;
+    if (drivesview.active(self) or self.edit != null or (self.flatView() and !lib_ok) or netview.active(self)) return;
     if (zipview.active(self)) return zipview.readOnly(self);
     const row = self.focus orelse return;
     const idx = self.rowIdx(row);
@@ -3854,7 +3854,7 @@ fn recordRename(self: *App, from_full: []const u16, to_full: []const u16, identi
 
 /// Delete：删到回收站（可以 Ctrl+Z 还原）。按用户在回收站属性里的设置决定要不要确认框。
 pub fn recycleSelection(self: *App) void {
-    if (self.selected.count() == 0 or self.path.items.len == 0 or netview.active(self)) return;
+    if (self.selected.count() == 0 or drivesview.active(self) or netview.active(self)) return;
     if (binview.active(self)) return binview.deleteSelection(self);
     if (recentview.active(self)) return recentview.forgetSelection(self);
     if (zipview.active(self)) return zipview.readOnly(self);
@@ -4191,7 +4191,7 @@ fn refilter(self: *App) void {
 
 /// 列表里显示的名字（按设置去掉已知类型的扩展名）。
 pub fn displayName(self: *App, name: []const u16, a: entries.Attributes) []const u16 {
-    if (self.path.items.len == 0) return drivesview.displayName(name); // 此电脑：“卷标 (C:)”
+    if (drivesview.active(self)) return drivesview.displayName(name); // 此电脑：“卷标 (C:)”
     return settings_mod.displayName(&self.ext_cache, self.view_opts.show_ext, name, a.DIRECTORY);
 }
 
@@ -4218,7 +4218,7 @@ pub fn copyPath(self: *App) void {
         count += 1;
     }
     if (count == 0) {
-        if (self.path.items.len == 0 or self.flatView()) return;
+        if (drivesview.active(self) or self.flatView()) return;
         text.append(self.gpa, '"') catch return;
         text.appendSlice(self.gpa, self.path.items) catch return;
         text.append(self.gpa, '"') catch return;
@@ -5257,7 +5257,7 @@ pub fn paintRows(self: *App, p: Painter, hit: Hit) void {
         .cr = cr,
         .lx = lx,
         .attrs = s.items(.attrs),
-        .drives_view = self.path.items.len == 0,
+        .drives_view = drivesview.active(self),
     };
     if (groupview.active(self)) return groupview.paint(self, p, hit, &ctx, DetailRows.atPos);
     const first: u32 = @intFromFloat(@floor(self.scroll / row_h));
@@ -5452,7 +5452,7 @@ const fit_rows_max = 5000;
 pub fn fitColumn(self: *App, i: usize) void {
     const col = &self.columns.cols[i];
     var buf: [40]u16 = undefined;
-    const drives_view = self.path.items.len == 0;
+    const drives_view = drivesview.active(self);
     var w = self.gfx.dw.measure(self.colLabel(col.kind), self.gfx.text);
     const attrs = self.list.items.items(.attrs);
     for (self.list.order.items[0..@min(self.list.order.items.len, fit_rows_max)]) |idx| {

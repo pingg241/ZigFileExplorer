@@ -15,6 +15,7 @@ const propgroups = @import("../platform/win/propgroups.zig");
 const grid = @import("grid.zig");
 const propcols = @import("propcols.zig");
 const networkview = @import("networkview.zig");
+const drivesview = @import("drivesview.zig");
 
 const L = std.unicode.utf8ToUtf16LeStringLiteral;
 const groups = core.groups;
@@ -69,7 +70,7 @@ pub fn active(self: *const App) bool {
 /// 排序之后调：按 `self.group_by` 重新分组（会重排 `order`，调用方负责把焦点按条目换算回来）。
 pub fn compute(self: *App) void {
     self.groups.clearRetainingCapacity();
-    if (self.group_by == .none or self.path.items.len == 0) return;
+    if (self.group_by == .none or drivesview.active(self)) return;
     const order = self.list.order.items;
     if (order.len == 0) return;
     const gpa = self.gpa;

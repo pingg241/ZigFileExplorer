@@ -30,6 +30,7 @@ const com = @import("../platform/win/com.zig");
 const lazydll = @import("../platform/win/lazydll.zig");
 const d2d = @import("../platform/win/d2d.zig");
 const navpane = @import("navpane.zig");
+const drivesview = @import("drivesview.zig");
 
 const GUID = com.GUID;
 const HRESULT = com.HRESULT;
@@ -603,7 +604,7 @@ fn property(a: *App, n: *const Node, id: i32, out: *VARIANT) void {
             switch (id) {
                 Prop.control_type => setI4(out, Ctl.list_item),
                 Prop.name => setStr(out, a.displayName(a.list.name(n.idx), attrs)),
-                Prop.item_type => setStr(out, if (a.path.items.len == 0) L("驱动器") else if (attrs.DIRECTORY) L("文件夹") else L("文件")),
+                Prop.item_type => setStr(out, if (drivesview.active(a)) L("驱动器") else if (attrs.DIRECTORY) L("文件夹") else L("文件")),
                 Prop.is_keyboard_focusable => setBool(out, true),
                 Prop.has_keyboard_focus => setBool(out, listHasFocus(a) and a.focus == n.i),
                 Prop.is_offscreen => setBool(out, visibleRect(a, n) == null),
