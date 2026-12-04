@@ -391,6 +391,8 @@ kb_cues: bool = false,
 typeahead: [64]u16 = undefined,
 typeahead_len: usize = 0,
 typeahead_time: u32 = 0,
+/// 空格开 / 关了快速预览，跟着来的 WM_CHAR 空格丢掉
+eat_space: bool = false,
 
 /// `start_path` 为 null（没给命令行参数）时按 LaunchTo 打开主文件夹 / 此电脑 / 下载。
 pub fn create(gpa: Allocator, start_path_in: ?[]const u16, bench: ?*benchmode.Startup) !*App {
@@ -1833,6 +1835,17 @@ pub fn startsWithIgnoreCase(s: []const u16, prefix: []const u16) bool {
 fn onKey(self: *App, vk: usize) !void {
     const ctrl = keyDown(win32.VK_CONTROL);
     const shift = keyDown(win32.VK_SHIFT);
+    // 快速预览：空格打开 / 关上，Esc 关上；开着时方向键照常换焦点，预览跟着走。
+    // 正在按键查找（1 秒内敲过字）时空格是名字的一部分，不打开
+    if (vk == ' ' and !ctrl and !shift and !keyDown(win32.VK_MENU)) {
+        const typing = self.typeahead_len > 0 and @as(u32, @bitCast(win32.GetMessageTime())) -% self.typeahead_time <= 1000;
+        if (preview_mod.peeking(self) or (!typing and self.focus != null and self.path.items.len > 0)) {
+            if (preview_mod.peeking(self)) preview_mod.closePeek(self) else preview_mod.openPeek(self);
+            self.eat_space = true;
+            return;
+        }
+    }
+    if (vk == win32.VK_ESCAPE and preview_mod.peeking(self)) return preview_mod.closePeek(self);
     // Ctrl+Shift+1 / 2 / 3 / 4 / 5 / 6 / 7 / 8：超大 / 大 / 中等 / 小图标 / 列表 / 详细信息 / 平铺 / 内容（资源管理器的快捷键）
     if (ctrl and shift) switch (vk) {
         'P' => return palette_mod.openPalette(self),
@@ -4448,6 +4461,10 @@ fn handleMessage(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM)
         },
         win32.WM_LBUTTONDOWN => {
             infotip.hide(self);
+            if (preview_mod.peeking(self)) {
+                preview_mod.closePeek(self);
+                return 0;
+            }
             self.onMouseDown(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
             return 0;
         },
@@ -4465,6 +4482,10 @@ fn handleMessage(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM)
         },
         win32.WM_RBUTTONDOWN => {
             infotip.hide(self);
+            if (preview_mod.peeking(self)) {
+                preview_mod.closePeek(self);
+                return 0;
+            }
             self.onRightDown(self.toDip(win32.xParam(lp)), self.toDip(win32.yParam(lp)));
             return 0;
         },
@@ -4687,6 +4708,12 @@ fn handleMessage(hwnd: win32.HWND, msg: u32, wp: win32.WPARAM, lp: win32.LPARAM)
         },
         win32.WM_CHAR => {
             const ch: u16 = @truncate(wp);
+            // 空格键按下时开 / 关了快速预览：这个空格不算按键查找
+            if (ch == ' ' and self.eat_space) {
+                self.eat_space = false;
+                return 0;
+            }
+            self.eat_space = false;
             if (ch >= 0x20 and ch != 0x7F) self.typeAhead(ch, @bitCast(win32.GetMessageTime()));
             return 0;
         },
@@ -5030,6 +5057,7 @@ fn paint(self: *App) void {
     split_mod.paint(self, p);
     preview_mod.paint(self, p);
     self.paintStatus(p);
+    preview_mod.paintPeek(self, p);
     palette_mod.paint(self, p);
     searchsuggest.paint(self, p);
     transfer.paint(self, p);

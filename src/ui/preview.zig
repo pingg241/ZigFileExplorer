@@ -7,6 +7,10 @@
 //!   * PDF、Office 文档等注册了系统预览处理程序的：交给处理程序（prevhost.zig），它在一个子窗口里自己画；
 //!     创建和 DoPreview 可能要几百毫秒，放在专门的线程里做，界面不等它；
 //!   * 其他（文件夹、没有缩略图的二进制文件）：系统大图标 + 名称、大小、修改时间。
+//!
+//! 快速预览（空格键，像 macOS 的 Quick Look / PowerToys Peek）：同一套预览，画在盖住窗口的大面板里；
+//! 开着时方向键换文件（面板跟着焦点走），空格 / Esc / 点一下关掉。打开前预览窗格的状态存在 `peek` 里，
+//! 关掉时还原（窗格本来开着时，快速预览期间它的位置空着）。
 
 const std = @import("std");
 const core = @import("core");
@@ -98,6 +102,10 @@ pub const Preview = struct {
     dp_max: f32 = 0,
     dp_for: ?u32 = null,
     host: Host = .{},
+    /// 快速预览开着：存着打开前预览窗格的开关和模式
+    peek: ?Saved = null,
+
+    pub const Saved = struct { on: bool, mode: Mode };
 
     pub fn deinit(pv: *Preview, gpa: std.mem.Allocator) void {
         pv.host.shutdown();
@@ -146,17 +154,25 @@ pub fn toggleMode(self: *App, m: Mode) void {
 
 /// 预览窗格占的宽度（关着是 0）。窗口太窄时让出空间，至少给文件区留 300。
 pub fn paneWidth(self: *const App) f32 {
-    if (!self.preview.on) return 0;
+    const on = if (self.preview.peek) |sv| sv.on else self.preview.on;
+    if (!on) return 0;
     const avail = self.width - self.nav.width - 300;
     if (avail < min_w) return 0;
     return std.math.clamp(self.preview.width, min_w, avail);
 }
 
+/// 预览内容画在哪：快速预览时是大面板，否则是右边的窗格。
 pub fn rect(self: *const App) d2d.RectF {
+    if (self.preview.peek != null) return peekRect(self);
+    return paneRect(self);
+}
+
+fn paneRect(self: *const App) d2d.RectF {
     return .{ .left = self.width - paneWidth(self), .top = App.chrome_h, .right = self.width, .bottom = self.height - self.statusH() };
 }
 
 pub fn hitTest(self: *const App, x: f32) ?App.Hit {
+    if (self.preview.peek != null) return .preview;
     const w = paneWidth(self);
     if (w == 0) return null;
     const l = self.width - w;
@@ -210,12 +226,65 @@ pub fn paintButton(self: *App, p: App.Painter, hit: App.Hit) void {
     p.fill(.{ .left = cx + 2, .top = icon.top + 2.5, .right = icon.right - 2.5, .bottom = icon.bottom - 2.5 }, pal.text);
 }
 
+// ---------------------------------------------------------------- 快速预览
+
+pub fn peeking(self: *const App) bool {
+    return self.preview.peek != null;
+}
+
+/// 空格：打开快速预览（焦点项是文件夹也行，显示图标和信息；此电脑里不开）。
+pub fn openPeek(self: *App) void {
+    const pv = &self.preview;
+    if (pv.peek != null or self.path.items.len == 0 or self.focus == null) return;
+    const saved: Preview.Saved = .{ .on = pv.on, .mode = pv.mode };
+    if (pv.on) {
+        pv.reset(self.gpa);
+        _ = win32.KillTimer(self.hwnd, timer_preview);
+    }
+    pv.peek = saved;
+    pv.on = true;
+    pv.mode = .preview;
+    self.invalidate();
+}
+
+pub fn closePeek(self: *App) void {
+    const pv = &self.preview;
+    const sv = pv.peek orelse return;
+    pv.reset(self.gpa);
+    _ = win32.KillTimer(self.hwnd, timer_preview);
+    pv.peek = null;
+    pv.on = sv.on;
+    pv.mode = sv.mode;
+    self.invalidate();
+}
+
+/// 面板：窗口里标签栏以下居中，四周留出一圈能看见后面的列表。
+fn peekRect(self: *const App) d2d.RectF {
+    const top = App.tabs_h;
+    const h = self.height - top;
+    const mx = @max(24, self.width * 0.08);
+    const my = @max(16, h * 0.05);
+    return .{ .left = mx, .top = top + my, .right = @max(mx + 200, self.width - mx), .bottom = @max(top + my + 160, self.height - my) };
+}
+
+/// 盖在最上面：先把整个窗口压暗，再画面板。
+pub fn paintPeek(self: *App, p: App.Painter) void {
+    if (self.preview.peek == null) return;
+    const pal = self.pal;
+    p.fill(.{ .left = 0, .top = App.tabs_h, .right = self.width, .bottom = self.height }, .{ .r = 0, .g = 0, .b = 0, .a = 0.45 });
+    const r = peekRect(self);
+    p.fillRound(r, 10, pal.content);
+    p.strokeRound(.{ .left = r.left + 0.5, .top = r.top + 0.5, .right = r.right - 0.5, .bottom = r.bottom - 0.5 }, 10, pal.line, 1);
+    paintBody(self, p, r);
+}
+
 // ---------------------------------------------------------------- 跟随焦点
 
 /// 每帧画之前调用：焦点项变了就安排去取（只比较路径，不读盘）。
 pub fn sync(self: *App) void {
     const pv = &self.preview;
-    if (paneWidth(self) == 0) {
+    if (pv.peek != null and (self.focus == null or self.path.items.len == 0)) closePeek(self);
+    if (pv.peek == null and paneWidth(self) == 0) {
         // 窗口太窄、窗格让出去了：处理程序的子窗口也得藏起来，不然盖在文件列表上
         pv.host.hide();
         return;
@@ -427,10 +496,19 @@ pub fn paint(self: *App, p: App.Painter) void {
     if (w == 0) return;
     const pv = &self.preview;
     const pal = self.pal;
-    const r = rect(self);
+    const r = paneRect(self);
     p.fill(r, pal.content);
     const dragging = pv.drag != null or self.currentHit() == .preview_split;
     if (dragging) p.fill(.{ .left = r.left - 1.5, .top = r.top, .right = r.left + 1.5, .bottom = r.bottom }, pal.accent) else p.vline(r.left, r.top, r.bottom, pal.line);
+    // 快速预览开着：内容画在面板里，窗格空着
+    if (pv.peek != null) return;
+    paintBody(self, p, r);
+}
+
+/// 预览内容（窗格或快速预览面板里）。
+fn paintBody(self: *App, p: App.Painter, r: d2d.RectF) void {
+    const pv = &self.preview;
+    const pal = self.pal;
 
     if (self.gfx.target_gen != pv.bmp_target) {
         // 渲染目标重建过：旧位图作废

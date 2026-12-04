@@ -2196,6 +2196,76 @@ if ((Get-ItemProperty 'HKCU:\Software\Classes\Directory\shell' -ErrorAction Sile
   CloseOtherZfe
 }
 
+$__test = '空格键快速预览'; "======== $__test ========"
+try {
+# 空格打开快速预览：整个窗口压暗，中间一个大面板；方向键换文件时面板还开着；Esc / 空格关掉。
+# 正在按键查找时空格是名字的一部分（键入 “a b” 选中 a b.txt，不打开预览）。
+# 判断开没开：看导航窗格里一小块（面板四周压暗的那一圈）的平均亮度
+$pk = New-Item -ItemType Directory -Force (Join-Path $root 'peek')
+Set-Content -Path (Join-Path $pk.FullName 'a.txt') -Value ('quick look text ' * 50)
+Set-Content -Path (Join-Path $pk.FullName 'a b.txt') -Value 'name with a space'
+Set-Content -Path (Join-Path $pk.FullName 'c.txt') -Value 'third'
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($pk.FullName -replace '~', '{~}') + '{ENTER}')
+WaitFor { $p.Refresh(); $p.MainWindowTitle -like '*peek*' } '进入 peek 文件夹'
+Start-Sleep -Milliseconds 800
+$p.Refresh(); $hwnd = $p.MainWindowHandle
+$o = New-Object Zfe.Mouse+P
+[Zfe.Mouse]::ClientToScreen($hwnd, [ref]$o) | Out-Null
+$origin = $o; $scale = [Zfe.Mouse]::GetDpiForWindow($hwnd) / 96.0
+# 鼠标挪开，免得悬停效果改了要量的那块
+[Zfe.Mouse]::SetCursorPos([int]($origin.X + 600 * $scale), [int]($origin.Y + 20 * $scale)) | Out-Null
+function Bright {
+  $l = [int]($origin.X + 6 * $scale); $t = [int]($origin.Y + ($listTop + 300) * $scale)
+  $w = [int](12 * $scale); $h = [int](40 * $scale)
+  $bm = New-Object System.Drawing.Bitmap $w, $h
+  [System.Drawing.Graphics]::FromImage($bm).CopyFromScreen($l, $t, 0, 0, (New-Object System.Drawing.Size $w, $h))
+  $sum = 0
+  for ($yy = 0; $yy -lt $h; $yy++) { for ($xx = 0; $xx -lt $w; $xx++) { $c = $bm.GetPixel($xx, $yy); $sum += $c.R + $c.G + $c.B } }
+  return $sum / ($w * $h * 3)
+}
+[System.Windows.Forms.SendKeys]::SendWait('{HOME}')
+Start-Sleep -Milliseconds 400
+$b0 = Bright
+[System.Windows.Forms.SendKeys]::SendWait(' ')
+Start-Sleep -Milliseconds 800
+$b1 = Bright
+Snap "e2e-quicklook"
+"亮度：关着 $([int]$b0)，打开快速预览 $([int]$b1)"
+if (-not ($b1 -lt $b0 * 0.85)) { Snap "e2e-fail"; throw "按空格后窗口没有压暗（亮度 $([int]$b0) → $([int]$b1)）" }
+"✓ 空格打开快速预览"
+[System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
+Start-Sleep -Milliseconds 600
+if (-not ((Bright) -lt $b0 * 0.85)) { Snap "e2e-fail"; throw "快速预览开着时按方向键，预览被关掉了" }
+Snap "e2e-quicklook-next"
+"✓ 方向键换文件，快速预览还开着"
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Start-Sleep -Milliseconds 500
+$b2 = Bright
+if ($b2 -lt $b0 * 0.85) { Snap "e2e-fail"; throw "Esc 没有关掉快速预览（亮度 $([int]$b2)）" }
+"✓ Esc 关掉快速预览"
+[System.Windows.Forms.SendKeys]::SendWait(' ')
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait(' ')
+Start-Sleep -Milliseconds 500
+if ((Bright) -lt $b0 * 0.85) { Snap "e2e-fail"; throw "第二次按空格没有关掉快速预览" }
+"✓ 再按一次空格关掉"
+# 按键查找里的空格
+Start-Sleep -Milliseconds 1200
+[System.Windows.Forms.SendKeys]::SendWait('{HOME}')
+Start-Sleep -Milliseconds 1200
+[System.Windows.Forms.SendKeys]::SendWait('a b')
+Start-Sleep -Milliseconds 300
+if ((Bright) -lt $b0 * 0.85) { Snap "e2e-fail"; throw "键入 a b 时空格打开了快速预览" }
+$c = CopiedPath
+if (-not $c.TrimEnd().EndsWith('\a b.txt"')) { Snap "e2e-fail"; throw "键入 a b 没有选中 a b.txt（复制到的路径：$c）" }
+"✓ 按键查找里的空格还是名字的一部分"
+if ($p.HasExited) { throw "zfe 退出了，代码 $($p.ExitCode)" }
+} catch { Fail $__test $_ }
+
 $__test = '最大化后标题栏按钮'; "======== $__test ========"
 try {
 # 用户报的：最大化以后标题栏的最小化 / 还原 / 关闭都点不了。最大化后用真实鼠标点 DWM 报的按钮位置：
@@ -2315,7 +2385,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 44 项，失败 $($failed.Count) 项"
+"端到端：共 45 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }
