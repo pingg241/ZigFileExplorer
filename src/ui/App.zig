@@ -33,6 +33,7 @@ const benchmode = @import("../benchmode.zig");
 const textcache = @import("../platform/win/textcache.zig");
 const addressbar = @import("address.zig");
 const uia = @import("uia.zig");
+const defaultfm = @import("../platform/win/defaultfm.zig");
 const folderscan = @import("folderscan.zig");
 const navpane = @import("navpane.zig");
 const tabs_mod = @import("tabs.zig");
@@ -3943,6 +3944,13 @@ fn runCommandOrErr(self: *App, cmd: palette_mod.Cmd) !void {
             binview.empty(self);
         },
         .terminal => self.openTerminal(),
+        .default_fm_on => if (defaultfm.enable()) {
+            self.setNotice("已设为默认文件管理器：Win+E、双击文件夹和驱动器都会打开 zfe", .{}, false);
+        } else |e| self.setNotice("设为默认文件管理器失败（{t}）", .{e}, true),
+        .default_fm_off => {
+            defaultfm.disable();
+            self.setNotice("已恢复资源管理器为默认文件管理器", .{}, false);
+        },
         .new_window => self.newWindow(),
         .extract_all => if (zipview.active(self)) zipview.extractHere(self, false) else self.setNotice("先打开一个压缩包（.zip）", .{}, false),
         .toggle_hidden => self.setShell(.hidden, !self.view_opts.show_hidden),

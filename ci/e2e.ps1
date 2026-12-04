@@ -2136,6 +2136,66 @@ if ($p.HasExited) { throw "zfe 在 UI Automation 检查中退出，代码 $($p.E
 "✓ 屏幕阅读器能读到并操作地址栏、文件列表、按钮和导航树"
 } catch { Fail $__test $_ }
 
+$__test = '设为默认文件管理器（Win+E、打开文件夹）'; "======== $__test ========"
+try {
+# 命令面板里设为默认：写 HKCU 的 Win+E 命令和 Directory / Drive 的默认动词；然后让 Shell 打开文件夹、按 Win+E，
+# 都应该开出新的 zfe；最后恢复，自己写的键都删掉
+$winE = 'HKCU:\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command'
+function OtherZfe { @(Get-Process zfe -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $p.Id }) }
+function CloseOtherZfe { OtherZfe | ForEach-Object { Stop-Process -Id $_.Id -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 500 }
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('^+p')
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('set as default file manager')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+WaitFor { (Get-ItemProperty $winE -ErrorAction SilentlyContinue).'(default)' -like '*zfe.exe"' } 'Win+E 的命令指向 zfe.exe'
+$cmdOpen = (Get-ItemProperty 'HKCU:\Software\Classes\Directory\shell\zfe.open\command').'(default)'
+"Win+E：$((Get-ItemProperty $winE).'(default)')；打开文件夹：$cmdOpen"
+if ((Get-ItemProperty 'HKCU:\Software\Classes\Directory\shell').'(default)' -ne 'zfe.open') { throw "文件夹的默认动词不是 zfe.open" }
+CloseOtherZfe
+$treeDir = Join-Path $src 'tree'
+Start-Process -FilePath $treeDir
+WaitFor { @(OtherZfe | Where-Object { $_.Refresh(); $_.MainWindowTitle -like '*tree*' }).Count -ge 1 } 'Shell 打开文件夹时开出新的 zfe 窗口，停在这个文件夹'
+Snap "e2e-default-fm-folder"
+CloseOtherZfe
+# 驱动器：%1 是 C:\，命令行里的 \" 不能把路径弄坏
+Start-Process -FilePath 'C:\'
+WaitFor { @(OtherZfe | Where-Object { $_.Refresh(); $_.MainWindowTitle -match 'C:|本地磁盘|Windows' }).Count -ge 1 } 'Shell 打开 C:\ 时开出新的 zfe 窗口'
+OtherZfe | ForEach-Object { $_.Refresh(); "打开 C:\ 的窗口标题：$($_.MainWindowTitle)" }
+CloseOtherZfe
+# Win+E：用真实的按键（SendKeys 发不了 Win 键）
+if (-not ('Zfe.Keys' -as [type])) {
+Add-Type -Namespace Zfe -Name Keys -MemberDefinition @'
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
+'@
+}
+[Zfe.Keys]::keybd_event(0x5B, 0, 0, [System.UIntPtr]::Zero)
+[Zfe.Keys]::keybd_event(0x45, 0, 0, [System.UIntPtr]::Zero)
+[Zfe.Keys]::keybd_event(0x45, 0, 2, [System.UIntPtr]::Zero)
+[Zfe.Keys]::keybd_event(0x5B, 0, 2, [System.UIntPtr]::Zero)
+WaitFor { (OtherZfe).Count -ge 1 } 'Win+E 开出新的 zfe 窗口'
+Snap "e2e-default-fm-wine"
+CloseOtherZfe
+[Microsoft.VisualBasic.Interaction]::AppActivate($p.Id) | Out-Null
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('^+p')
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('restore windows explorer default')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+WaitFor { -not (Test-Path 'HKCU:\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}') -and -not (Test-Path 'HKCU:\Software\Classes\Directory\shell\zfe.open') -and -not (Test-Path 'HKCU:\Software\Classes\Drive\shell\zfe.open') } '恢复：zfe 写的键都删掉了'
+if ((Get-ItemProperty 'HKCU:\Software\Classes\Directory\shell' -ErrorAction SilentlyContinue).'(default)') { throw "恢复后 Directory\shell 还有默认动词" }
+"✓ 设为默认文件管理器 / 恢复资源管理器"
+} catch {
+  Fail $__test $_
+  # 别把 CI 机器留在被接管的状态
+  Remove-Item 'HKCU:\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}' -Recurse -ErrorAction SilentlyContinue
+  Remove-Item 'HKCU:\Software\Classes\Directory\shell\zfe.open', 'HKCU:\Software\Classes\Drive\shell\zfe.open' -Recurse -ErrorAction SilentlyContinue
+  CloseOtherZfe
+}
+
 $__test = '最大化后标题栏按钮'; "======== $__test ========"
 try {
 # 用户报的：最大化以后标题栏的最小化 / 还原 / 关闭都点不了。最大化后用真实鼠标点 DWM 报的按钮位置：
@@ -2255,7 +2315,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 43 项，失败 $($failed.Count) 项"
+"端到端：共 44 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }

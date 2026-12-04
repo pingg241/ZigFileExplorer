@@ -65,7 +65,12 @@ pub fn main(init: std.process.Init) !void {
 fn startPath(arena: std.mem.Allocator, init: std.process.Init) !?[]u16 {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len <= 1) return null;
-    const wide = std.unicode.wtf8ToWtf16LeAlloc(arena, args[1]) catch return &.{};
+    var arg: []const u8 = args[1];
+    // 注册表里的命令是 "zfe.exe" "%1"：打开驱动器时 %1 是 C:\，命令行解析把 \" 当成转义的引号，
+    // 拿到的是 C:"（路径里不会有引号，去掉就是了；C: 再补回 \，免得被当成 C 盘的当前目录）
+    while (arg.len > 0 and arg[arg.len - 1] == '"') arg = arg[0 .. arg.len - 1];
+    if (arg.len == 2 and arg[1] == ':') arg = try std.fmt.allocPrint(arena, "{s}\\", .{arg});
+    const wide = std.unicode.wtf8ToWtf16LeAlloc(arena, arg) catch return &.{};
     if (@import("platform/win/wsl.zig").isRoot(wide)) return wide;
     return core.path.normalize(wide) catch &.{};
 }
@@ -92,6 +97,7 @@ test {
     _ = @import("platform/win/shell.zig");
     _ = @import("ui/App.zig");
     _ = @import("ui/uia.zig");
+    _ = @import("platform/win/defaultfm.zig");
     _ = @import("ui/palette.zig");
     _ = @import("ui/libview.zig");
     _ = @import("ui/history.zig");
