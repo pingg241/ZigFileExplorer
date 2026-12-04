@@ -52,7 +52,7 @@ pub fn load(self: *App, zip_len: usize) !void {
         self.zip = ziparchive.Archive.open(self.gpa, zpath) catch |e| {
             self.status = .{ .ok = .{ .elapsed_ns = 0 } };
             switch (e) {
-                error.ArchiveTooBig, error.UnsupportedArchive, error.EncryptedArchive => archiveError(self, e),
+                error.ArchiveTooBig, error.UnsupportedArchive, error.EncryptedArchive, error.RarUnavailable => archiveError(self, e),
                 else => self.setNotice("无法打开压缩包：{t}", .{e}, true),
             }
             try self.resetSelection();
@@ -78,7 +78,8 @@ fn archiveError(self: *App, e: anyerror) void {
     switch (e) {
         error.ArchiveTooBig => self.setNotice("这个压缩包解开后超过 {d} GiB，请用别的工具解压", .{ziparchive.max_unpacked >> 30}, true),
         error.UnsupportedArchive => self.setNotice("这个压缩包用了还不支持的压缩方法（7z 支持 LZMA、LZMA2、Deflate、BCJ、BCJ2、ARM64、Delta 和不压缩）", .{}, true),
-        error.EncryptedArchive => self.setNotice("加了密码的 7z 还打不开", .{}, true),
+        error.EncryptedArchive => self.setNotice("加了密码的压缩包还打不开", .{}, true),
+        error.RarUnavailable => self.setNotice("这台电脑的 Windows 没有 RAR 解压组件（Windows 11 23H2 起自带），请用别的工具打开", .{}, true),
         error.BadArchive => self.setNotice("压缩包已损坏", .{}, true),
         else => self.report(e),
     }

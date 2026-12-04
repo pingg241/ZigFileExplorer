@@ -3,7 +3,9 @@
 //!   * tar（.tar、.tar.gz / .tgz、.tar.xz / .txz、.tar.zst / .tzst）：压缩的先整个解到内存（core/tar.zig，
 //!     Zig 标准库的解压器），条目记下数据在解开的字节里的偏移，名字按 UTF-8；
 //!   * 7z：打开时只读头（core/sevenzip.zig），解压时才把用到的“文件夹”（7z 的解压单元）
-//!     解到内存，几个文件夹各一个线程并行解，然后和 tar 一样切片写出。
+//!     解到内存，几个文件夹各一个线程并行解，然后和 tar 一样切片写出；
+//!   * RAR（RAR4、RAR5）：交给 Windows 自带的 libarchive（archiveint.dll，见 libarchive.zig），
+//!     打开时只读头，解压时从头顺序读一遍（RAR 的固实压缩只能顺序解），只写选中的项。
 //! 名字一次性转成 UTF-16。解压时每个文件一个任务，多线程并行（zip 每个线程自己的 flate 窗口；
 //! tar 直接切片写出），写完设回修改时间和属性。
 
@@ -12,6 +14,7 @@ const windows = std.os.windows;
 const core = @import("core");
 const win32 = @import("win32.zig");
 const nt = @import("nt.zig");
+const libarchive = @import("libarchive.zig");
 
 const zip = core.zip;
 const Allocator = std.mem.Allocator;
@@ -42,6 +45,8 @@ pub const Entry = struct {
         tar: usize,
         /// 7z：所在文件夹（null = 空文件）和在文件夹解开后的数据里的偏移
         seven: struct { folder: ?u32, off: u64, crc: ?u32 },
+        /// RAR：在压缩包里是第几项（libarchive 读头的顺序）
+        rar: u32,
     },
     /// 解开后的大小
     size: u64,
@@ -63,6 +68,7 @@ pub const Archive = struct {
     mapped: []const u8,
     unpacked: ?[]u8 = null,
     seven: ?core.sevenzip.Db = null,
+    rar: bool = false,
     entries: []Entry,
     names: []u16,
 
@@ -94,7 +100,10 @@ pub const Archive = struct {
         errdefer if (unpacked) |u| std.heap.page_allocator.free(u);
         var seven: ?core.sevenzip.Db = null;
         errdefer if (seven) |*db| db.deinit();
-        if (core.sevenzip.detect(mapped)) {
+        const rar = libarchive.isRar(mapped);
+        if (rar) {
+            try listRar(gpa, mapped, &list, &names, &offsets);
+        } else if (core.sevenzip.detect(mapped)) {
             seven = core.sevenzip.open(gpa, mapped) catch |e| return switch (e) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.TooBig => error.ArchiveTooBig,
@@ -166,6 +175,7 @@ pub const Archive = struct {
             .mapped = mapped,
             .unpacked = unpacked,
             .seven = seven,
+            .rar = rar,
             .names = try names.toOwnedSlice(gpa),
             .entries = try list.toOwnedSlice(gpa),
         };
@@ -230,6 +240,36 @@ fn eqlFold(a: []const u16, b: []const u16) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (core.search.fold(x) != core.search.fold(y)) return false;
     return true;
+}
+
+/// RAR 的目录：libarchive 一项一项读头（数据不解），名字是 UTF-16。
+fn listRar(gpa: Allocator, mapped: []const u8, list: *std.ArrayList(Entry), names: *std.ArrayList(u16), offsets: *std.ArrayList([2]usize)) !void {
+    if (!libarchive.available()) return error.RarUnavailable;
+    const r = try libarchive.Reader.open(mapped);
+    defer r.close();
+    var u8buf: std.ArrayList(u8) = .empty;
+    defer u8buf.deinit(gpa);
+    var index: u32 = 0;
+    while (try r.next()) |e| : (index += 1) {
+        if (libarchive.encrypted(e)) return error.EncryptedArchive;
+        u8buf.clearRetainingCapacity();
+        const raw: []const u8 = switch (libarchive.name(e) orelse continue) {
+            .utf8 => |n| n,
+            .utf16 => |n| blk: {
+                try u8buf.resize(gpa, n.len * 3);
+                const m = std.unicode.utf16LeToUtf8(u8buf.items, n) catch continue;
+                break :blk u8buf.items[0..m];
+            },
+        };
+        const clean = zip.cleanName(raw) orelse continue;
+        if (clean.len == 0) continue;
+        const start = names.items.len;
+        try appendName(gpa, names, clean, CP_UTF8);
+        try offsets.append(gpa, .{ start, names.items.len });
+        const dir = libarchive.isDir(e);
+        const mtime = if (libarchive.mtime(e)) |t| core.tar.unixToFiletime(t) else 0;
+        try list.append(gpa, .{ .src = .{ .rar = index }, .size = if (dir) 0 else libarchive.size(e), .name = &.{}, .dir = dir, .mtime = mtime, .attrs = if (dir) 0x10 else 0x20 });
+    }
 }
 
 fn appendName(gpa: Allocator, out: *std.ArrayList(u16), raw: []const u8, cp: u32) !void {
@@ -299,6 +339,7 @@ pub fn extract(gpa: Allocator, a: *const Archive, picks: []const []const u16, st
     }
     // 3. 文件：大的先做，多线程
     if (a.seven != null) return extractSeven(gpa, a, files.items, strip, dest, threads, stats);
+    if (a.rar) return extractRar(gpa, a, files.items, strip, dest, stats);
     writeFiles(a, files.items, &.{}, strip, dest, threads, stats);
 }
 
@@ -372,6 +413,46 @@ fn extractSeven(gpa: Allocator, a: *const Archive, files: []usize, strip: []cons
     }
 }
 
+/// RAR：从头顺序读一遍，读到选中的项就写出来（固实 RAR 只能这样解；不是固实的，没选的项 libarchive 直接跳过数据）。
+fn extractRar(gpa: Allocator, a: *const Archive, files: []const usize, strip: []const u16, dest: []const u16, stats: *Stats) !void {
+    if (files.len == 0) return;
+    var last: u32 = 0;
+    for (files) |i| last = @max(last, a.entries[i].src.rar);
+    const want = try gpa.alloc(?usize, last + 1);
+    defer gpa.free(want);
+    @memset(want, null);
+    for (files) |i| want[a.entries[i].src.rar] = i;
+    const buf = try std.heap.page_allocator.alloc(u8, 512 * 1024);
+    defer std.heap.page_allocator.free(buf);
+    const pbuf = try gpa.create([core.path.max_len + 1]u16);
+    defer gpa.destroy(pbuf);
+    const r = try libarchive.Reader.open(a.mapped);
+    defer r.close();
+    var index: u32 = 0;
+    var left = files.len;
+    while (left > 0) : (index += 1) {
+        _ = (try r.next()) orelse break;
+        if (index > last) break;
+        const i = want[index] orelse continue;
+        left -= 1;
+        const e = a.entries[i];
+        const p = join(pbuf, dest, childOf(e.name, strip).?) orelse {
+            _ = stats.failed.fetchAdd(1, .monotonic);
+            continue;
+        };
+        switch (writeOne(a, e, &.{}, p, buf, null, r)) {
+            .ok => {
+                _ = stats.files.fetchAdd(1, .monotonic);
+                _ = stats.bytes.fetchAdd(e.size, .monotonic);
+            },
+            .exists => _ = stats.skipped.fetchAdd(1, .monotonic),
+            .failed => _ = stats.failed.fetchAdd(1, .monotonic),
+        }
+    }
+    // 没走到的（压缩包在读的过程中坏了）算失败
+    _ = stats.failed.fetchAdd(left, .monotonic);
+}
+
 const DecodeCtx = struct {
     gpa: Allocator,
     a: *const Archive,
@@ -434,7 +515,7 @@ const Ctx = struct {
                 _ = c.stats.failed.fetchAdd(1, .monotonic);
                 continue;
             };
-            switch (writeOne(c.a, e, c.folders, p, &wbuf, &scratch)) {
+            switch (writeOne(c.a, e, c.folders, p, &wbuf, &scratch, null)) {
                 .ok => {
                     _ = c.stats.files.fetchAdd(1, .monotonic);
                     _ = c.stats.bytes.fetchAdd(e.size, .monotonic);
@@ -448,7 +529,8 @@ const Ctx = struct {
 
 const WriteResult = enum { ok, exists, failed };
 
-fn writeOne(a: *const Archive, e: Entry, folders: []const ?[]u8, path: [:0]const u16, buf: []u8, scratch: *zip.Scratch) WriteResult {
+/// `rar`：RAR 的读取器，正停在这一项上（只有 RAR 才有）。
+fn writeOne(a: *const Archive, e: Entry, folders: []const ?[]u8, path: [:0]const u16, buf: []u8, scratch: ?*zip.Scratch, rar: ?libarchive.Reader) WriteResult {
     const h = win32.CreateFileW(path, win32.GENERIC_WRITE | 0x00010000, 0, null, win32.CREATE_NEW, win32.FILE_ATTRIBUTE_NORMAL, null); // | DELETE：失败时删掉半截文件
     if (h == win32.INVALID_HANDLE_VALUE) {
         return if (windows.GetLastError() == .FILE_EXISTS) .exists else .failed;
@@ -456,7 +538,7 @@ fn writeOne(a: *const Archive, e: Entry, folders: []const ?[]u8, path: [:0]const
     defer windows.CloseHandle(h);
     var fw: FileWriter = .init(h, buf);
     const ok = switch (e.src) {
-        .zip => |z| if (zip.extractWith(a.bytes, z, &fw.writer, scratch)) true else |_| false,
+        .zip => |z| if (zip.extractWith(a.bytes, z, &fw.writer, scratch.?)) true else |_| false,
         .tar => |off| blk: {
             fw.writer.writeAll(a.bytes[off..][0..@intCast(e.size)]) catch break :blk false;
             fw.writer.flush() catch break :blk false;
@@ -471,6 +553,20 @@ fn writeOne(a: *const Archive, e: Entry, folders: []const ?[]u8, path: [:0]const
             fw.writer.writeAll(bytes) catch break :blk false;
             fw.writer.flush() catch break :blk false;
             break :blk true;
+        },
+        .rar => blk: {
+            // 直接读进写缓冲：libarchive 解出来的就是要写的（CRC 它自己校验，不对 read 返回错误）
+            const r = rar orelse break :blk false;
+            var total: u64 = 0;
+            while (true) {
+                const dst = fw.writer.writableSliceGreedy(1) catch break :blk false;
+                const n = r.read(dst) catch break :blk false;
+                if (n == 0) break;
+                fw.writer.advance(n);
+                total += n;
+            }
+            fw.writer.flush() catch break :blk false;
+            break :blk total == e.size;
         },
     };
     if (!ok) {

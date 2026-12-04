@@ -621,6 +621,47 @@ if ($h1 -ne $h2) { Snap "e2e-fail"; throw "7z 里的 exe（BCJ 过滤）解出�
 if (-not $p.HasExited) { "✓ 压缩包：打开 7z、全部解压、exe 逐字节一致" } else { throw "zfe 退出了" }
 } catch { Fail $__test $_ }
 
+$__test = 'RAR'; "======== $__test ========"
+try {
+# RAR：机器上没有 WinRAR，用 ci\make-rar5.py 照格式规范打一个 RAR5（不压缩），先让 7-Zip 校验一遍；
+# zfe 用 Windows 自带的 libarchive（archiveint.dll）列目录、全部解压，exe 逐字节比
+$dll = Join-Path $env:windir 'System32\archiveint.dll'
+"archiveint.dll：$(Test-Path $dll)"
+if (-not (Test-Path $dll)) { throw "这台机器的 Windows 没有 archiveint.dll，测不了 RAR" }
+Copy-Item zig-out\bin\zfe.exe (Join-Path $root 'zipsrc\内层\程序.exe') -Force
+$rar = Join-Path $root 'pack5.rar'
+python ci\make-rar5.py $rar (Join-Path $root 'zipsrc')
+if ($LASTEXITCODE -ne 0) { throw "make-rar5.py 失败" }
+& "C:\Program Files\7-Zip\7z.exe" t -bso0 -bsp0 $rar
+if ($LASTEXITCODE -ne 0) { throw "7-Zip 校验生成的 RAR5 不通过" }
+[System.Windows.Forms.SendKeys]::SendWait('^l')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait(($rar -replace '~', '{~}') + '{ENTER}')
+Start-Sleep -Milliseconds 1200
+Snap "e2e-rar"
+[System.Windows.Forms.SendKeys]::SendWait('t')
+Start-Sleep -Milliseconds 300
+Set-Clipboard -Value 'none'
+[System.Windows.Forms.SendKeys]::SendWait('^+c')
+Start-Sleep -Milliseconds 400
+$rsel = (Get-Clipboard -Raw).Trim().Trim('"')
+"RAR 里键入 t → $rsel"
+if (-not $rsel.EndsWith('\pack5.rar\top.txt', [StringComparison]::OrdinalIgnoreCase)) { Snap "e2e-fail"; throw "RAR 没有像文件夹一样列出 top.txt" }
+[System.Windows.Forms.SendKeys]::SendWait('^+p')
+Start-Sleep -Milliseconds 500
+[System.Windows.Forms.SendKeys]::SendWait('qbjy')
+Start-Sleep -Milliseconds 300
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+WaitFor { Test-Path (Join-Path $root 'pack5\内层\程序.exe') } '命令面板“全部解压”把 pack5.rar 解到 pack5 文件夹'
+Start-Sleep -Milliseconds 800
+if ((Get-Content (Join-Path $root 'pack5\内层\说明.txt')) -ne 'hello zip') { Snap "e2e-fail"; throw "RAR 解压出来的文本不对" }
+$h1 = (Get-FileHash zig-out\bin\zfe.exe).Hash
+$h5 = (Get-FileHash (Join-Path $root 'pack5\内层\程序.exe')).Hash
+"exe 原文件 $h1，从 RAR 解出来 $h5"
+if ($h1 -ne $h5) { Snap "e2e-fail"; throw "RAR 里的 exe 解出来不一样" }
+if (-not $p.HasExited) { "✓ 压缩包：打开 RAR5、全部解压、exe 逐字节一致" } else { throw "zfe 退出了" }
+} catch { Fail $__test $_ }
+
 $__test = '极限压缩'; "======== $__test ========"
 try {
 # 极限压缩（-mx9）时 7-Zip 对 exe 用 BCJ2（4 个流），同样打开、全部解压、比对 exe
@@ -2539,7 +2580,7 @@ Stop-Process -Id $p.Id
 
 # ---------------------------------------------------------------- 汇总
 if (-not $p.HasExited) { Stop-Process -Id $p.Id -ErrorAction SilentlyContinue }
-"端到端：共 47 项，失败 $($failed.Count) 项"
+"端到端：共 48 项，失败 $($failed.Count) 项"
 if ($failed.Count -gt 0) {
   "失败的项："
   $failed | ForEach-Object { "  ✗ $_" }
