@@ -463,6 +463,17 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16, bench: ?*benchmode.St
     self.dpi = @floatFromInt(win32.GetDpiForWindow(self.hwnd));
     if (self.dpi == 0) self.dpi = 96;
     theme.applyToWindow(self.hwnd, self.pal, self.mica, self.frameTopPx()); // 在显示之前设置，避免标题栏先白后黑
+    // 正常方式启动时：先把窗口“隐身”（DWMWA_CLOAK）显示出来，不激活，再去建图标列表、开始列文件夹；
+    // 画完第一帧再现身、再激活。CI 上量出来，从 ShowWindow 到第一帧能提交，系统那边（DWM 准备窗口、
+    // 激活时设焦点和输入法、重画标题栏）要将近 100 ms，不管中间我们做了什么；提前显示，这段就和我们自己的初始化重叠了。
+    // 隐身的窗口 DWM 不画，所以不会先闪一下空白窗口。快捷方式设了最大化 / 最小化启动就照原来，最后一步显示。
+    const quiet = normalShow();
+    if (quiet) {
+        setCloak(self.hwnd, true);
+        self.fitToWorkArea();
+        self.syncClientSize();
+        self.showFrame(win32.SW_SHOWNA);
+    }
     self.loader = try gpa.create(loader_mod.Loader);
     self.loader.* = .{ .gpa = gpa, .hwnd = self.hwnd };
     // 用系统图像列表的程序启动时要调 FileIconInit（不然第三方覆盖图标进不了本进程的图像列表）
@@ -472,32 +483,43 @@ pub fn create(gpa: Allocator, start_path_in: ?[]const u16, bench: ?*benchmode.St
     self.icons_big.init(gpa, self.hwnd);
     self.icons_big.setSize(grid.cell(.medium).icon, self.dpi / 96.0);
     benchmode.phase("icons");
-    self.fitToWorkArea();
-    self.syncClientSize();
+    if (!quiet) {
+        self.fitToWorkArea();
+        self.syncClientSize();
+    }
     self.nav.scans = folderscan.Mailbox.create(gpa, self.hwnd) catch null;
     errdefer self.nav.stopScans();
     try self.navigate(start_path, .no_history);
     benchmode.phase("navigate");
     self.drop_target = dragdrop.Target.register(gpa, self.hwnd, .{ .ctx = self, .resolve = resolveDrop, .done = dropDone });
     benchmode.phase("droptarget");
-    // 让 WM_NCCALCSIZE 立刻生效（文档：处理结果要到客户区需要重算大小时才看得到）
-    _ = win32.SetWindowPos(self.hwnd, null, 0, 0, 0, 0, win32.SWP_NOMOVE | win32.SWP_NOSIZE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE | win32.SWP_FRAMECHANGED);
-    benchmode.phase("framechanged");
-    // 先显示但不激活，画完第一帧再激活：激活（WM_ACTIVATE 里设焦点、初始化输入法框架，WM_NCACTIVATE 重画标题栏）
-    // CI 上量出来第一帧之前要花 50 多 ms，挪到第一帧之后，窗口内容早出来这么多。
-    // 只在正常方式启动时这样做；快捷方式设了最大化 / 最小化启动就照原来一步显示。
-    const quiet = normalShow();
-    _ = win32.ShowWindow(self.hwnd, if (quiet) win32.SW_SHOWNA else win32.SW_SHOWDEFAULT);
-    benchmode.phase("show");
+    if (!quiet) self.showFrame(win32.SW_SHOWDEFAULT);
     _ = win32.UpdateWindow(self.hwnd); // 立即画第一帧，避免先闪一下空白窗口
     benchmode.phase("first_paint");
     if (quiet) {
+        setCloak(self.hwnd, false);
+        benchmode.phase("uncloak");
         _ = win32.ShowWindow(self.hwnd, win32.SW_SHOW);
         benchmode.phase("activate");
     }
     @import("../platform/win/gpuwarm.zig").done();
     quickpins.refresh(self, true);
     return self;
+}
+
+/// 让 WM_NCCALCSIZE 生效再显示窗口。
+fn showFrame(self: *App, cmd: i32) void {
+    // 让 WM_NCCALCSIZE 立刻生效（文档：处理结果要到客户区需要重算大小时才看得到）
+    _ = win32.SetWindowPos(self.hwnd, null, 0, 0, 0, 0, win32.SWP_NOMOVE | win32.SWP_NOSIZE | win32.SWP_NOZORDER | win32.SWP_NOACTIVATE | win32.SWP_FRAMECHANGED);
+    benchmode.phase("framechanged");
+    _ = win32.ShowWindow(self.hwnd, cmd);
+    benchmode.phase("show");
+}
+
+/// DWMWA_CLOAK（dwmapi.h 里是 13）：隐身的窗口照样有大小、收消息、能画，只是 DWM 不把它合成到屏幕上。
+fn setCloak(hwnd: win32.HWND, on: bool) void {
+    const v: win32.BOOL = if (on) .TRUE else .FALSE;
+    _ = win32.DwmSetWindowAttribute(hwnd, 13, &v, @sizeOf(win32.BOOL));
 }
 
 /// 启动方式是普通显示（没指定，或指定的是正常 / 还原 / 默认）。

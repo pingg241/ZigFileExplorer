@@ -87,7 +87,7 @@ extern "kernel32" fn GetProcessTimes(std.os.windows.HANDLE, *std.os.windows.FILE
 
 /// 冷启动各阶段（startup 模式才记）：从 main() 开始的毫秒数。
 pub var recording: bool = false;
-const max_phases = 16;
+const max_phases = 24;
 var phase_names: [max_phases][]const u8 = undefined;
 var phase_at: [max_phases]f64 = undefined;
 var n_phases: usize = 0;
